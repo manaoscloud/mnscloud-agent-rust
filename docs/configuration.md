@@ -7,6 +7,10 @@ Blank lines and lines beginning with `#` are ignored. The identity is stored sep
 
 Supported keys are `api_base`, `enrollment_token`, `proxy` (or `http_proxy`),
 `request_timeout_ms`, `heartbeat_interval_ms`, `poll_interval_ms`, and `job_wait_seconds`.
+`UPDATE_SOURCE` (case-insensitive key name) defaults to `api` (the R2 API source). For lab and
+tests it may be `dir:/absolute/path`; releases are read from `<path>/<version>/` and must contain
+the host tarball, `SHA256SUMS`, and `SHA256SUMS.minisig`. `state_dir` and `releases_root` may
+override the default state and release paths.
 These are the R1a equivalents of the Deno Agent's `agent.api_base`, `agent.request_timeout_ms`,
 `agent.poll_interval_ms`, `agent.job_wait_seconds`, and `agent.heartbeat_interval_ms`. Deno keys
 that have no R1a behavior (`name`, `hostname`, `host_metrics_enabled`,

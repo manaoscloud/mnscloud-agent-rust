@@ -7,7 +7,8 @@ use agent_rust_core::{
 };
 use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
-    HandlerError, HandlerRegistry, ProgressReporter, JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
+    HandlerError, HandlerJob, HandlerRegistry, ProgressReporter, JOB_FAILED_ERROR,
+    SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -216,7 +217,7 @@ fn install(args: installer::InstallArgs) -> Result<(), Box<dyn std::error::Error
     ] {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o750))?;
     }
-    let _ = std::fs::remove_file("/var/lib/mnscloud/agent-rust/last-heartbeat");
+    let _ = std::fs::remove_file(helper_config.state_dir.join("last-heartbeat"));
     let _ = std::process::Command::new("systemctl")
         .args(["daemon-reload"])
         .status()?;
@@ -228,7 +229,7 @@ fn install(args: installer::InstallArgs) -> Result<(), Box<dyn std::error::Error
         .status()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
-        if std::path::Path::new("/var/lib/mnscloud/agent-rust/last-heartbeat").is_file() {
+        if helper_config.state_dir.join("last-heartbeat").is_file() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -314,7 +315,9 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     };
     let mut registry = HandlerRegistry::new();
     registry.register(Arc::new(SelfUpdateHandler {
-        state_dir: "/var/lib/mnscloud/agent-rust".into(),
+        state_dir: config.state_dir.clone(),
+        releases_root: config.releases_root.clone(),
+        update_source: config.update_source.clone(),
         helper: agent_rust_core::helper_client::HelperClient::new(
             agent_rust_helper::DEFAULT_SOCKET,
             Duration::from_secs(10),
@@ -324,41 +327,64 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         let request = heartbeat_request(&registry);
         client.heartbeat(&request, &identity).await?;
         let _ = fs::write(
-            "/var/lib/mnscloud/agent-rust/last-heartbeat",
+            config.state_dir.join("last-heartbeat"),
             format!("{}\n", unix_timestamp()),
         );
-        if let Ok(bytes) = fs::read("/var/lib/mnscloud/agent-rust/pending-update.json") {
+        if let Ok(bytes) = fs::read(config.state_dir.join("pending-update.json")) {
             if let Ok(marker) = serde_json::from_slice::<update::PendingUpdate>(&bytes) {
                 if marker.version == env!("MNSCLOUD_AGENT_VERSION") {
                     let helper = agent_rust_core::helper_client::HelperClient::new(
                         agent_rust_helper::DEFAULT_SOCKET,
                         Duration::from_secs(10),
                     );
-                    let _ = helper
+                    let confirmed = helper
                         .call(agent_rust_helper::Operation::ConfirmUpdate {
-                            version: marker.version,
+                            version: marker.version.clone(),
                         })
-                        .await;
-                    let _ = fs::remove_file("/var/lib/mnscloud/agent-rust/pending-update.json");
+                        .await
+                        .is_ok();
+                    if confirmed {
+                        let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
+                        let _ = client
+                            .complete(
+                                &CompleteRequest {
+                                    job_uuid: marker.job_uuid,
+                                    job_type: "runtime.update".into(),
+                                    lease_token: marker.lease_token,
+                                    result: Some(result),
+                                    message: None,
+                                },
+                                &identity,
+                            )
+                            .await;
+                        let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                    }
                 }
             }
         }
-        if let Ok(bytes) = fs::read("/var/lib/mnscloud/agent-rust/self-update-result.json") {
+        if let Ok(bytes) = fs::read(config.state_dir.join("self-update-result.json")) {
             if let Ok(result) = serde_json::from_slice::<update::UpdateResult>(&bytes) {
-                let _ = client
-                    .fail(
-                        &FailRequest {
-                            job_uuid: result.version.clone(),
-                            job_type: "runtime.update".into(),
-                            lease_token: None,
-                            error_code: Some("RUNTIME_UPDATE_FAILED".into()),
-                            message: result.reason.clone(),
-                            result: Some(serde_json::to_value(result)?),
-                        },
-                        &identity,
-                    )
-                    .await;
-                let _ = fs::remove_file("/var/lib/mnscloud/agent-rust/self-update-result.json");
+                if let Ok(marker_bytes) = fs::read(config.state_dir.join("pending-update.json")) {
+                    if let Ok(marker) =
+                        serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
+                    {
+                        let _ = client
+                            .fail(
+                                &FailRequest {
+                                    job_uuid: marker.job_uuid,
+                                    job_type: "runtime.update".into(),
+                                    lease_token: marker.lease_token,
+                                    error_code: Some("RUNTIME_UPDATE_FAILED".into()),
+                                    message: result.reason.clone(),
+                                    result: Some(serde_json::to_value(result)?),
+                                },
+                                &identity,
+                            )
+                            .await;
+                    }
+                }
+                let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                let _ = fs::remove_file(config.state_dir.join("self-update-result.json"));
             }
         }
         let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
@@ -373,7 +399,39 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
 
 struct SelfUpdateHandler {
     state_dir: std::path::PathBuf,
+    releases_root: std::path::PathBuf,
+    update_source: String,
     helper: agent_rust_core::helper_client::HelperClient,
+}
+fn validate_runtime_update(
+    product: &str,
+    target_ref: &str,
+    target_version: Option<&str>,
+) -> Result<String, HandlerError> {
+    if product != "mnscloud-agent-rust" {
+        return Err(HandlerError::Message(format!(
+            "Unsupported runtime update product: {product}."
+        )));
+    }
+    if !target_ref.starts_with('v') || semver::Version::parse(&target_ref[1..]).is_err() {
+        return Err(HandlerError::Message(format!(
+            "Invalid runtime update ref: {}",
+            if target_ref.is_empty() {
+                "empty"
+            } else {
+                target_ref
+            }
+        )));
+    }
+    let version = target_version.unwrap_or(&target_ref[1..]);
+    let parsed = semver::Version::parse(version)
+        .map_err(|_| HandlerError::Message("Invalid runtime update target version.".into()))?;
+    if target_ref != format!("v{parsed}") {
+        return Err(HandlerError::Message(
+            "Runtime update target version/ref mismatch.".into(),
+        ));
+    }
+    Ok(parsed.to_string())
 }
 impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
     fn id(&self) -> &'static str {
@@ -384,34 +442,57 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
     }
     fn execute(
         &self,
-        payload: Value,
+        job: HandlerJob,
         progress: Arc<dyn ProgressReporter>,
     ) -> agent_rust_handlers_base::HandlerFuture {
         let state = self.state_dir.clone();
+        let releases_root = self.releases_root.clone();
+        let update_source = self.update_source.clone();
         let helper = self.helper.clone();
         Box::pin(async move {
-            let version = payload
-                .get("targetVersion")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+            let product = job
+                .product
+                .clone()
                 .or_else(|| {
-                    payload
+                    job.payload
+                        .get("product")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "mnscloud-agent".into());
+            let target_ref = job
+                .target_ref
+                .clone()
+                .or_else(|| {
+                    job.payload
                         .get("targetRef")
                         .and_then(Value::as_str)
-                        .map(|v| v.trim_start_matches('v').to_owned())
+                        .map(str::to_owned)
                 })
-                .ok_or_else(|| {
-                    HandlerError::Message("targetVersion or targetRef is required".into())
-                })?;
+                .unwrap_or_default();
+            let supplied_version = job.target_version.clone().or_else(|| {
+                job.payload
+                    .get("targetVersion")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+            let version =
+                validate_runtime_update(&product, &target_ref, supplied_version.as_deref())?;
             progress
-                .report("staging", 20, Some("Staging agent release."))
+                .report("scheduling", 40, Some("Rust Agent update started."))
                 .await?;
             let staging = state.join("staging").join(&version);
-            let source = update::ApiPackageSource;
+            let source: Box<dyn ReleaseSource + Send + Sync> = if update_source == "api" {
+                Box::new(update::ApiPackageSource)
+            } else {
+                Box::new(update::LocalDirSource {
+                    root: update_source.trim_start_matches("dir:").into(),
+                })
+            };
             source
                 .fetch(&version, &staging)
                 .map_err(|e| HandlerError::Message(e.to_string()))?;
-            let previous = fs::read_link("/opt/mnscloud/agent-rust/current")
+            let previous = fs::read_link(releases_root.join("current"))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             update::write_pending(
@@ -420,11 +501,10 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                     version: version.clone(),
                     previous,
                     started_at: unix_timestamp().to_string(),
-                    job_uuid: payload
-                        .get("jobUUID")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
+                    job_uuid: job.job_uuid,
+                    lease_token: job.lease_token,
+                    target_ref: Some(target_ref.clone()),
+                    target_build_ref: job.target_build_ref.clone(),
                 },
             )
             .map_err(|e| HandlerError::Message(e.to_string()))?;
@@ -434,15 +514,12 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                 })
                 .await
                 .map_err(|e| HandlerError::Message(e.to_string()))?;
-            progress
-                .report("restarting", 80, Some("Restarting agent."))
-                .await?;
             helper
                 .call(agent_rust_helper::Operation::RestartAgent)
                 .await
                 .map_err(|e| HandlerError::Message(e.to_string()))?;
             Ok(
-                serde_json::json!({"product":"mnscloud-agent","targetVersion":version,"scheduled":true}),
+                serde_json::json!({"product":"mnscloud-agent-rust","targetRef":target_ref,"targetVersion":version,"targetBuildRef":job.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""}),
             )
         })
     }
@@ -533,8 +610,22 @@ async fn run_job(
                 .await;
         }
     });
-    let payload = job.payload.unwrap_or(Value::Object(Default::default()));
-    let handler_future = handler.execute(payload, reporter);
+    let payload = job
+        .payload
+        .clone()
+        .unwrap_or(Value::Object(Default::default()));
+    let handler_future = handler.execute(
+        HandlerJob {
+            job_uuid: job.job_uuid.clone(),
+            lease_token: job.lease_token.clone(),
+            payload,
+            product: job.product.clone(),
+            target_ref: job.target_ref.clone(),
+            target_version: job.target_version.clone(),
+            target_build_ref: job.target_build_ref.clone(),
+        },
+        reporter,
+    );
     tokio::pin!(handler_future);
     let result = tokio::select! {
         result = &mut handler_future => (false, result),
@@ -663,5 +754,21 @@ mod tests {
         let result = wait_for_shutdown_grace(slow, Duration::from_millis(1)).await;
         assert!(matches!(result, Err(HandlerError::Interrupted)));
         assert_eq!(SHUTDOWN_JOB_ERROR, "AGENT_SHUTDOWN_INTERRUPTED");
+    }
+
+    #[test]
+    fn runtime_update_validation_matches_deno_guards() {
+        assert_eq!(
+            validate_runtime_update("mnscloud-agent-rust", "v1.2.3", Some("1.2.3")).unwrap(),
+            "1.2.3"
+        );
+        assert_eq!(
+            validate_runtime_update("mnscloud-agent", "v1.2.3", Some("1.2.3"))
+                .unwrap_err()
+                .to_string(),
+            "Unsupported runtime update product: mnscloud-agent."
+        );
+        assert!(validate_runtime_update("mnscloud-agent-rust", "../v1.2.3", None).is_err());
+        assert!(validate_runtime_update("mnscloud-agent-rust", "v1.2.3", Some("1.2.4")).is_err());
     }
 }

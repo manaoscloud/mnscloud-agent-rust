@@ -15,6 +15,7 @@ agent-rust-handlers-base = { path = "../agent-rust-handlers-base" }
 tokio = { version = "1", features = ["macros", "rt", "time", "signal"] }
 uuid = { version = "1", features = ["v4"] }
 nix = { version = "0.30", features = ["fs", "user"] }
+semver = "1"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0.1"

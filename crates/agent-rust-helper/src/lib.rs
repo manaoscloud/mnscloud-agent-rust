@@ -158,6 +158,8 @@ pub struct HelperConfig {
     pub operation_timeout: Duration,
     pub request_deadline: Duration,
     pub version: String,
+    pub watchdog_deadline_secs: u64,
+    pub systemctl_path: PathBuf,
 }
 impl Default for HelperConfig {
     fn default() -> Self {
@@ -172,6 +174,8 @@ impl Default for HelperConfig {
             operation_timeout: Duration::from_secs(30),
             request_deadline: Duration::from_secs(5),
             version: env!("CARGO_PKG_VERSION").into(),
+            watchdog_deadline_secs: 180,
+            systemctl_path: "systemctl".into(),
         }
     }
 }
@@ -204,6 +208,7 @@ async fn serve_impl(
     agent_uid: u32,
     agent_gid: u32,
 ) -> Result<(), HelperError> {
+    resume_watchdog(&config);
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent)?;
         if nix::unistd::geteuid().is_root() {
@@ -302,23 +307,8 @@ async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
         Operation::Ping => Response::ok(ResultValue::Version(config.version.clone())),
         Operation::ActivateRelease { version } => match activate_release(version, config) {
             Ok(()) => {
-                let watchdog_config = config.clone();
-                let watchdog_version = version.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(180)).await;
-                    let confirmed =
-                        fs::read_to_string(watchdog_config.state_dir.join("update-confirmed"))
-                            .map(|value| value.trim() == watchdog_version)
-                            .unwrap_or(false);
-                    if !confirmed && rollback_release(&watchdog_config).is_ok() {
-                        let result = serde_json::json!({"version": watchdog_version, "outcome": "rolled_back", "reason": "confirmation deadline exceeded"});
-                        let _ = fs::write(
-                            watchdog_config.state_dir.join("self-update-result.json"),
-                            result.to_string(),
-                        );
-                        let _ = command("restart", "mnscloud-agent-rust.service");
-                    }
-                });
+                arm_watchdog(config, version);
+                spawn_watchdog(config.clone(), version.clone());
                 Response::ok(ResultValue::Activated(version.clone()))
             }
             Err((c, m)) => Response::error(c, m),
@@ -327,21 +317,127 @@ async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
             Ok(v) => Response::ok(ResultValue::RolledBack(v)),
             Err((c, m)) => Response::error(c, m),
         },
-        Operation::RestartAgent => command("restart", "mnscloud-agent-rust.service")
+        Operation::RestartAgent => command(config, "restart", "mnscloud-agent-rust.service")
             .map(|_| Response::ok(ResultValue::Restarted))
             .unwrap_or_else(|e| Response::error(ErrorCode::OperationFailed, e)),
-        Operation::ConfirmUpdate { version } => {
-            let path = config.state_dir.join("update-confirmed");
-            match fs::write(&path, version) {
-                Ok(()) => Response::ok(ResultValue::Confirmed(version.clone())),
-                Err(e) => Response::error(ErrorCode::OperationFailed, e.to_string()),
+        Operation::ConfirmUpdate { version } => match confirm_update(config, version) {
+            Ok(()) => {
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = command(&cfg, "restart", "mnscloud-agent-rust-helper.service");
+                });
+                Response::ok(ResultValue::Confirmed(version.clone()))
             }
-        }
+            Err((code, message)) => Response::error(code, message),
+        },
         Operation::UnitStatus { unit } => match unit_status(unit) {
             Ok(v) => Response::ok(ResultValue::Status(v)),
             Err((c, m)) => Response::error(c, m),
         },
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UpdateWatchdog {
+    version: String,
+    previous: String,
+    #[serde(rename = "deadlineUnix")]
+    deadline_unix: u64,
+}
+
+fn atomic_json(path: &Path, value: impl Serialize) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(&value).map_err(io::Error::other)?)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+fn arm_watchdog(config: &HelperConfig, version: &str) {
+    let _ = fs::create_dir_all(&config.state_dir);
+    let _ = fs::remove_file(config.state_dir.join("update-confirmed"));
+    let previous = fs::read_link(config.releases_root.join("previous"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let watchdog = UpdateWatchdog {
+        version: version.into(),
+        previous,
+        deadline_unix: unix_now() + config.watchdog_deadline_secs,
+    };
+    let _ = atomic_json(&config.state_dir.join("update-watchdog.json"), watchdog);
+}
+
+fn spawn_watchdog(config: HelperConfig, version: String) {
+    tokio::spawn(async move {
+        let delay = fs::read_to_string(config.state_dir.join("update-watchdog.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<UpdateWatchdog>(&s).ok())
+            .filter(|w| w.version == version)
+            .map(|w| w.deadline_unix.saturating_sub(unix_now()))
+            .unwrap_or(config.watchdog_deadline_secs);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        expire_watchdog(&config);
+    });
+}
+
+fn resume_watchdog(config: &HelperConfig) {
+    if let Ok(bytes) = fs::read(config.state_dir.join("update-watchdog.json")) {
+        if let Ok(watchdog) = serde_json::from_slice::<UpdateWatchdog>(&bytes) {
+            if watchdog.deadline_unix <= unix_now() {
+                expire_watchdog(config);
+            } else {
+                spawn_watchdog(config.clone(), watchdog.version);
+            }
+        }
+    }
+}
+
+fn expire_watchdog(config: &HelperConfig) {
+    let path = config.state_dir.join("update-watchdog.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return;
+    };
+    let Ok(watchdog) = serde_json::from_slice::<UpdateWatchdog>(&bytes) else {
+        return;
+    };
+    if watchdog.deadline_unix > unix_now() {
+        return;
+    }
+    if rollback_release(config).is_ok() {
+        let result = serde_json::json!({"version": watchdog.version, "outcome":"rolled_back", "reason":"confirmation deadline exceeded"});
+        let _ = atomic_json(&config.state_dir.join("self-update-result.json"), result);
+        let _ = fs::remove_file(path);
+        let _ = command(config, "restart", "mnscloud-agent-rust.service");
+    }
+}
+
+fn confirm_update(config: &HelperConfig, version: &str) -> Result<(), (ErrorCode, String)> {
+    if !valid_version(version) {
+        return Err((ErrorCode::InvalidVersion, "version must be semver".into()));
+    }
+    let path = config.state_dir.join("update-watchdog.json");
+    let watchdog: UpdateWatchdog = serde_json::from_slice(&fs::read(&path).map_err(|_| {
+        (
+            ErrorCode::InvalidVersion,
+            "no update is awaiting confirmation".into(),
+        )
+    })?)
+    .map_err(|_| (ErrorCode::InvalidVersion, "invalid watchdog state".into()))?;
+    if watchdog.version != version {
+        return Err((
+            ErrorCode::InvalidVersion,
+            "confirmation version does not match watchdog".into(),
+        ));
+    }
+    fs::remove_file(path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn valid_version(version: &str) -> bool {
@@ -643,8 +739,8 @@ fn read_floor(config: &HelperConfig) -> Result<semver::Version, (ErrorCode, Stri
         )
     })
 }
-fn command(action: &str, unit: &str) -> Result<(), String> {
-    Command::new("systemctl")
+fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String> {
+    Command::new(&config.systemctl_path)
         .arg(action)
         .arg(unit)
         .status()
@@ -696,6 +792,7 @@ fn unit_status(unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     #[test]
     fn version_rejects_paths() {
         assert!(valid_version("1.2.3"));
@@ -706,6 +803,101 @@ mod tests {
     fn unknown_operations_are_rejected() {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"Nope"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"Ping","extra":1}"#).is_err());
+    }
+
+    fn test_config(root: &Path) -> HelperConfig {
+        let command = root.join("systemctl");
+        fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$2\" >> '{}/restart.log'\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        HelperConfig {
+            socket: root.join("socket"),
+            agent_user: String::new(),
+            releases_root: root.join("releases"),
+            state_dir: root.join("state"),
+            staging_dir: root.join("staging"),
+            target: BUILD_TARGET.into(),
+            trusted_keys: Vec::new(),
+            operation_timeout: Duration::from_secs(1),
+            request_deadline: Duration::from_secs(1),
+            version: "test".into(),
+            watchdog_deadline_secs: 1,
+            systemctl_path: command,
+        }
+    }
+
+    #[test]
+    fn watchdog_expiry_rolls_back_and_writes_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        fs::create_dir_all(&config.releases_root).unwrap();
+        fs::create_dir_all(&config.state_dir).unwrap();
+        std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
+        std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
+        arm_watchdog(&config, "0.2.0");
+        let path = config.state_dir.join("update-watchdog.json");
+        let mut watchdog: UpdateWatchdog =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        watchdog.deadline_unix = 0;
+        atomic_json(&path, watchdog).unwrap();
+        expire_watchdog(&config);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_link(config.releases_root.join("current")).unwrap(),
+            Path::new("0.1.0")
+        );
+        assert!(config.state_dir.join("self-update-result.json").exists());
+        assert!(fs::read_to_string(temp.path().join("restart.log"))
+            .unwrap()
+            .contains("restart mnscloud-agent-rust.service"));
+    }
+
+    #[test]
+    fn confirmation_requires_matching_semver_and_cancels_watchdog() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        arm_watchdog(&config, "1.2.3");
+        assert_eq!(
+            confirm_update(&config, "9.9.9").unwrap_err().0,
+            ErrorCode::InvalidVersion
+        );
+        confirm_update(&config, "1.2.3").unwrap();
+        assert!(!config.state_dir.join("update-watchdog.json").exists());
+    }
+
+    #[test]
+    fn activation_arming_removes_stale_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        fs::create_dir_all(&config.state_dir).unwrap();
+        fs::write(config.state_dir.join("update-confirmed"), "old").unwrap();
+        arm_watchdog(&config, "1.2.3");
+        assert!(!config.state_dir.join("update-confirmed").exists());
+    }
+
+    #[test]
+    fn expired_watchdog_is_resumed_and_processed_on_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        fs::create_dir_all(&config.releases_root).unwrap();
+        fs::create_dir_all(&config.state_dir).unwrap();
+        std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
+        std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
+        arm_watchdog(&config, "0.2.0");
+        let path = config.state_dir.join("update-watchdog.json");
+        let mut watchdog: UpdateWatchdog =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        watchdog.deadline_unix = 0;
+        atomic_json(&path, watchdog).unwrap();
+        resume_watchdog(&config);
+        assert!(!path.exists());
+        assert!(config.state_dir.join("self-update-result.json").exists());
     }
 }
 

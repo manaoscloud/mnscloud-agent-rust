@@ -21,6 +21,8 @@ fn config(temp: &TempDir) -> HelperConfig {
         operation_timeout: Duration::from_secs(1),
         request_deadline: Duration::from_millis(200),
         version: "socket-test".into(),
+        watchdog_deadline_secs: 180,
+        systemctl_path: "systemctl".into(),
     }
 }
 

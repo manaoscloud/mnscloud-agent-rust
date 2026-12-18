@@ -22,7 +22,18 @@ impl ReleaseSource for LocalDirSource {
         fs::create_dir_all(staging)?;
         for entry in fs::read_dir(source)? {
             let e = entry?;
+            if !e.path().is_file() {
+                continue;
+            }
             fs::copy(e.path(), staging.join(e.file_name()))?;
+        }
+        for required in ["SHA256SUMS", "SHA256SUMS.minisig"] {
+            if !staging.join(required).is_file() {
+                return Err(ReleaseSourceError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    required,
+                )));
+            }
         }
         Ok(staging.to_owned())
     }
@@ -41,6 +52,20 @@ pub struct PendingUpdate {
     pub started_at: String,
     #[serde(rename = "jobUUID")]
     pub job_uuid: String,
+    #[serde(
+        rename = "leaseToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lease_token: Option<String>,
+    #[serde(rename = "targetRef", default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    #[serde(
+        rename = "targetBuildRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_build_ref: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateResult {
@@ -49,10 +74,12 @@ pub struct UpdateResult {
     pub reason: Option<String>,
 }
 pub fn write_pending(path: &Path, marker: &PendingUpdate) -> io::Result<()> {
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(marker).map_err(io::Error::other)?,
-    )
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = fs::File::create(&temporary)?;
+    use std::io::Write;
+    file.write_all(&serde_json::to_vec_pretty(marker).map_err(io::Error::other)?)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)
 }
 pub fn confirm(path: &Path, version: &str) -> io::Result<bool> {
     let marker: PendingUpdate = serde_json::from_slice(&fs::read(path)?)?;
@@ -68,12 +95,18 @@ mod tests {
         fs::create_dir(&src).unwrap();
         fs::write(src.join("x"), "x").unwrap();
         let out = d.path().join("stage");
-        LocalDirSource {
+        let source = LocalDirSource {
             root: d.path().into(),
-        }
-        .fetch("1.2.3", &out)
-        .unwrap();
+        };
+        assert!(matches!(
+            source.fetch("1.2.3", &out),
+            Err(ReleaseSourceError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        fs::write(src.join("SHA256SUMS"), "sums").unwrap();
+        fs::write(src.join("SHA256SUMS.minisig"), "sig").unwrap();
+        source.fetch("1.2.3", &out).unwrap();
         assert_eq!(fs::read_to_string(out.join("x")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(out.join("SHA256SUMS")).unwrap(), "sums");
     }
     #[test]
     fn pending_marker_and_confirm() {
@@ -86,6 +119,9 @@ mod tests {
                 previous: "1.2.2".into(),
                 started_at: "now".into(),
                 job_uuid: "j".into(),
+                lease_token: None,
+                target_ref: None,
+                target_build_ref: None,
             },
         )
         .unwrap();

@@ -1,17 +1,21 @@
 {
   "jobType": "runtime.update",
   "payload": {
-    "product": "mnscloud-agent",
+    "product": "mnscloud-agent-rust",
     "targetRef": "v0.1.0",
     "targetVersion": "0.1.0",
     "targetBuildRef": null
   },
   "result": {
-    "product": "mnscloud-agent",
+    "product": "mnscloud-agent-rust",
     "targetRef": "v0.1.0",
     "targetVersion": "0.1.0",
     "targetBuildRef": null,
     "installedRuntime": null,
-    "scheduled": true
+    "scheduled": true,
+    "diskCheck": null,
+    "housekeeping": null,
+    "stdout": "",
+    "stderr": ""
   }
 }

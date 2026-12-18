@@ -6,6 +6,8 @@ use std::{
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
 pub const DEFAULT_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust/identity.json";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust";
+pub const DEFAULT_RELEASES_ROOT: &str = "/opt/mnscloud/agent-rust/releases";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
@@ -18,6 +20,9 @@ pub struct AgentConfig {
     pub job_wait_seconds: u64,
     pub config_path: PathBuf,
     pub identity_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub releases_root: PathBuf,
+    pub update_source: String,
 }
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -31,6 +36,9 @@ impl Default for AgentConfig {
             job_wait_seconds: 20,
             config_path: DEFAULT_CONFIG_PATH.into(),
             identity_path: DEFAULT_IDENTITY_PATH.into(),
+            state_dir: DEFAULT_STATE_DIR.into(),
+            releases_root: DEFAULT_RELEASES_ROOT.into(),
+            update_source: "api".into(),
         }
     }
 }
@@ -60,6 +68,24 @@ impl AgentConfig {
         };
         config.api_base = values.get("api_base").cloned().unwrap_or(config.api_base);
         config.enrollment_token = values.get("enrollment_token").cloned();
+        config.update_source = values
+            .get("update_source")
+            .cloned()
+            .unwrap_or_else(|| "api".into());
+        if let Some(value) = values.get("state_dir") {
+            config.state_dir = value.into();
+        }
+        if let Some(value) = values.get("releases_root") {
+            config.releases_root = value.into();
+        }
+        if !matches!(config.update_source.as_str(), "api")
+            && !config.update_source.starts_with("dir:/")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UPDATE_SOURCE must be api or dir:/absolute/path",
+            ));
+        }
         config.proxy = values
             .get("proxy")
             .or_else(|| values.get("http_proxy"))

@@ -28,6 +28,8 @@ impl Fixture {
             operation_timeout: std::time::Duration::from_secs(1),
             request_deadline: std::time::Duration::from_millis(200),
             version: "test".into(),
+            watchdog_deadline_secs: 180,
+            systemctl_path: "systemctl".into(),
         };
         Self {
             _temp: temp,

@@ -6,6 +6,16 @@ pub const JOB_FAILED_ERROR: &str = "AGENT_JOB_FAILED";
 /// New in the Rust Agent: the Deno Agent has no graceful-stop failure; the API stores error codes as text.
 pub const SHUTDOWN_JOB_ERROR: &str = "AGENT_SHUTDOWN_INTERRUPTED";
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send>>;
+#[derive(Debug, Clone)]
+pub struct HandlerJob {
+    pub job_uuid: String,
+    pub lease_token: Option<String>,
+    pub payload: Value,
+    pub product: Option<String>,
+    pub target_ref: Option<String>,
+    pub target_version: Option<String>,
+    pub target_build_ref: Option<String>,
+}
 pub trait ProgressReporter: Send + Sync {
     fn report(&self, step: &str, percent: u8, message: Option<&str>) -> HandlerFuture;
 }
@@ -14,7 +24,7 @@ pub trait CapabilityHandler: Send + Sync {
     fn capability(&self) -> &'static str {
         self.id()
     }
-    fn execute(&self, payload: Value, progress: Arc<dyn ProgressReporter>) -> HandlerFuture;
+    fn execute(&self, job: HandlerJob, progress: Arc<dyn ProgressReporter>) -> HandlerFuture;
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HandlerError {
