@@ -30,3 +30,19 @@ The binary verifies the release under the version of the repository `VERSION` fi
 Cargo package version; the R1 lab found an install failure caused by that mix-up.
 
 Lab records are named `TESTE DEV <task-slug> ...` and are removed at the end of the run.
+
+## R1 findings
+
+The R1 lab found six defects that unit tests had missed; each fix ships with a regression test:
+
+| Defect | Effect |
+| --- | --- |
+| Release verified under the Cargo package version | every published release failed to install |
+| Units executed `/opt/mnscloud/agent-rust/current` instead of the helper's `releases/current` | a fresh install never started |
+| API base accepted with a `/api/v1` path | the agent looped on HTTP 404 |
+| One failed API call stopped the process | recovery depended on the systemd restart loop |
+| Operator `self-update` wrote the pending marker as root | rollback outcomes were never acknowledged and later updates were refused |
+| Refused activation kept the pending marker | a downgrade attempt blocked every later update |
+
+Lessons for later phases: run the lab on real signed releases before promotion, check the agent's
+journal for silent retries, and test every path that root and the agent user both touch.
