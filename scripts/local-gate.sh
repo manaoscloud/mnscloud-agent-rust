@@ -20,15 +20,30 @@ if [[ -d "$ROOT/target" ]]; then
   container_args+=(-v "$ROOT/target/cargo-home:/usr/local/cargo/registry")
 fi
 test_container_run "$NAME" "${container_args[@]}" "$IMAGE" sleep 1200 >/dev/null
-run() { docker exec "$NAME" env CARGO_DENY_SHA256="$CARGO_DENY_SHA256" CARGO_DENY_VERSION="$CARGO_DENY_VERSION" CARGO_DENY_URL="$CARGO_DENY_URL" bash -c "$1"; }
-run 'set -euo pipefail
+if gate_output=$(docker exec -i \
+  -e "CARGO_DENY_SHA256=$CARGO_DENY_SHA256" \
+  -e "CARGO_DENY_VERSION=$CARGO_DENY_VERSION" \
+  -e "CARGO_DENY_URL=$CARGO_DENY_URL" \
+  "$NAME" \
+  bash -s 2>&1 <<'CONTAINER'
+set -euo pipefail
+rm -f /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust
+printf 'GATE STEP OK: stale-binary-removed\n'
 cargo fmt --all
+cargo fmt --all --check
+printf 'GATE STEP OK: fmt\n'
+printf 'GATE STEP OK: fmt-check\n'
 if [[ -f Cargo.lock ]]; then cargo update --workspace; else cargo generate-lockfile; fi
+printf 'GATE STEP OK: lockfile\n'
 rustup target add x86_64-unknown-linux-musl
+printf 'GATE STEP OK: rust-target\n'
 apt-get update -qq
 apt-get install -y -qq curl musl-tools
+printf 'GATE STEP OK: musl-tools\n'
 cargo clippy --locked --workspace --all-targets -- -D warnings
+printf 'GATE STEP OK: clippy\n'
 cargo test --locked --workspace
+printf 'GATE STEP OK: tests\n'
 if [[ "$CARGO_DENY_SHA256" == REPLACE_ME ]]; then
   echo "FAIL: set CARGO_DENY_SHA256 in scripts/local-gate.sh before running the gate" >&2
   exit 1
@@ -46,7 +61,23 @@ if [[ ! -x "$binary" ]]; then
   chmod 0755 "$binary"
 fi
 "$binary" check
-cargo build --locked --release --target x86_64-unknown-linux-musl'
+printf 'GATE STEP OK: cargo-deny\n'
+cargo build --locked --release --target x86_64-unknown-linux-musl
+printf 'GATE STEP OK: musl-build\n'
+CONTAINER
+); then
+  gate_status=0
+else
+  gate_status=$?
+fi
+printf '%s\n' "$gate_output"
+if [[ "$gate_status" -ne 0 ]]; then
+  exit "$gate_status"
+fi
+if ! grep -Fqx 'GATE STEP OK: musl-build' <<<"$gate_output"; then
+  echo 'FAIL: container gate did not report GATE STEP OK: musl-build' >&2
+  exit 1
+fi
 test_container_run "$SMOKE" -v "$ROOT:/work:ro" "$SMOKE_IMAGE" /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust version >/dev/null
 smoke_status=$(docker wait "$SMOKE")
 smoke_json=$(docker logs "$SMOKE")
