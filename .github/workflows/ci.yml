@@ -87,7 +87,9 @@ jobs:
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: mnscloud-agent-rust-builds
-          path: target
+          path: .
+      - name: Make x86_64 binary executable
+        run: chmod +x target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust
       - name: Run version in ${{ matrix.name }}
         run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/work:ro" "${{ matrix.image }}" /work/mnscloud-agent-rust version
 
