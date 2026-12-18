@@ -78,7 +78,7 @@ if ! grep -Fqx 'GATE STEP OK: musl-build' <<<"$gate_output"; then
   echo 'FAIL: container gate did not report GATE STEP OK: musl-build' >&2
   exit 1
 fi
-test_container_run "$SMOKE" -v "$ROOT:/work:ro" "$SMOKE_IMAGE" bash -lc 'set -eu; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust version; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust install --help >/dev/null; d=$(mktemp -d); : > "$d/tar"; : > "$d/sums"; : > "$d/sig"; printf token > "$d/token"; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust install --tarball "$d/tar" --sums "$d/sums" --signature "$d/sig" --api-base https://example.invalid --enrollment-token-file "$d/token" --dry-run' >/dev/null
+test_container_run "$SMOKE" -v "$ROOT:/work:ro" "$SMOKE_IMAGE" sh -c 'set -eu; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust version; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust install --help >/dev/null; d=$(mktemp -d); : > "$d/tar"; : > "$d/sums"; : > "$d/sig"; printf token > "$d/token"; set +e; /work/target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust install --tarball "$d/tar" --sums "$d/sums" --signature "$d/sig" --api-base https://example.invalid --enrollment-token-file "$d/token" --dry-run; status=$?; set -e; [ "$status" -eq 3 ]' >/dev/null
 smoke_status=$(docker wait "$SMOKE")
 smoke_json=$(docker logs "$SMOKE")
 printf '%s\n' "$smoke_json"

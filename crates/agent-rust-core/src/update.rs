@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
 };
 #[derive(Debug, thiserror::Error)]
 pub enum ReleaseSourceError {
@@ -12,6 +15,23 @@ pub enum ReleaseSourceError {
 }
 pub trait ReleaseSource {
     fn fetch(&self, version: &str, staging: &Path) -> Result<PathBuf, ReleaseSourceError>;
+}
+
+pub type HelperCall<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+pub trait UpdateHelper: Send + Sync {
+    fn call(&self, operation: agent_rust_helper::Operation) -> HelperCall<'_>;
+}
+
+impl UpdateHelper for crate::helper_client::HelperClient {
+    fn call(&self, operation: agent_rust_helper::Operation) -> HelperCall<'_> {
+        Box::pin(async move {
+            self.call(operation)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
 }
 pub struct LocalDirSource {
     pub root: PathBuf,
@@ -85,9 +105,72 @@ pub fn confirm(path: &Path, version: &str) -> io::Result<bool> {
     let marker: PendingUpdate = serde_json::from_slice(&fs::read(path)?)?;
     Ok(marker.version == version)
 }
+
+pub fn write_result(path: &Path, result: &UpdateResult) -> io::Result<()> {
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = fs::File::create(&temporary)?;
+    use std::io::Write;
+    file.write_all(&serde_json::to_vec_pretty(result).map_err(io::Error::other)?)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)
+}
+
+// One call site per entry point (job handler, operator self-update); a parameter struct would only
+// rename these fields.
+#[allow(clippy::too_many_arguments)]
+pub async fn orchestrate<S, H>(
+    source: &S,
+    helper: &H,
+    version: &str,
+    staging: &Path,
+    pending_path: &Path,
+    releases_root: &Path,
+    job_uuid: String,
+    lease_token: Option<String>,
+    target_ref: String,
+    target_build_ref: Option<String>,
+) -> Result<(), String>
+where
+    S: ReleaseSource + ?Sized,
+    H: UpdateHelper + ?Sized,
+{
+    source.fetch(version, staging).map_err(|e| e.to_string())?;
+    let previous = fs::read_link(releases_root.join("current"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    write_pending(
+        pending_path,
+        &PendingUpdate {
+            version: version.to_owned(),
+            previous,
+            started_at: unix_timestamp(),
+            job_uuid,
+            lease_token,
+            target_ref: Some(target_ref),
+            target_build_ref,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    helper
+        .call(agent_rust_helper::Operation::ActivateRelease {
+            version: version.to_owned(),
+        })
+        .await?;
+    helper
+        .call(agent_rust_helper::Operation::RestartAgent)
+        .await
+}
+
+fn unix_timestamp() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".into())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     #[test]
     fn local_release_source() {
         let d = tempfile::tempdir().unwrap();
@@ -127,5 +210,43 @@ mod tests {
         .unwrap();
         assert!(confirm(&p, "1.2.3").unwrap());
         assert!(!confirm(&p, "9.9.9").unwrap());
+    }
+
+    #[tokio::test]
+    async fn orchestration_uses_fake_helper_and_empty_job_uuid() {
+        struct FakeHelper(Arc<Mutex<Vec<agent_rust_helper::Operation>>>);
+        impl UpdateHelper for FakeHelper {
+            fn call(&self, operation: agent_rust_helper::Operation) -> HelperCall<'_> {
+                self.0.lock().unwrap().push(operation);
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("source/1.2.3");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("SHA256SUMS"), "sums").unwrap();
+        fs::write(source_dir.join("SHA256SUMS.minisig"), "sig").unwrap();
+        let source = LocalDirSource {
+            root: root.path().join("source"),
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        orchestrate(
+            &source,
+            &FakeHelper(calls.clone()),
+            "1.2.3",
+            &root.path().join("stage/1.2.3"),
+            &root.path().join("pending.json"),
+            &root.path().join("releases"),
+            String::new(),
+            None,
+            "v1.2.3".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let marker: PendingUpdate =
+            serde_json::from_slice(&fs::read(root.path().join("pending.json")).unwrap()).unwrap();
+        assert!(marker.job_uuid.is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 }

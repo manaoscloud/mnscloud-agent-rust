@@ -48,6 +48,12 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    SelfUpdate {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "/etc/mnscloud/agent-rust/agent.conf")]
+        config: String,
+    },
     Migrate,
     RollbackToDeno,
     Version,
@@ -83,7 +89,20 @@ fn main() {
                 dry_run,
             }) {
                 eprintln!("install failed: {error}");
+                std::process::exit(error.exit_code());
+            }
+        }
+        Command::SelfUpdate { to, config } => {
+            if !nix::unistd::geteuid().is_root() {
+                eprintln!("self-update must run as root (euid 0 required)");
                 std::process::exit(2);
+            }
+            match self_update(&to, &config) {
+                Ok(result) => println!("{result}"),
+                Err(error) => {
+                    eprintln!("self-update failed: {error}");
+                    std::process::exit(2);
+                }
             }
         }
         _ => {
@@ -93,21 +112,90 @@ fn main() {
     }
 }
 
-fn install(args: installer::InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
-    installer::validate_args(&args).map_err(std::io::Error::other)?;
+#[derive(Debug)]
+enum InstallError {
+    Validation(String),
+    Verification(String),
+    Other(String),
+}
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(v) | Self::Verification(v) | Self::Other(v) => f.write_str(v),
+        }
+    }
+}
+impl InstallError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Verification(_) => 3,
+            Self::Validation(_) | Self::Other(_) => 2,
+        }
+    }
+}
+impl From<std::io::Error> for InstallError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+impl From<String> for InstallError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<&str> for InstallError {
+    fn from(error: &str) -> Self {
+        Self::Other(error.to_owned())
+    }
+}
+impl From<nix::Error> for InstallError {
+    fn from(error: nix::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
+    installer::validate_args(&args).map_err(InstallError::Validation)?;
     let version = env!("CARGO_PKG_VERSION");
     if args.dry_run {
-        let output = std::process::Command::new("systemctl")
-            .arg("--version")
-            .output()
-            .map_err(|_| "systemd is not available; R1 installation requires systemd")?;
-        let level = installer::detect_hardening(&String::from_utf8_lossy(&output.stdout))
-            .map_err(std::io::Error::other)?;
-        println!("{}", systemd::plan(level));
+        installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))
+            .map_err(|e| InstallError::Validation(e.to_string()))?;
+        // Unpredictable, private (0700) directory: never a fixed /tmp name when running as root.
+        let temp = tempfile::Builder::new()
+            .prefix("mnscloud-agent-install-")
+            .tempdir()
+            .map_err(|e| InstallError::Other(e.to_string()))?;
+        let root = temp.path().to_path_buf();
+        let staging = root.join(version);
+        fs::create_dir_all(&staging).map_err(|e| InstallError::Other(e.to_string()))?;
+        let target = agent_rust_helper::BUILD_TARGET;
+        let copies = [
+            (
+                &args.tarball,
+                staging.join(format!("mnscloud-agent-rust-{version}-{target}.tar.gz")),
+            ),
+            (&args.sums, staging.join("SHA256SUMS")),
+            (&args.signature, staging.join("SHA256SUMS.minisig")),
+        ];
+        for (source, destination) in copies {
+            fs::copy(source, destination).map_err(|e| InstallError::Other(e.to_string()))?;
+        }
+        let helper_config = agent_rust_helper::HelperConfig {
+            staging_dir: root,
+            trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+            ..Default::default()
+        };
+        let verification = agent_rust_helper::verify_staged_release(version, &helper_config)
+            .map_err(|(_, message)| InstallError::Verification(message));
+        drop(temp);
+        verification.map(|_| ())?;
         return Ok(());
     }
     if !nix::unistd::geteuid().is_root() {
-        return Err("install must run as root".into());
+        return Err(InstallError::Validation("install must run as root".into()));
     }
     let token =
         installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))?;
@@ -122,9 +210,13 @@ fn install(args: installer::InstallArgs) -> Result<(), Box<dyn std::error::Error
     let systemd_version = std::process::Command::new("systemctl")
         .arg("--version")
         .output()
-        .map_err(|_| "systemd is not available; R1 installation requires systemd")?;
+        .map_err(|_| {
+            InstallError::Other("systemd is not available; R1 installation requires systemd".into())
+        })?;
     if !systemd_version.status.success() {
-        return Err("systemd is not available; R1 installation requires systemd".into());
+        return Err(InstallError::Other(
+            "systemd is not available; R1 installation requires systemd".into(),
+        ));
     }
     for argv in installer::user_creation_argv() {
         let status = std::process::Command::new(argv[0])
@@ -344,19 +436,30 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                         .await
                         .is_ok();
                     if confirmed {
-                        let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
-                        let _ = client
-                            .complete(
-                                &CompleteRequest {
-                                    job_uuid: marker.job_uuid,
-                                    job_type: "runtime.update".into(),
-                                    lease_token: marker.lease_token,
-                                    result: Some(result),
-                                    message: None,
+                        if marker.job_uuid.is_empty() {
+                            let _ = update::write_result(
+                                &config.state_dir.join("self-update-result.json"),
+                                &update::UpdateResult {
+                                    version: marker.version.clone(),
+                                    outcome: "confirmed".into(),
+                                    reason: None,
                                 },
-                                &identity,
-                            )
-                            .await;
+                            );
+                        } else {
+                            let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
+                            let _ = client
+                                .complete(
+                                    &CompleteRequest {
+                                        job_uuid: marker.job_uuid,
+                                        job_type: "runtime.update".into(),
+                                        lease_token: marker.lease_token,
+                                        result: Some(result),
+                                        message: None,
+                                    },
+                                    &identity,
+                                )
+                                .await;
+                        }
                         let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
                     }
                 }
@@ -368,23 +471,28 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     if let Ok(marker) =
                         serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
                     {
-                        let _ = client
-                            .fail(
-                                &FailRequest {
-                                    job_uuid: marker.job_uuid,
-                                    job_type: "runtime.update".into(),
-                                    lease_token: marker.lease_token,
-                                    error_code: Some("RUNTIME_UPDATE_FAILED".into()),
-                                    message: result.reason.clone(),
-                                    result: Some(serde_json::to_value(result)?),
-                                },
-                                &identity,
-                            )
-                            .await;
+                        if !marker.job_uuid.is_empty() {
+                            let _ = client
+                                .fail(
+                                    &FailRequest {
+                                        job_uuid: marker.job_uuid,
+                                        job_type: "runtime.update".into(),
+                                        lease_token: marker.lease_token,
+                                        error_code: Some("RUNTIME_UPDATE_FAILED".into()),
+                                        message: result.reason.clone(),
+                                        result: Some(serde_json::to_value(result)?),
+                                    },
+                                    &identity,
+                                )
+                                .await;
+                            let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                            let _ =
+                                fs::remove_file(config.state_dir.join("self-update-result.json"));
+                        } else {
+                            let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                        }
                     }
                 }
-                let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
-                let _ = fs::remove_file(config.state_dir.join("self-update-result.json"));
             }
         }
         let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
@@ -433,6 +541,51 @@ fn validate_runtime_update(
     }
     Ok(parsed.to_string())
 }
+
+fn self_update(version: &str, config_path: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let version = semver::Version::parse(version)
+        .map_err(|_| "--to must be a valid semantic version")?
+        .to_string();
+    let config = AgentConfig::from_file(config_path)?;
+    let source: Box<dyn ReleaseSource + Send + Sync> = if config.update_source == "api" {
+        Box::new(update::ApiPackageSource)
+    } else {
+        Box::new(update::LocalDirSource {
+            root: config.update_source.trim_start_matches("dir:").into(),
+        })
+    };
+    let helper = agent_rust_core::helper_client::HelperClient::new(
+        agent_rust_helper::DEFAULT_SOCKET,
+        Duration::from_secs(10),
+    );
+    let target_ref = format!("v{version}");
+    let pending_path = config.state_dir.join("pending-update.json");
+    let staging = config.state_dir.join("staging").join(&version);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(update::orchestrate(
+            source.as_ref(),
+            &helper,
+            &version,
+            &staging,
+            &pending_path,
+            &config.releases_root,
+            String::new(),
+            None,
+            target_ref.clone(),
+            None,
+        ))
+        .map_err(std::io::Error::other)?;
+    Ok(serde_json::json!({
+        "product": "mnscloud-agent-rust",
+        "targetRef": target_ref,
+        "targetVersion": version,
+        "scheduled": true
+    }))
+}
+
 impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
     fn id(&self) -> &'static str {
         "runtime.update"
@@ -489,35 +642,20 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                     root: update_source.trim_start_matches("dir:").into(),
                 })
             };
-            source
-                .fetch(&version, &staging)
-                .map_err(|e| HandlerError::Message(e.to_string()))?;
-            let previous = fs::read_link(releases_root.join("current"))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            update::write_pending(
+            update::orchestrate(
+                source.as_ref(),
+                &helper,
+                &version,
+                &staging,
                 &state.join("pending-update.json"),
-                &update::PendingUpdate {
-                    version: version.clone(),
-                    previous,
-                    started_at: unix_timestamp().to_string(),
-                    job_uuid: job.job_uuid,
-                    lease_token: job.lease_token,
-                    target_ref: Some(target_ref.clone()),
-                    target_build_ref: job.target_build_ref.clone(),
-                },
+                &releases_root,
+                job.job_uuid,
+                job.lease_token,
+                target_ref.clone(),
+                job.target_build_ref.clone(),
             )
-            .map_err(|e| HandlerError::Message(e.to_string()))?;
-            helper
-                .call(agent_rust_helper::Operation::ActivateRelease {
-                    version: version.clone(),
-                })
-                .await
-                .map_err(|e| HandlerError::Message(e.to_string()))?;
-            helper
-                .call(agent_rust_helper::Operation::RestartAgent)
-                .await
-                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            .await
+            .map_err(HandlerError::Message)?;
             Ok(
                 serde_json::json!({"product":"mnscloud-agent-rust","targetRef":target_ref,"targetVersion":version,"targetBuildRef":job.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""}),
             )

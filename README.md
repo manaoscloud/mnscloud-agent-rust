@@ -26,3 +26,13 @@ R0 because the repository's required security workflow is the authoritative cros
 See [docs/release-verification.md](docs/release-verification.md) for host-side release verification.
 See [docs/configuration.md](docs/configuration.md) and [docs/protocol-client.md](docs/protocol-client.md)
 for the R1a configuration and protocol notes.
+
+## Operator commands
+
+Install a signed release as root with `install`; it requires the host tarball, `SHA256SUMS`,
+`SHA256SUMS.minisig`, an API base URL, and an enrollment-token file. Add `--dry-run` to verify
+the release without changing system files. To schedule a staged activation and restart:
+
+```sh
+mnscloud-agent-rust self-update --to 1.2.3 --config /etc/mnscloud/agent-rust/agent.conf
+```

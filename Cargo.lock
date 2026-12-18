@@ -965,6 +965,7 @@ dependencies = [
  "nix",
  "semver",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

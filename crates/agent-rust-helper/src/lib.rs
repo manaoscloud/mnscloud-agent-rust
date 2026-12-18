@@ -446,6 +446,60 @@ pub fn valid_version(version: &str) -> bool {
 pub fn activate_release(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, String)> {
     let parsed_version = semver::Version::parse(version)
         .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
+    // Every byte installed or kept for audit comes from this single verified read (no TOCTOU).
+    let VerifiedRelease {
+        binary,
+        sums: sum_bytes,
+        signature: sig_bytes,
+    } = verify_staged_release(version, config)?;
+    let floor = read_floor(config)?;
+    if parsed_version < floor {
+        return Err((
+            ErrorCode::InvalidVersion,
+            "release is below anti-rollback floor".into(),
+        ));
+    }
+    let release = config.releases_root.join(version);
+    install_release(&release, &binary, &sum_bytes, &sig_bytes, config)?;
+    fs::create_dir_all(&config.state_dir)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let current = config.releases_root.join("current");
+    let previous = config.releases_root.join("previous");
+    let tmp = config
+        .releases_root
+        .join(format!(".current-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(version, &tmp)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if fs::symlink_metadata(&current).is_ok() {
+        let old =
+            fs::read_link(&current).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let _ = fs::remove_file(&previous);
+        std::os::unix::fs::symlink(old, &previous)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    }
+    fs::rename(&tmp, &current).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    File::open(&config.releases_root)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    Ok(())
+}
+
+/// Bytes of a staged release that passed every verification, read once from disk.
+#[derive(Debug)]
+pub struct VerifiedRelease {
+    pub binary: Vec<u8>,
+    pub sums: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// Verify every release property checked by activation without changing host state.
+pub fn verify_staged_release(
+    version: &str,
+    config: &HelperConfig,
+) -> Result<VerifiedRelease, (ErrorCode, String)> {
+    semver::Version::parse(version)
+        .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
     let staging = config.staging_dir.join(version);
     let sum_bytes = read_capped(&staging.join("SHA256SUMS"), 64 * 1024)?;
     let sig_bytes = read_capped(&staging.join("SHA256SUMS.minisig"), 4 * 1024)?;
@@ -504,37 +558,11 @@ pub fn activate_release(version: &str, config: &HelperConfig) -> Result<(), (Err
         ));
     }
     let binary = extract_binary(&tarball).map_err(|m| (ErrorCode::VerificationFailed, m))?;
-    let floor = read_floor(config)?;
-    if parsed_version < floor {
-        return Err((
-            ErrorCode::InvalidVersion,
-            "release is below anti-rollback floor".into(),
-        ));
-    }
-    let release = config.releases_root.join(version);
-    install_release(&release, &binary, &sum_bytes, &sig_bytes, config)?;
-    fs::create_dir_all(&config.state_dir)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    let current = config.releases_root.join("current");
-    let previous = config.releases_root.join("previous");
-    let tmp = config
-        .releases_root
-        .join(format!(".current-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(version, &tmp)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    if fs::symlink_metadata(&current).is_ok() {
-        let old =
-            fs::read_link(&current).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        let _ = fs::remove_file(&previous);
-        std::os::unix::fs::symlink(old, &previous)
-            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    }
-    fs::rename(&tmp, &current).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    File::open(&config.releases_root)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    Ok(())
+    Ok(VerifiedRelease {
+        binary,
+        sums: sum_bytes,
+        signature: sig_bytes,
+    })
 }
 pub fn rollback_release(config: &HelperConfig) -> Result<String, (ErrorCode, String)> {
     let target = fs::read_link(config.releases_root.join("previous")).map_err(|_| {
