@@ -162,7 +162,7 @@ impl From<nix::Error> for InstallError {
 
 fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     installer::validate_args(&args).map_err(InstallError::Validation)?;
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("MNSCLOUD_AGENT_VERSION");
     if args.dry_run {
         installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))
             .map_err(|e| InstallError::Validation(e.to_string()))?;

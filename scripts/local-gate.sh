@@ -40,6 +40,7 @@ printf 'GATE STEP OK: rust-target\n'
 apt-get update -qq
 apt-get install -y -qq curl musl-tools
 printf 'GATE STEP OK: musl-tools\n'
+! grep -rn CARGO_PKG_VERSION crates || { echo 'use MNSCLOUD_AGENT_VERSION (VERSION file), not CARGO_PKG_VERSION' >&2; exit 1; }
 cargo clippy --locked --workspace --all-targets -- -D warnings
 printf 'GATE STEP OK: clippy\n'
 cargo test --locked --workspace
