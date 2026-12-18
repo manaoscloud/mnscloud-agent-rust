@@ -199,11 +199,17 @@ where
         },
     )
     .map_err(|e| e.to_string())?;
-    helper
+    // A refused activation (anti-rollback floor, bad signature, helper down) changes nothing on the
+    // host, so the marker must go too; otherwise every later update is refused as already pending.
+    if let Err(error) = helper
         .call(agent_rust_helper::Operation::ActivateRelease {
             version: version.to_owned(),
         })
-        .await?;
+        .await
+    {
+        let _ = fs::remove_file(pending_path);
+        return Err(error);
+    }
     helper
         .call(agent_rust_helper::Operation::RestartAgent)
         .await
@@ -380,5 +386,40 @@ mod tests {
             serde_json::from_slice(&fs::read(root.path().join("pending.json")).unwrap()).unwrap();
         assert!(marker.job_uuid.is_empty());
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refused_activation_leaves_no_pending_marker() {
+        struct RefusingHelper;
+        impl UpdateHelper for RefusingHelper {
+            fn call(&self, _operation: agent_rust_helper::Operation) -> HelperCall<'_> {
+                Box::pin(async { Err("release is below anti-rollback floor".to_string()) })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("source/1.2.3");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("SHA256SUMS"), "sums").unwrap();
+        fs::write(source_dir.join("SHA256SUMS.minisig"), "sig").unwrap();
+        let source = LocalDirSource {
+            root: root.path().join("source"),
+        };
+        let pending = root.path().join("pending.json");
+        let error = orchestrate(
+            &source,
+            &RefusingHelper,
+            "1.2.3",
+            &root.path().join("stage/1.2.3"),
+            &pending,
+            &root.path().join("releases"),
+            String::new(),
+            None,
+            "v1.2.3".into(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("anti-rollback floor"));
+        assert!(!pending.exists(), "a refused activation must not block the next update");
     }
 }
