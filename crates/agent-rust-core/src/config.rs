@@ -1,0 +1,110 @@
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
+pub const DEFAULT_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust/identity.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfig {
+    pub api_base: String,
+    pub enrollment_token: Option<String>,
+    pub proxy: Option<String>,
+    pub request_timeout_ms: u64,
+    pub heartbeat_interval_ms: u64,
+    pub poll_interval_ms: u64,
+    pub job_wait_seconds: u64,
+    pub config_path: PathBuf,
+    pub identity_path: PathBuf,
+}
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            api_base: "https://dev1.publichost.cloud".into(),
+            enrollment_token: None,
+            proxy: None,
+            request_timeout_ms: 30_000,
+            heartbeat_interval_ms: 60_000,
+            poll_interval_ms: 15_000,
+            job_wait_seconds: 20,
+            config_path: DEFAULT_CONFIG_PATH.into(),
+            identity_path: DEFAULT_IDENTITY_PATH.into(),
+        }
+    }
+}
+pub fn parse_key_values(input: &str) -> BTreeMap<String, String> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            Some((
+                key.trim().to_ascii_lowercase(),
+                value.trim().trim_matches('"').to_string(),
+            ))
+        })
+        .collect()
+}
+impl AgentConfig {
+    pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let values = parse_key_values(&fs::read_to_string(path)?);
+        let mut config = Self {
+            config_path: path.to_owned(),
+            ..Self::default()
+        };
+        config.api_base = values.get("api_base").cloned().unwrap_or(config.api_base);
+        config.enrollment_token = values.get("enrollment_token").cloned();
+        config.proxy = values
+            .get("proxy")
+            .or_else(|| values.get("http_proxy"))
+            .cloned();
+        for (key, target) in [
+            ("request_timeout_ms", &mut config.request_timeout_ms),
+            ("heartbeat_interval_ms", &mut config.heartbeat_interval_ms),
+            ("poll_interval_ms", &mut config.poll_interval_ms),
+            ("job_wait_seconds", &mut config.job_wait_seconds),
+        ] {
+            if let Some(value) = values.get(key) {
+                *target = value.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid {key}"))
+                })?;
+            }
+        }
+        Ok(config)
+    }
+    pub fn with_paths(
+        mut self,
+        config_path: impl Into<PathBuf>,
+        identity_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.config_path = config_path.into();
+        self.identity_path = identity_path.into();
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_deno_compatible_keys_and_comments() {
+        let values = parse_key_values("# comment\nAPI_BASE=\"https://api.example\"\nproxy=http://proxy\nheartbeat_interval_ms=1234\n");
+        assert_eq!(values.get("api_base").unwrap(), "https://api.example");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.conf");
+        fs::write(
+            &path,
+            "api_base=https://api.example\nenrollment_token=secret\nheartbeat_interval_ms=1234\n",
+        )
+        .unwrap();
+        let config = AgentConfig::from_file(&path).unwrap();
+        assert_eq!(config.heartbeat_interval_ms, 1234);
+        assert_eq!(config.enrollment_token.as_deref(), Some("secret"));
+    }
+}

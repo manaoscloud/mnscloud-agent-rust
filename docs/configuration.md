@@ -1,0 +1,16 @@
+# Rust Agent configuration
+
+The default configuration is `/etc/mnscloud/agent-rust/agent.conf`, one `KEY=VALUE` entry per line.
+Blank lines and lines beginning with `#` are ignored. The identity is stored separately at
+`/var/lib/mnscloud/agent-rust/identity.json` with mode `0600`; it is written by temporary-file,
+`fsync`, and rename.
+
+Supported keys are `api_base`, `enrollment_token`, `proxy` (or `http_proxy`),
+`request_timeout_ms`, `heartbeat_interval_ms`, `poll_interval_ms`, and `job_wait_seconds`.
+These are the R1a equivalents of the Deno Agent's `agent.api_base`, `agent.request_timeout_ms`,
+`agent.poll_interval_ms`, `agent.job_wait_seconds`, and `agent.heartbeat_interval_ms`. Deno keys
+that have no R1a behavior (`name`, `hostname`, `host_metrics_enabled`,
+`host_metrics_interval_ms`, `eventlog_interval_seconds`, `transfer_timeout_ms`,
+`transfer_max_bytes`, module command keys, recording/media roots, and capability overrides) are
+intentionally not accepted yet; they will not silently change Rust behavior.
+The `run` command accepts `--config` and `--identity` overrides for tests. Tokens are never logged.
