@@ -23,6 +23,9 @@ jobs:
         run: apt-get update -qq && apt-get install -y -qq musl-tools xz-utils file && scripts/install-zigbuild.sh
       - name: Format
         run: cargo fmt --all --check
+      - name: Release version source
+        # Binaries report and verify the VERSION file; the Cargo package version is a fixed 0.1.0.
+        run: "! grep -rn CARGO_PKG_VERSION crates"
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests

@@ -193,7 +193,7 @@ impl Default for HelperConfig {
             trusted_keys: Vec::new(),
             operation_timeout: Duration::from_secs(30),
             request_deadline: Duration::from_secs(5),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
             systemctl_path: "systemctl".into(),
         }
