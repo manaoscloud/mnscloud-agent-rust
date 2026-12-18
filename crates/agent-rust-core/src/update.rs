@@ -420,6 +420,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("anti-rollback floor"));
-        assert!(!pending.exists(), "a refused activation must not block the next update");
+        assert!(
+            !pending.exists(),
+            "a refused activation must not block the next update"
+        );
     }
 }
