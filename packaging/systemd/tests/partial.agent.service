@@ -1,0 +1,7 @@
+[Service]
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/mnscloud/agent-rust /var/log/mnscloud/agent-rust
+CapabilityBoundingSet=

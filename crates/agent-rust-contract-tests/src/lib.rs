@@ -2,7 +2,10 @@
 
 #[cfg(test)]
 mod tests {
-    use agent_rust_core::{HeartbeatRequest, JobLeaseResponse, ProtocolEnvelope};
+    use agent_rust_core::{
+        CompleteRequest, FailRequest, HeartbeatRequest, JobLeaseResponse, ProgressRequest,
+        ProtocolEnvelope,
+    };
     use jsonschema::validator_for;
     use serde_json::Value;
     use std::{
@@ -109,6 +112,76 @@ mod tests {
             let typed: ProtocolEnvelope = serde_json::from_value(original.clone()).unwrap();
             let round_tripped = serde_json::to_value(typed).unwrap();
             assert_eq!(round_tripped, original, "{}", fixture.display());
+        }
+    }
+
+    #[test]
+    fn rust_request_builders_validate_against_protocol_schemas() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agent-protocol/v1/protocol");
+        let cases = [
+            (
+                "enroll-request",
+                serde_json::json!({"enrollmentToken":"test","agentUUID":"11111111-1111-4111-8111-111111111111"}),
+            ),
+            (
+                "heartbeat-request",
+                serde_json::to_value(HeartbeatRequest {
+                    hostname: Some("host".into()),
+                    os: Some("linux".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            (
+                "lease-request",
+                serde_json::json!({"limit":3,"waitSeconds":20}),
+            ),
+            (
+                "progress-request",
+                serde_json::to_value(ProgressRequest {
+                    job_uuid: String::new(),
+                    job_type: "linux.status".into(),
+                    lease_token: None,
+                    step: Some("start".into()),
+                    percent: Some(1),
+                    message: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "complete-request",
+                serde_json::to_value(CompleteRequest {
+                    job_uuid: String::new(),
+                    job_type: "linux.status".into(),
+                    lease_token: None,
+                    result: Some(serde_json::json!({})),
+                    message: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "fail-request",
+                serde_json::to_value(FailRequest {
+                    job_uuid: String::new(),
+                    job_type: "linux.status".into(),
+                    lease_token: None,
+                    error_code: Some("AGENT_JOB_FAILED".into()),
+                    message: Some("unsupported".into()),
+                    result: None,
+                })
+                .unwrap(),
+            ),
+        ];
+        for (name, value) in cases {
+            let schema: Value = serde_json::from_str(
+                &fs::read_to_string(root.join(format!("{name}.schema.json"))).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                validator_for(&schema).unwrap().is_valid(&value),
+                "{name}: {value}"
+            );
         }
     }
 }

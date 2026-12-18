@@ -72,10 +72,14 @@ jobs:
           VERSION: ${{ steps.release-tag.outputs.version }}
         run: |
           set -euo pipefail
+          export MNSCLOUD_AGENT_GIT_REF="$(git rev-parse HEAD)"
+          export MNSCLOUD_AGENT_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           cargo build --locked --release --target x86_64-unknown-linux-musl
           cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
           file target/aarch64-unknown-linux-musl/release/mnscloud-agent-rust | grep -E 'ARM aarch64.*statically linked'
           file target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust | grep -E 'x86-64.*static'
+          actual_version="$(target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust version | sed -n 's/.*"version":"\([^"]*\).*/\1/p')"
+          [[ "$actual_version" == "$VERSION" ]] || { echo "version mismatch: $actual_version != $VERSION" >&2; exit 1; }
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             tar -C "target/$target/release" -czf "mnscloud-agent-rust-$VERSION-$target.tar.gz" mnscloud-agent-rust
           done

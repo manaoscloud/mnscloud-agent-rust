@@ -89,7 +89,23 @@ jobs:
       - name: Make x86_64 binary executable
         run: chmod +x target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust
       - name: Run version in ${{ matrix.name }}
-        run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/work:ro" "${{ matrix.image }}" /work/mnscloud-agent-rust version
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d)"
+          : > "$d/tar"
+          : > "$d/sums"
+          : > "$d/sig"
+          printf token > "$d/token"
+          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/work:ro" -v "$d:/inputs:ro" "${{ matrix.image }}" sh -c '
+            set -eu
+            /work/mnscloud-agent-rust version
+            /work/mnscloud-agent-rust install --help >/dev/null
+            set +e
+            /work/mnscloud-agent-rust install --tarball /inputs/tar --sums /inputs/sums --signature /inputs/sig --api-base https://example.invalid --enrollment-token-file /inputs/token --dry-run
+            status=$?
+            set -e
+            [ "$status" -eq 3 ]
+          '
 
   security:
     uses: manaoscloud/mnscloud-runtime-kit/.github/workflows/security-scan.yml@main

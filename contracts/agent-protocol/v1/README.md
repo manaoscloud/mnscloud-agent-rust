@@ -16,9 +16,8 @@ Envelope notes
   It belongs to the request envelope; it must never be copied inside `result`.
 - `leaseToken` is conditionally required by fenced job handlers (notably filesystem transfer and
   any future fenced job); it is the exact token returned by leasing.
-- Lease requests are bounded by the API at 10. The Deno Agent sends `{limit: 3}` and the Rust
-  Agent must send 3 too. The API clamps/normalizes some values, so the contract describes what an
-  Agent must send, not every HTTP-side normalization.
+- Lease requests are bounded by the API at 10. R1 sends `{limit: 1}` because it has one in-flight
+  lane; additional lanes may be introduced later.
 - Progress `percent` is 0..100 and `message` is at most 500 characters. Fail `errorCode` is at
   most 80 characters and `message` at most 500 characters. The API may clamp/trim values.
 - Heartbeat keeps `additionalProperties: true` for forward compatibility, while known fields are

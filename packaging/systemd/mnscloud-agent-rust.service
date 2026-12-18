@@ -1,0 +1,27 @@
+[Unit]
+Description=MNSCloud Rust Agent
+After=network-online.target mnscloud-agent-rust-helper.service
+Wants=network-online.target mnscloud-agent-rust-helper.service
+
+[Service]
+User=mnscloud-agent
+Group=mnscloud-agent
+ExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust run --config /etc/mnscloud/agent-rust/agent.conf
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/mnscloud/agent-rust /var/log/mnscloud/agent-rust
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
