@@ -45,13 +45,16 @@ jobs:
           git fetch --force --tags origin
           tag=""
           while IFS= read -r candidate; do
-            if [[ "$(git rev-list -n 1 "${candidate}^{commit}")" == "${GITHUB_SHA}" ]]; then
+            # tag_only releases tag a release commit (VERSION + manifest) whose parent is the merge.
+            commit="$(git rev-list -n 1 "${candidate}^{commit}")"
+            parent="$(git rev-parse --verify --quiet "${commit}^1" || true)"
+            if [[ "$commit" == "${GITHUB_SHA}" || "$parent" == "${GITHUB_SHA}" ]]; then
               tag="$candidate"
               break
             fi
           done < <(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname)
           [[ -n "$tag" ]] || {
-            echo "No semver v*.*.* tag points at ${GITHUB_SHA}" >&2
+            echo "No semver v*.*.* tag points at ${GITHUB_SHA} or its release commit" >&2
             exit 1
           }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
