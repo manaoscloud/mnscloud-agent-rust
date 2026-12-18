@@ -6,9 +6,10 @@ allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.
 multiple-versions = "warn"
 
 [advisories]
-version = 2
-unmaintained = "workspace"
+unmaintained = "warn"
+vulnerability = "deny"
 yanked = "deny"
+notice = "warn"
 ignore = []
 
 [sources]

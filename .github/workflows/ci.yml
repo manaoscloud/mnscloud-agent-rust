@@ -30,13 +30,13 @@ jobs:
       - name: Dependency policy
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-deny@0.18.3
+          tool: cargo-deny@0.22.3
       - name: Run dependency policy
         run: cargo deny check
       - name: Advisory audit
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-audit@0.21.2
+          tool: cargo-audit@0.23.0
       - name: Run advisory audit
         run: cargo audit
       - name: Build x86_64 musl

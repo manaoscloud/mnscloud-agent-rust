@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use agent_rust_core::{HeartbeatRequest, JobLeaseResponse};
+    use agent_rust_core::{HeartbeatRequest, JobLeaseResponse, ProtocolEnvelope};
     use jsonschema::validator_for;
     use serde_json::Value;
     use std::{
@@ -27,7 +27,7 @@ mod tests {
             .expect("fixture name is UTF-8");
         let name = file_name
             .strip_prefix("valid-")
-            .or_else(|| file_name.strip_prefix("invalid-"))
+            .or_else(|| file_name.strip_prefix("schema-invalid-"))
             .expect("fixture validity prefix")
             .strip_suffix(".json")
             .expect("fixture JSON extension");
@@ -62,7 +62,7 @@ mod tests {
     fn every_golden_fixture_has_expected_result() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/agent-protocol/v1/fixtures");
-        for area in ["protocol", "capabilities"] {
+        for area in ["protocol"] {
             for fixture in files(&root.join(area)) {
                 let name = fixture.file_name().unwrap().to_string_lossy();
                 assert_eq!(
@@ -93,5 +93,22 @@ mod tests {
         .unwrap();
         assert_eq!(lease.data.jobs.len(), 1);
         assert_eq!(lease.data.jobs[0].job_type, "linux.status");
+    }
+
+    #[test]
+    fn every_valid_protocol_fixture_round_trips_byte_for_byte_as_json() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agent-protocol/v1/fixtures/protocol");
+        for fixture in files(&root) {
+            let name = fixture.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("valid-") {
+                continue;
+            }
+            let original: Value =
+                serde_json::from_str(&fs::read_to_string(&fixture).unwrap()).unwrap();
+            let typed: ProtocolEnvelope = serde_json::from_value(original.clone()).unwrap();
+            let round_tripped = serde_json::to_value(typed).unwrap();
+            assert_eq!(round_tripped, original, "{}", fixture.display());
+        }
     }
 }

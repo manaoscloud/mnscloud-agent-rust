@@ -1,70 +1,36 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20heartbeat%20request.schema.json",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20heartbeat-request.schema.json",
   "title": "Agent heartbeat request",
-  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:562-718; mnscloud-agent/main.ts:2071-2118. API ignores unknown top-level fields.",
+  "$comment": "Source: mnscloud-agent/main.ts:2071-2116; mnscloud-api/routes/agentRoute.ts:562-709; services/agentRuntimeService.ts:820-847. The API normalizes hostname/version/build fields, os and uptimeSeconds; unknown top-level fields remain forward-compatible.",
   "type": "object",
   "properties": {
-    "name": {
-      "type": "string"
-    },
-    "hostname": {
-      "type": "string"
-    },
-    "version": {
-      "type": "string"
-    },
-    "buildRef": {
-      "type": "string"
-    },
-    "buildDate": {
-      "type": "string",
-      "format": "date-time"
-    },
-    "updateChannel": {
-      "type": "string"
-    },
-    "uptimeSeconds": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "capabilities": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "boolean"
-      }
-    },
-    "privateAddresses": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "hostMetrics": {
-      "type": "object"
-    },
-    "hostSnapshot": {
-      "type": "object"
-    },
-    "runtimeVersions": {
-      "type": "array",
-      "items": {
-        "type": "object"
-      }
-    },
-    "securityInventory": {
-      "type": "object"
-    },
-    "cyberSecurityStatus": {
-      "type": "object"
-    },
-    "voipLoad": {
-      "type": "array",
-      "items": {
-        "type": "object"
-      }
-    }
+    "name": {"type": "string"},
+    "hostname": {"type": "string"},
+    "version": {"type": "string"},
+    "buildRef": {"type": "string"},
+    "buildDate": {"type": "string", "format": "date-time"},
+    "updateChannel": {"type": "string"},
+    "os": {"type": "string", "enum": ["linux", "windows", "macos", "other"]},
+    "uptimeSeconds": {"type": "integer", "minimum": 0},
+    "recordingsRoots": {"type": "array", "items": {"type": "string"}},
+    "recordingMounts": {"type": "array", "items": {"type": "object", "required": ["hostRoot", "containerRoot"], "properties": {"hostRoot": {"type": "string"}, "containerRoot": {"type": "string"}}, "additionalProperties": true}},
+    "mediaRoots": {"type": "array", "items": {"type": "string"}},
+    "mediaMounts": {"type": "array", "items": {"type": "object", "required": ["hostRoot", "containerRoot"], "properties": {"hostRoot": {"type": "string"}, "containerRoot": {"type": "string"}}, "additionalProperties": true}},
+    "runtimeVersions": {"type": "array", "items": {"type": "object", "required": ["product", "version"], "properties": {"product": {"type": "string"}, "version": {"type": "string"}, "buildRef": {"type": ["string", "null"]}, "buildDate": {"type": ["string", "null"], "format": "date-time"}, "updateChannel": {"type": "string"}}, "additionalProperties": false}},
+    "webapps": {"type": ["object", "null"], "additionalProperties": true},
+    "capabilities": {"type": "object", "additionalProperties": {"type": "boolean"}},
+    "sbcRuntime": {"type": ["object", "null"], "required": ["nodeUUID", "engine"], "properties": {"nodeUUID": {"type": "string", "format": "uuid"}, "engine": {"const": "opensips"}, "needsSync": {"type": "boolean"}}, "additionalProperties": true},
+    "softswitchRuntime": {"type": ["object", "null"], "required": ["nodeUUID", "engine"], "properties": {"nodeUUID": {"type": "string", "format": "uuid"}, "engine": {"const": "kamailio"}, "needsSync": {"type": "boolean"}, "inventory": {"type": "object", "additionalProperties": true}}, "additionalProperties": true},
+    "pabxPresence": {"type": ["object", "null"], "additionalProperties": true},
+    "securityInventory": {"type": "object", "required": ["supported"], "properties": {"supported": {"const": true}, "hash": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}, "collectedAt": {"type": ["string", "null"], "format": "date-time"}}, "additionalProperties": true},
+    "cyberSecurityStatus": {"type": "object", "additionalProperties": true},
+    "hostMetrics": {"type": "object", "additionalProperties": true},
+    "hostSnapshot": {"type": "object", "additionalProperties": true},
+    "voipLoad": {"type": "array", "items": {"type": "object", "required": ["engine", "observedAt"], "properties": {"engine": {"type": "string", "enum": ["freeswitch", "asterisk"]}, "observedAt": {"type": "string", "format": "date-time"}, "activeCalls": {"type": ["integer", "null"], "minimum": 0}, "activeChannels": {"type": ["integer", "null"], "minimum": 0}, "sessionsPerSecond": {"type": ["integer", "null"], "minimum": 0}, "channelStartsPeakPerSecond": {"type": ["integer", "null"], "minimum": 0}}, "additionalProperties": true}},
+    "openvaultStatus": {"type": ["object", "null"], "required": ["state"], "properties": {"state": {"type": "string", "enum": ["unsealed", "sealed", "uninitialized", "unreachable"]}, "sealType": {"type": ["string", "null"]}, "tlsNotAfter": {"type": ["string", "null"], "format": "date-time"}}, "additionalProperties": false},
+    "privateAddresses": {"type": "array", "items": {"type": "string"}},
+    "publicIpv6Addresses": {"type": "array", "items": {"type": "string"}}
   },
   "additionalProperties": true
 }
-

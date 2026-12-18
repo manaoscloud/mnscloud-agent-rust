@@ -20,25 +20,80 @@ pub struct Heartbeat {
 
 /// Flat heartbeat body sent to `/api/v1/agent/heartbeat`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct HeartbeatRequest {
     pub name: Option<String>,
     pub hostname: Option<String>,
     pub version: Option<String>,
-    #[serde(rename = "buildRef")]
     pub build_ref: Option<String>,
-    #[serde(rename = "buildDate")]
     pub build_date: Option<String>,
-    #[serde(rename = "updateChannel")]
     pub update_channel: Option<String>,
-    #[serde(rename = "uptimeSeconds")]
     pub uptime_seconds: Option<u64>,
-    #[serde(default)]
     pub capabilities: Option<std::collections::BTreeMap<String, bool>>,
-    #[serde(default)]
+    pub os: Option<String>,
+    pub recordings_roots: Option<Vec<String>>,
+    pub recording_mounts: Option<Vec<Mount>>,
+    pub media_roots: Option<Vec<String>>,
+    pub media_mounts: Option<Vec<Mount>>,
+    pub runtime_versions: Option<Vec<serde_json::Value>>,
+    pub webapps: Option<serde_json::Value>,
+    pub sbc_runtime: Option<serde_json::Value>,
+    pub softswitch_runtime: Option<serde_json::Value>,
+    pub pabx_presence: Option<serde_json::Value>,
+    pub security_inventory: Option<serde_json::Value>,
+    pub cyber_security_status: Option<serde_json::Value>,
+    pub host_metrics: Option<serde_json::Value>,
+    pub host_snapshot: Option<serde_json::Value>,
+    pub voip_load: Option<Vec<serde_json::Value>>,
+    pub openvault_status: Option<serde_json::Value>,
     pub private_addresses: Option<Vec<String>>,
+    pub public_ipv6_addresses: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Mount {
+    pub host_root: String,
+    pub container_root: String,
+}
+
+/// Untyped envelope used until a capability phase supplies its typed payload/result.
+/// serde_json::Value is intentional: protocol envelopes preserve unknown fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct ProtocolEnvelope(pub serde_json::Value);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteRequest {
+    pub job_type: String,
+    pub lease_token: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FailRequest {
+    pub job_type: String,
+    pub lease_token: Option<String>,
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+    pub result: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressRequest {
+    pub job_type: String,
+    pub lease_token: Option<String>,
+    pub step: Option<String>,
+    pub percent: Option<u8>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct JobLease {
     pub id: String,
     pub capability: String,
@@ -73,6 +128,7 @@ pub struct JobLeaseData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct JobLeaseResult {
     pub lease_id: String,
     pub ok: bool,

@@ -1,135 +1,23 @@
 {
   "version": "1",
   "protocol": "agent-v1",
+  "description": "Index only. Capability payload/result schemas are owned by the phase that ports the real handler.",
   "capabilities": {
-    "linux.status": {
-      "jobTypes": [
-        "linux.status"
-      ],
-      "payloadSchema": "capabilities/status.payload.schema.json",
-      "resultSchema": "capabilities/status.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9099, host-resources.ts"
-    },
-    "linux.service.manage": {
-      "jobTypes": [
-        "linux.service.manage"
-      ],
-      "payloadSchema": "capabilities/service.payload.schema.json",
-      "resultSchema": "capabilities/service.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9099"
-    },
-    "linux.package.install": {
-      "jobTypes": [
-        "linux.package.install"
-      ],
-      "payloadSchema": "capabilities/package.payload.schema.json",
-      "resultSchema": "capabilities/package.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9099"
-    },
-    "linux.file.manage": {
-      "jobTypes": [
-        "linux.file.manage"
-      ],
-      "payloadSchema": "capabilities/file.payload.schema.json",
-      "resultSchema": "capabilities/file.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9099"
-    },
-    "mnscloud.filesystem.transfer.v1": {
-      "jobTypes": [
-        "filesystem.transfer"
-      ],
-      "payloadSchema": "capabilities/transfer.payload.schema.json",
-      "resultSchema": "capabilities/transfer.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9105, main.ts:2307"
-    },
-    "mnscloud.dns.probe": {
-      "jobTypes": [
-        "dns.probe"
-      ],
-      "payloadSchema": "capabilities/dns-probe.payload.schema.json",
-      "resultSchema": "capabilities/dns-probe.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9153, dns-probe.ts:1"
-    },
-    "mnscloud.dns.monitor": {
-      "jobTypes": [
-        "dns.monitor"
-      ],
-      "payloadSchema": "capabilities/dns-monitor.payload.schema.json",
-      "resultSchema": "capabilities/dns-monitor.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9155, dns-monitor.ts:1"
-    },
-    "mnscloud.agent.update": {
-      "jobTypes": [
-        "runtime.update"
-      ],
-      "payloadSchema": "capabilities/agent-update.payload.schema.json",
-      "resultSchema": "capabilities/agent-update.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9125, main.ts:5243"
-    },
-    "security.logs.read": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/security-logs.payload.schema.json",
-      "resultSchema": "capabilities/security-logs.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:8664"
-    },
-    "security.nftables.manage": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/nftables.payload.schema.json",
-      "resultSchema": "capabilities/nftables.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7235"
-    },
-    "security.crowdsec.manage": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/crowdsec.payload.schema.json",
-      "resultSchema": "capabilities/crowdsec.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:6910"
-    },
-    "cyber.security.posture.v1": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/posture.payload.schema.json",
-      "resultSchema": "capabilities/posture.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7681"
-    },
-    "cyber.security.patch.v1": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/patch.payload.schema.json",
-      "resultSchema": "capabilities/patch.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7586"
-    },
-    "cyber.security.patch.simulate.v1": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/patch-simulate.payload.schema.json",
-      "resultSchema": "capabilities/patch-simulate.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7513"
-    },
-    "cyber.security.patch.reboot.v1": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/patch-reboot.payload.schema.json",
-      "resultSchema": "capabilities/patch-reboot.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7586"
-    },
-    "cyber.security.network-device.v1": {
-      "jobTypes": [
-        "cyber.security"
-      ],
-      "payloadSchema": "capabilities/network-device.payload.schema.json",
-      "resultSchema": "capabilities/network-device.result.schema.json",
-      "denoSource": "mnscloud-agent/main.ts:9111, main.ts:7717"
-    }
+    "linux.status": {"jobTypes": [], "note": "Feature gate only; no linux.status job is leased or dispatched.", "innerCommands": [], "denoHandler": null, "denoPayloadParsing": null, "apiJobSource": null, "schema": null, "portedIn": "R3"},
+    "linux.service.manage": {"jobTypes": [], "note": "Feature gate used by cyber.security service operations; no standalone job.", "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:6904-7008", "denoPayloadParsing": "mnscloud-agent/main.ts:6911-6946", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R3"},
+    "linux.package.install": {"jobTypes": [], "note": "Feature gate used by cyber.security package operations; no standalone job.", "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:6426-6427", "denoPayloadParsing": "mnscloud-agent/main.ts:6426-6427", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R3"},
+    "linux.file.manage": {"jobTypes": [], "note": "Capability declaration only; no standalone job is leased or dispatched.", "innerCommands": [], "denoHandler": null, "denoPayloadParsing": null, "apiJobSource": null, "schema": null, "portedIn": "R3"},
+    "mnscloud.filesystem.transfer.v1": {"jobTypes": ["filesystem.transfer"], "innerCommands": ["sync", "delete"], "denoHandler": "mnscloud-agent/main.ts:2307-2440, 9105-9107", "denoPayloadParsing": "mnscloud-agent/main.ts:2307-2359", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1696-1702; services/filesystemTransferService.ts:398", "schema": null, "portedIn": "R3"},
+    "mnscloud.dns.probe": {"jobTypes": ["dns.probe"], "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:8599-8641, 9153-9154", "denoPayloadParsing": "mnscloud-agent/main.ts:8607", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1719-1723; services/dnsProbeService.ts:97", "schema": null, "portedIn": "R3"},
+    "mnscloud.dns.monitor": {"jobTypes": ["dns.monitor"], "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:8643-8662, 9155-9156", "denoPayloadParsing": "mnscloud-agent/main.ts:8643", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1725-1729; services/dnsMonitorService.ts:105", "schema": null, "portedIn": "R3"},
+    "mnscloud.agent.update": {"jobTypes": ["runtime.update"], "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:5243-5320, 9125-9126", "denoPayloadParsing": "mnscloud-agent/main.ts:5248-5255", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1603-1619", "schema": null, "portedIn": "R3"},
+    "security.logs.read": {"jobTypes": ["logs.config.refresh"], "innerCommands": [], "denoHandler": "mnscloud-agent/main.ts:8664-8680, 9151-9152", "denoPayloadParsing": null, "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1704-1717", "schema": null, "portedIn": "R3"},
+    "security.nftables.manage": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.install", "cyber.security.profile.apply"], "denoHandler": "mnscloud-agent/main.ts:7780-7967, 9109-9112", "denoPayloadParsing": "mnscloud-agent/main.ts:7785-7790, 6911-6946", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "security.crowdsec.manage": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.install", "cyber.security.profile.apply"], "denoHandler": "mnscloud-agent/main.ts:7780-7967, 6904-7008", "denoPayloadParsing": "mnscloud-agent/main.ts:7785-7790, 6911-6946", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "cyber.security.posture.v1": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.posture", "cyber.security.antivirus"], "denoHandler": "mnscloud-agent/main.ts:7681-7728, 7780-7796", "denoPayloadParsing": "mnscloud-agent/main.ts:7688-7690", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "cyber.security.patch.v1": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.patch"], "denoHandler": "mnscloud-agent/main.ts:7513-7643, 7780-7892", "denoPayloadParsing": "mnscloud-agent/main.ts:7586-7595", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "cyber.security.patch.simulate.v1": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.patch.simulate"], "denoHandler": "mnscloud-agent/main.ts:7440-7550, 7780-7892", "denoPayloadParsing": "mnscloud-agent/main.ts:7521-7530", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "cyber.security.patch.reboot.v1": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.patch"], "denoHandler": "mnscloud-agent/main.ts:7586-7643, 7780-7892", "denoPayloadParsing": "mnscloud-agent/main.ts:7586-7595", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"},
+    "cyber.security.network-device.v1": {"jobTypes": ["cyber.security"], "innerCommands": ["cyber.security.network-device"], "denoHandler": "mnscloud-agent/main.ts:7733-7777, 7780-7903", "denoPayloadParsing": "mnscloud-agent/main.ts:7749-7750", "apiJobSource": "mnscloud-api/services/agentRuntimeService.ts:1821-1830", "schema": null, "portedIn": "R4"}
   }
 }
-

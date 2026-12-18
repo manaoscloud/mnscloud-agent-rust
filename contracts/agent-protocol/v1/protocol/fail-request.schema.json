@@ -2,20 +2,24 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20fail-request.schema.json",
   "title": "Agent fail-request",
-  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:1029-1074; main.ts:2189-2210. API ignores additional properties.",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:1029-1074; services/agentRuntimeService.ts:2273-2290; main.ts:2189-2210. jobType selects the handler. leaseToken is conditionally required by fenced job handlers.",
   "type": "object",
+  "required": ["jobType"],
   "properties": {
     "jobType": {
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "leaseToken": {
       "type": "string"
     },
     "errorCode": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 80
     },
     "message": {
-      "type": "string"
+      "type": "string",
+      "maxLength": 500
     },
     "result": {
       "type": "object"
