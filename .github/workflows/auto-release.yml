@@ -1,0 +1,75 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: manaoscloud/mnscloud-runtime-kit/.github/workflows/auto-release.yml@main
+    with:
+      tag_only: true
+      release_script: scripts/release-agent-rust.sh
+      version: ${{ github.event.inputs.version || '' }}
+    secrets: inherit
+
+  release-assets:
+    name: Build and attach Rust release assets
+    needs: release
+    if: needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.92.0
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - name: Install build and signing tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools gcc-aarch64-linux-gnu minisign
+      - name: Build release archives
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc cargo build --locked --release --target "$target"
+            tar -C "target/$target/release" -czf "mnscloud-agent-rust-$VERSION-$target.tar.gz" mnscloud-agent-rust
+          done
+          sha256sum mnscloud-agent-rust-*.tar.gz > SHA256SUMS
+      - name: Sign checksums
+        env:
+          AGENT_RUST_MINISIGN_KEY: ${{ secrets.AGENT_RUST_MINISIGN_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$AGENT_RUST_MINISIGN_KEY" ]] || { echo 'AGENT_RUST_MINISIGN_KEY is not configured' >&2; exit 1; }
+          keyfile="$(mktemp)"; trap 'rm -f "$keyfile"' EXIT
+          chmod 600 "$keyfile"
+          printf '%s' "$AGENT_RUST_MINISIGN_KEY" > "$keyfile"
+          minisign -S -s "$keyfile" -m SHA256SUMS -t "mnscloud-agent-rust $VERSION" -x SHA256SUMS.minisig
+      - name: Generate CycloneDX SBOM
+        run: cargo install cargo-cyclonedx --version 0.5.7 --locked && cargo cyclonedx --format json --output "mnscloud-agent-rust-$VERSION-sbom.json"
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$VERSION" mnscloud-agent-rust-*.tar.gz SHA256SUMS SHA256SUMS.minisig "mnscloud-agent-rust-$VERSION-sbom.json" --clobber
+      - name: Attest x86_64 tarball
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.2.0
+        with:
+          subject-path: mnscloud-agent-rust-${{ env.VERSION }}-x86_64-unknown-linux-musl.tar.gz
+      - name: Attest aarch64 tarball
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.2.0
+        with:
+          subject-path: mnscloud-agent-rust-${{ env.VERSION }}-aarch64-unknown-linux-musl.tar.gz

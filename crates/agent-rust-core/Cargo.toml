@@ -1,0 +1,12 @@
+[package]
+name = "agent-rust-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+minisign-verify.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

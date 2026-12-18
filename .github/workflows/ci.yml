@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: 1.92.0
+
+jobs:
+  checks:
+    name: Rust checks, tests and portable builds
+    runs-on: ubuntu-latest
+    container: docker.io/library/rust:1.92.0-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install build tools
+        run: apt-get update -qq && apt-get install -y -qq musl-tools gcc-aarch64-linux-gnu
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+      - name: Dependency policy
+        run: cargo install cargo-deny --version 0.18.3 --locked && cargo deny check
+      - name: Advisory audit
+        run: cargo install cargo-audit --version 0.22.0 --locked && cargo audit
+      - name: Build x86_64 musl
+        run: rustup target add x86_64-unknown-linux-musl && cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Build aarch64 musl
+        run: rustup target add aarch64-unknown-linux-musl && cargo build --locked --release --target aarch64-unknown-linux-musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      - name: Check aarch64 artifact
+        run: file target/aarch64-unknown-linux-musl/release/mnscloud-agent-rust | grep -E 'ARM aarch64|aarch64'
+      - name: SBOM
+        run: cargo install cargo-cyclonedx --version 0.5.7 --locked && cargo cyclonedx --format json --output mnscloud-agent-rust-sbom.json
+      - name: Upload build outputs
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
+        with:
+          name: mnscloud-agent-rust-builds
+          path: |
+            target/*/release/mnscloud-agent-rust
+            mnscloud-agent-rust-sbom.json
+      - name: Smoke test
+        run: ./target/x86_64-unknown-linux-musl/release/mnscloud-agent-rust version
+
+  smoke:
+    name: Portable smoke (${{ matrix.name }})
+    needs: checks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: centos-7, image: 'docker.io/library/centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4' }
+          - { name: rockylinux-9, image: 'docker.io/rockylinux/rockylinux:9' }
+          - { name: debian-11, image: 'docker.io/library/debian:11' }
+          - { name: debian-12, image: 'docker.io/library/debian:12' }
+          - { name: debian-13, image: 'docker.io/library/debian:13' }
+          - { name: ubuntu-20.04, image: 'docker.io/library/ubuntu:20.04' }
+          - { name: ubuntu-22.04, image: 'docker.io/library/ubuntu:22.04' }
+          - { name: ubuntu-24.04, image: 'docker.io/library/ubuntu:24.04' }
+          - { name: alpine-3, image: 'docker.io/library/alpine:3' }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Download builds
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: mnscloud-agent-rust-builds
+          path: target
+      - name: Run version in ${{ matrix.name }}
+        run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/work:ro" "${{ matrix.image }}" /work/mnscloud-agent-rust version
+
+  security:
+    name: Security scan
+    uses: manaoscloud/mnscloud-runtime-kit/.github/workflows/security-scan.yml@main
+    with:
+      opengrep_rules: rust bash
+      opengrep_exclude: target
+    secrets: inherit
