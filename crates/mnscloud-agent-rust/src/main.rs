@@ -12,7 +12,13 @@ use agent_rust_handlers_base::{
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -163,6 +169,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         // Unpredictable, private (0700) directory: never a fixed /tmp name when running as root.
         let temp = tempfile::Builder::new()
             .prefix("mnscloud-agent-install-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .map_err(|e| InstallError::Other(e.to_string()))?;
         let root = temp.path().to_path_buf();
@@ -199,6 +206,12 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     if !nix::unistd::geteuid().is_root() {
         return Err(InstallError::Validation("install must run as root".into()));
     }
+    let private_staging = tempfile::Builder::new()
+        .prefix("mnscloud-agent-install-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| InstallError::Other(e.to_string()))?;
+    let private_staging_root = private_staging.path().to_path_buf();
     let token =
         installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))?;
     let systemd_version = std::process::Command::new("systemctl")
@@ -241,6 +254,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     let helper_config = agent_rust_helper::HelperConfig {
         agent_uid: agent_user.uid.as_raw(),
         root_state_dir: agent_rust_helper::DEFAULT_ROOT_STATE_DIR.into(),
+        staging_dir: private_staging_root.clone(),
         trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
             .iter()
             .map(|key| (*key).to_owned())
@@ -287,9 +301,19 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         (&args.sums, "SHA256SUMS".into()),
         (&args.signature, "SHA256SUMS.minisig".into()),
     ] {
-        std::fs::copy(source, stage.join(name))?;
+        let destination = stage.join(name);
+        let mut input = std::fs::File::open(source)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
     }
     agent_rust_helper::activate_release(version, &helper_config)
+        .map_err(|(_, message)| std::io::Error::other(message))?;
+    agent_rust_helper::write_initial_floor(&helper_config, version)
         .map_err(|(_, message)| std::io::Error::other(message))?;
     let level = installer::rendered_units(&String::from_utf8_lossy(&systemd_version.stdout))
         .map_err(std::io::Error::other)?
@@ -455,16 +479,22 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                         agent_rust_helper::DEFAULT_SOCKET,
                         Duration::from_secs(10),
                     );
-                    let confirmed = helper
-                        .call(agent_rust_helper::Operation::ConfirmUpdate {
-                            version: marker.version.clone(),
-                        })
-                        .await
-                        .is_ok();
+                    let confirmed = marker.confirmed
+                        || helper
+                            .call(agent_rust_helper::Operation::ConfirmUpdate {
+                                version: marker.version.clone(),
+                            })
+                            .await
+                            .is_ok();
                     if confirmed {
-                        if !marker.job_uuid.is_empty() {
+                        if !marker.confirmed {
+                            let _ = update::mark_confirmed(
+                                &config.state_dir.join("pending-update.json"),
+                            );
+                        }
+                        let api_acknowledged = if !marker.job_uuid.is_empty() {
                             let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
-                            let _ = client
+                            client
                                 .complete(
                                     &CompleteRequest {
                                         job_uuid: marker.job_uuid,
@@ -475,9 +505,14 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                                     },
                                     &identity,
                                 )
-                                .await;
+                                .await
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        if api_acknowledged {
+                            let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
                         }
-                        let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
                     }
                 }
             }
@@ -487,7 +522,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             Duration::from_secs(10),
         );
         if let Ok(response) = helper
-            .call(agent_rust_helper::Operation::TakeUpdateOutcome)
+            .call(agent_rust_helper::Operation::PeekUpdateOutcome)
             .await
         {
             if let Some(agent_rust_helper::ResultValue::UpdateOutcome(Some(result))) =
@@ -497,8 +532,8 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     if let Ok(marker) =
                         serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
                     {
-                        if !marker.job_uuid.is_empty() {
-                            let _ = client
+                        let api_acknowledged = if !marker.job_uuid.is_empty() {
+                            client
                                 .fail(
                                     &FailRequest {
                                         job_uuid: marker.job_uuid,
@@ -507,17 +542,29 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                                         error_code: Some("RUNTIME_UPDATE_FAILED".into()),
                                         message: Some(result.reason.clone()),
                                         result: Some(serde_json::to_value(update::UpdateResult {
-                                            version: result.version,
-                                            outcome: result.outcome,
+                                            version: result.version.clone(),
+                                            outcome: result.outcome.clone(),
                                             reason: Some(result.reason.clone()),
                                         })?),
                                     },
                                     &identity,
                                 )
-                                .await;
-                            let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                                .await
+                                .is_ok()
                         } else {
-                            let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
+                            true
+                        };
+                        if api_acknowledged {
+                            let acknowledged = helper
+                                .call(agent_rust_helper::Operation::AckUpdateOutcome {
+                                    version: result.version.clone(),
+                                })
+                                .await
+                                .is_ok();
+                            if acknowledged {
+                                let _ =
+                                    fs::remove_file(config.state_dir.join("pending-update.json"));
+                            }
                         }
                     }
                 }

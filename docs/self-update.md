@@ -5,7 +5,7 @@
 `pending-update.json` before asking systemd to restart. On the next heartbeat the agent confirms the
 version; a helper watchdog rolls back and restarts after 180 seconds without confirmation, writing
 root-only `self-update-result.json` with `outcome: rolled_back`; the agent consumes it through
-`TakeUpdateOutcome`. The pending marker is then removed after the
+`PeekUpdateOutcome + AckUpdateOutcome`. The pending marker is then removed after the
 job outcome is reported. API package downloading is deliberately a typed R2 stub; `LocalDirSource`
 is used by tests and lab deployments.
 
@@ -25,4 +25,4 @@ the root-only anti-rollback floor without creating an agent-side result file. A
 non-root invocation is refused.
 
 The watchdog and outcome are root-helper state. The agent only owns `pending-update.json`; it
-confirms through `ConfirmUpdate` and consumes rollback outcomes through `TakeUpdateOutcome`.
+confirms through `ConfirmUpdate` and consumes rollback outcomes through `PeekUpdateOutcome + AckUpdateOutcome`.

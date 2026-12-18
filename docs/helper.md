@@ -14,7 +14,8 @@ execution timeouts. There is no shell or arbitrary command operation.
 The root-only state directory is `/var/lib/mnscloud/agent-rust-helper`, mode `0700`, owned by
 `root:root`; `serve` creates it if missing and refuses symlinks, unsafe modes, or other ownership.
 It contains the anti-rollback floor, watchdog, and self-update outcome. The agent cannot modify or
-read those files; it uses `TakeUpdateOutcome` over the socket.
+read those files; it uses `PeekUpdateOutcome` followed by version-checked
+`AckUpdateOutcome` over the socket.
 
 ## Activation
 
@@ -42,8 +43,10 @@ The staging version directory is opened with `O_DIRECTORY|O_NOFOLLOW`; members a
 to it with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, checked with `fstat` as regular files, and
 read with a cap+1 bound. FIFOs, symlinks, directories, and oversize members are rejected quickly.
 
-After installation, root-state `min-version` is parsed as a `semver::Version`; malformed floors fail
-closed with `InvalidVersion`, and versions below the floor are refused. An absent floor means no
+After installation, root-state `min-version` is atomically written as the installed version with
+mode 0600. This is the initial floor: nothing older than the first install can be activated.
+On each confirmation, the floor becomes `max(floor, previous)`, allowing one step back while
+never moving the floor backwards. Malformed floors fail closed with `InvalidVersion`, and versions below the floor are refused. An absent floor means no
 floor until first confirmation. `ConfirmUpdate{v}` advances it to the maximum of its current value
 and the previous release, allowing exactly that one rollback step.
 
@@ -58,5 +61,12 @@ missing staging inputs; `RollbackUnavailable` means no usable `previous` target;
 operation exceeded its execution timeout.
 
 Operations are `Ping` (with `updateInProgress`), signed `ActivateRelease`, `RollbackRelease`,
-fixed-argv `RestartAgent`, `ConfirmUpdate`, `TakeUpdateOutcome`, and allowlisted `UnitStatus`.
+fixed-argv `RestartAgent`, `ConfirmUpdate`, `PeekUpdateOutcome`, `AckUpdateOutcome`, and
+allowlisted `UnitStatus`.
+
+## Residual risks
+
+Blocking reads on regular local files inside `spawn_blocking` cannot be cancelled. Inputs are
+opened with `O_NONBLOCK|O_NOFOLLOW`, checked as regular files, and size-capped; the remaining
+residual risk is a hung local filesystem.
 Four connections are admitted; state-changing operations are serialized.

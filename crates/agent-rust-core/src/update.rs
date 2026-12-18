@@ -69,6 +69,8 @@ impl ReleaseSource for ApiPackageSource {
 pub struct PendingUpdate {
     pub version: String,
     pub previous: String,
+    #[serde(default)]
+    pub confirmed: bool,
     #[serde(rename = "startedAt")]
     pub started_at: String,
     #[serde(rename = "jobUUID")]
@@ -88,6 +90,21 @@ pub struct PendingUpdate {
     )]
     pub target_build_ref: Option<String>,
 }
+
+pub fn mark_confirmed(path: &Path) -> io::Result<()> {
+    let mut marker: PendingUpdate = serde_json::from_slice(&fs::read(path)?)?;
+    marker.confirmed = true;
+    let temporary = path.with_extension(format!("confirmed-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    use std::io::Write;
+    file.write_all(&serde_json::to_vec_pretty(&marker).map_err(io::Error::other)?)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateResult {
     pub version: String,
@@ -95,12 +112,6 @@ pub struct UpdateResult {
     pub reason: Option<String>,
 }
 pub fn write_pending(path: &Path, marker: &PendingUpdate) -> io::Result<()> {
-    if path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "an update is already pending",
-        ));
-    }
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -110,7 +121,15 @@ pub fn write_pending(path: &Path, marker: &PendingUpdate) -> io::Result<()> {
     use std::io::Write;
     file.write_all(&serde_json::to_vec_pretty(marker).map_err(io::Error::other)?)?;
     file.sync_all()?;
-    fs::rename(temporary, path)
+    let result = fs::hard_link(&temporary, path).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(io::ErrorKind::AlreadyExists, "an update is already pending")
+        } else {
+            error
+        }
+    });
+    let _ = fs::remove_file(temporary);
+    result
 }
 pub fn confirm(path: &Path, version: &str) -> io::Result<bool> {
     let marker: PendingUpdate = serde_json::from_slice(&fs::read(path)?)?;
@@ -157,6 +176,7 @@ where
         &PendingUpdate {
             version: version.to_owned(),
             previous,
+            confirmed: false,
             started_at: unix_timestamp(),
             job_uuid,
             lease_token,
@@ -214,6 +234,7 @@ mod tests {
             &PendingUpdate {
                 version: "1.2.3".into(),
                 previous: "1.2.2".into(),
+                confirmed: false,
                 started_at: "now".into(),
                 job_uuid: "j".into(),
                 lease_token: None,
@@ -224,6 +245,60 @@ mod tests {
         .unwrap();
         assert!(confirm(&p, "1.2.3").unwrap());
         assert!(!confirm(&p, "9.9.9").unwrap());
+    }
+
+    #[test]
+    fn concurrent_pending_writers_have_one_winner() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pending");
+        let marker = PendingUpdate {
+            version: "1.2.3".into(),
+            previous: "1.2.2".into(),
+            confirmed: false,
+            started_at: "now".into(),
+            job_uuid: "j".into(),
+            lease_token: None,
+            target_ref: None,
+            target_build_ref: None,
+        };
+        let path_a = path.clone();
+        let marker_a = marker.clone();
+        let a = std::thread::spawn(move || write_pending(&path_a, &marker_a));
+        let path_b = path.clone();
+        let b = std::thread::spawn(move || write_pending(&path_b, &marker));
+        let results = [a.join().unwrap(), b.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| {
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn confirmed_marker_survives_for_api_retry() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("pending");
+        let marker = PendingUpdate {
+            version: "1.2.3".into(),
+            previous: "1.2.2".into(),
+            confirmed: false,
+            started_at: "now".into(),
+            job_uuid: "j".into(),
+            lease_token: None,
+            target_ref: None,
+            target_build_ref: None,
+        };
+        write_pending(&p, &marker).unwrap();
+        mark_confirmed(&p).unwrap();
+        let saved: PendingUpdate = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert!(saved.confirmed);
     }
 
     #[tokio::test]

@@ -55,7 +55,8 @@ pub enum Operation {
     RollbackRelease,
     RestartAgent,
     ConfirmUpdate { version: String },
-    TakeUpdateOutcome,
+    PeekUpdateOutcome,
+    AckUpdateOutcome { version: String },
     UnitStatus { unit: String },
 }
 
@@ -369,7 +370,8 @@ async fn execute(
         Operation::ActivateRelease { .. }
             | Operation::RollbackRelease
             | Operation::ConfirmUpdate { .. }
-            | Operation::TakeUpdateOutcome
+            | Operation::PeekUpdateOutcome
+            | Operation::AckUpdateOutcome { .. }
     );
     let guard = if serialized {
         Some(state_lock.clone().lock_owned().await)
@@ -390,13 +392,19 @@ async fn execute(
                 version: config.version.clone(),
                 update_in_progress: config.root_state_dir.join("update-watchdog.json").is_file(),
             }),
-            Operation::ActivateRelease { version } => match activate_release(&version, &config) {
-                Ok(()) => {
-                    arm_watchdog(&config, &version);
-                    Response::ok(ResultValue::Activated(version))
+            Operation::ActivateRelease { version } => {
+                let links = activation_links(&config);
+                match activate_release(&version, &config) {
+                    Ok(()) => match arm_watchdog(&config, &version) {
+                        Ok(()) => Response::ok(ResultValue::Activated(version)),
+                        Err((code, message)) => {
+                            let _ = restore_activation(&config, &links);
+                            Response::error(code, message)
+                        }
+                    },
+                    Err((c, m)) => Response::error(c, m),
                 }
-                Err((c, m)) => Response::error(c, m),
-            },
+            }
             Operation::RollbackRelease => match rollback_release(&config) {
                 Ok(v) => Response::ok(ResultValue::RolledBack(v)),
                 Err((c, m)) => Response::error(c, m),
@@ -408,15 +416,27 @@ async fn execute(
                 Ok(()) => Response::ok(ResultValue::Confirmed(version)),
                 Err((code, message)) => Response::error(code, message),
             },
-            Operation::TakeUpdateOutcome => {
+            Operation::PeekUpdateOutcome => {
                 let path = config.root_state_dir.join("self-update-result.json");
                 let outcome = fs::read(&path)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<UpdateOutcome>(&bytes).ok());
-                if outcome.is_some() {
-                    let _ = fs::remove_file(path);
-                }
                 Response::ok(ResultValue::UpdateOutcome(outcome))
+            }
+            Operation::AckUpdateOutcome { version } => {
+                let path = config.root_state_dir.join("self-update-result.json");
+                let matches = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<UpdateOutcome>(&bytes).ok())
+                    .is_some_and(|outcome| outcome.version == version);
+                if matches {
+                    match fs::remove_file(path) {
+                        Ok(()) => Response::ok(ResultValue::UpdateOutcome(None)),
+                        Err(e) => Response::error(ErrorCode::OperationFailed, e.to_string()),
+                    }
+                } else {
+                    Response::ok(ResultValue::UpdateOutcome(None))
+                }
             }
             Operation::UnitStatus { unit } => match unit_status(&unit) {
                 Ok(v) => Response::ok(ResultValue::Status(v)),
@@ -470,8 +490,9 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-fn arm_watchdog(config: &HelperConfig, version: &str) {
-    let _ = ensure_root_state_dir(&config.root_state_dir);
+fn arm_watchdog(config: &HelperConfig, version: &str) -> Result<(), (ErrorCode, String)> {
+    ensure_root_state_dir(&config.root_state_dir)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     let previous = fs::read_link(config.releases_root.join("previous"))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -480,10 +501,46 @@ fn arm_watchdog(config: &HelperConfig, version: &str) {
         previous,
         deadline_unix: unix_now() + config.watchdog_deadline_secs,
     };
-    let _ = atomic_json(
+    atomic_json(
         &config.root_state_dir.join("update-watchdog.json"),
         watchdog,
-    );
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
+}
+
+#[derive(Debug)]
+struct ActivationLinks {
+    current: Option<PathBuf>,
+    previous: Option<PathBuf>,
+}
+
+fn activation_links(config: &HelperConfig) -> ActivationLinks {
+    ActivationLinks {
+        current: fs::read_link(config.releases_root.join("current")).ok(),
+        previous: fs::read_link(config.releases_root.join("previous")).ok(),
+    }
+}
+
+fn restore_activation(config: &HelperConfig, links: &ActivationLinks) -> Result<(), io::Error> {
+    let current = config.releases_root.join("current");
+    let previous = config.releases_root.join("previous");
+    for (path, target) in [(&current, &links.current), (&previous, &links.previous)] {
+        let tmp = config.releases_root.join(format!(
+            ".restore-{}-{}",
+            path.file_name().unwrap().to_string_lossy(),
+            uuid::Uuid::new_v4()
+        ));
+        match target {
+            Some(target) => {
+                std::os::unix::fs::symlink(target, &tmp)?;
+                fs::rename(tmp, path)?;
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    fs::File::open(&config.releases_root)?.sync_all()
 }
 
 fn spawn_watchdog(
@@ -971,6 +1028,19 @@ fn read_floor(config: &HelperConfig) -> Result<Option<semver::Version>, (ErrorCo
         )
     })
 }
+
+pub fn write_initial_floor(
+    config: &HelperConfig,
+    version: &str,
+) -> Result<(), (ErrorCode, String)> {
+    let parsed = semver::Version::parse(version)
+        .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
+    atomic_bytes(
+        &config.root_state_dir.join("min-version"),
+        parsed.to_string().as_bytes(),
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
+}
 fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String> {
     Command::new(&config.systemctl_path)
         .arg(action)
@@ -1072,9 +1142,10 @@ mod tests {
         let config = test_config(temp.path());
         fs::create_dir_all(&config.releases_root).unwrap();
         fs::create_dir_all(&config.root_state_dir).unwrap();
+        fs::set_permissions(&config.root_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
         std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
-        arm_watchdog(&config, "0.2.0");
+        arm_watchdog(&config, "0.2.0").unwrap();
         let path = config.root_state_dir.join("update-watchdog.json");
         let mut watchdog: UpdateWatchdog =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1101,7 +1172,7 @@ mod tests {
         let config = test_config(temp.path());
         fs::create_dir_all(&config.releases_root).unwrap();
         std::os::unix::fs::symlink("1.2.2", config.releases_root.join("previous")).unwrap();
-        arm_watchdog(&config, "1.2.3");
+        arm_watchdog(&config, "1.2.3").unwrap();
         assert_eq!(
             confirm_update(&config, "9.9.9").unwrap_err().0,
             ErrorCode::InvalidVersion
@@ -1115,8 +1186,44 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
         fs::create_dir_all(&config.root_state_dir).unwrap();
-        arm_watchdog(&config, "1.2.3");
+        fs::set_permissions(&config.root_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        arm_watchdog(&config, "1.2.3").unwrap();
         assert!(!config.state_dir.join("update-confirmed").exists());
+    }
+
+    #[test]
+    fn watchdog_arming_failure_is_reported_for_unwritable_state() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        fs::create_dir_all(&config.root_state_dir).unwrap();
+        fs::set_permissions(&config.root_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&config.root_state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(
+            arm_watchdog(&config, "1.2.3").unwrap_err().0,
+            ErrorCode::OperationFailed
+        );
+    }
+
+    #[test]
+    fn initial_floor_is_installed_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        write_initial_floor(&config, "1.2.3").unwrap();
+        assert_eq!(
+            fs::read_to_string(config.root_state_dir.join("min-version")).unwrap(),
+            "1.2.3"
+        );
+        assert_eq!(
+            fs::metadata(config.root_state_dir.join("min-version"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1125,9 +1232,10 @@ mod tests {
         let config = test_config(temp.path());
         fs::create_dir_all(&config.releases_root).unwrap();
         fs::create_dir_all(&config.root_state_dir).unwrap();
+        fs::set_permissions(&config.root_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
         std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
-        arm_watchdog(&config, "0.2.0");
+        arm_watchdog(&config, "0.2.0").unwrap();
         let path = config.root_state_dir.join("update-watchdog.json");
         let mut watchdog: UpdateWatchdog =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
