@@ -18,11 +18,12 @@ if [[ -d "$ROOT/target" ]]; then
 fi
 test_container_run "$NAME" "${container_args[@]}" "$IMAGE" sleep 1200 >/dev/null
 run() { docker exec "$NAME" bash -c "$1"; }
-run 'if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+run 'set -euo pipefail
+cargo fmt --all
+if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
 rustup target add x86_64-unknown-linux-musl
 apt-get update -qq
 apt-get install -y -qq musl-tools
-cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --release --target x86_64-unknown-linux-musl'

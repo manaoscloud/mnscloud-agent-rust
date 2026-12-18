@@ -80,7 +80,6 @@ jobs:
         run: docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release:/work:ro" "${{ matrix.image }}" /work/mnscloud-agent-rust version
 
   security:
-    name: Security scan
     uses: manaoscloud/mnscloud-runtime-kit/.github/workflows/security-scan.yml@main
     with:
       opengrep_rules: rust bash

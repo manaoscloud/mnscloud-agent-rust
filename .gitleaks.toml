@@ -2,5 +2,8 @@
 useDefault = true
 
 [allowlist]
-description = "Synthetic test data only"
-paths = []
+description = "Generated build output and the embedded public release key"
+paths = [
+  '''target/''',
+  '''keys/minisign-[0-9]{4}-[0-9]{2}-[0-9]{2}[.]pub''',
+]

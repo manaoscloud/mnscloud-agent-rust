@@ -1,20 +1,37 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-version="${1:-$(tr -d '[:space:]' < VERSION)}"
-dist="dist"
-rm -rf "$dist"
-mkdir -p "$dist"
-for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-  cargo build --locked --release --target "$target"
-  archive="mnscloud-agent-rust-${version}-${target}.tar.gz"
-  tar -C "target/${target}/release" -czf "$dist/$archive" mnscloud-agent-rust
-done
-sha256sum "$dist"/*.tar.gz > "$dist/SHA256SUMS"
-keyfile="$(mktemp)"
-trap 'rm -f "$keyfile"' EXIT
-chmod 600 "$keyfile"
-printf '%s' "$AGENT_RUST_MINISIGN_KEY" > "$keyfile"
-minisign -S -s "$keyfile" -m "$dist/SHA256SUMS" \
-  -t "mnscloud-agent-rust ${version}" -x "$dist/SHA256SUMS.minisig"
-cargo install cargo-cyclonedx --version 0.5.7 --locked
-cargo cyclonedx --format json --output "$dist/mnscloud-agent-rust-${version}-sbom.json"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+find_runtime_kit() {
+  local candidate
+  for candidate in \
+    "${MNSCLOUD_RUNTIME_KIT_DIR:-}" \
+    "${ROOT_DIR}/../mnscloud-runtime-kit" \
+    "/opt/mnscloud/runtime-kit" \
+    "/opt/mnscloud/repos/mnscloud-runtime-kit"; do
+    [[ -n "$candidate" && -r "${candidate}/lib/release.sh" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+cd "$ROOT_DIR"
+RUNTIME_KIT_DIR="$(find_runtime_kit)" || {
+  printf '[mnscloud-agent-rust] ERROR: mnscloud-runtime-kit lib/release.sh not found\n' >&2
+  exit 1
+}
+
+# shellcheck source=/opt/mnscloud/runtime-kit/lib/release.sh
+source "${RUNTIME_KIT_DIR}/lib/release.sh"
+
+mrtk_release_prepare \
+  --product mnscloud-agent-rust \
+  --repository manaoscloud/mnscloud-agent-rust \
+  --minimum-version 0.1.0 \
+  --validate 'bash -n scripts/*.sh' \
+  --validate 'cargo fmt --all -- --check' \
+  --validate 'cargo test --locked --workspace' \
+  "$@"

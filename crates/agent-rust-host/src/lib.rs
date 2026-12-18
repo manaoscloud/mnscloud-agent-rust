@@ -17,10 +17,12 @@ pub enum LibcKind {
 }
 
 pub fn parse_os_release(input: &str) -> OsRelease {
-    let value = |name: &str| input.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key == name).then(|| value.trim_matches('"').to_string())
-    });
+    let value = |name: &str| {
+        input.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key == name).then(|| value.trim_matches('"').to_string())
+        })
+    };
     OsRelease {
         id: value("ID"),
         version_id: value("VERSION_ID"),

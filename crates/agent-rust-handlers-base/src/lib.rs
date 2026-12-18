@@ -11,6 +11,11 @@ pub struct CapabilityRegistry {
 }
 
 impl CapabilityRegistry {
-    pub fn new() -> Self { Self::default() }
-    pub fn is_empty(&self) -> bool { self.handlers.is_empty() }
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
 }

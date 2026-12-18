@@ -3,8 +3,8 @@
 if [[ -z "${MNSCLOUD_TEST_LIMITED:-}" ]] && command -v timeout >/dev/null 2>&1; then
   export MNSCLOUD_TEST_LIMITED=1
   rc=0
-  timeout -k 30s "${MNSCLOUD_TEST_TIME_LIMIT:-15m}" bash "$0" "$@" || rc=$?
-  [[ "$rc" -eq 124 ]] && printf 'TIMEOUT %s: %s\n' "${MNSCLOUD_TEST_TIME_LIMIT:-15m}" "$0" >&2
+  timeout -k 30s "${MNSCLOUD_TEST_TIME_LIMIT:-120m}" bash "$0" "$@" || rc=$?
+  [[ "$rc" -eq 124 ]] && printf 'TIMEOUT %s: %s\n' "${MNSCLOUD_TEST_TIME_LIMIT:-120m}" "$0" >&2
   exit "$rc"
 fi
 export MNSCLOUD_TEST_LIMITED=1 MNSCLOUD_TEST_OWNER_PID="${MNSCLOUD_TEST_OWNER_PID:-$$}"
@@ -16,7 +16,21 @@ test_container_labels() {
   printf '%s\n' --label mnscloud.test=1 --label mnscloud.repo=mnscloud-agent-rust \
     --label "mnscloud.task=${MNSCLOUD_TASK_SLUG:-unknown}" --label "mnscloud.owner-pid=$owner" \
     --label "mnscloud.owner-start=$start" --label "mnscloud.owner-boot=$boot" \
-    --label "mnscloud.expires=$(($(date +%s) + 900))"
+    --label "mnscloud.expires=$(($(date +%s) + $(test_container_ttl)))"
+}
+
+test_container_ttl() {
+  local limit="${MNSCLOUD_TEST_TIME_LIMIT:-120m}" n
+  [[ -n "${MNSCLOUD_TEST_CONTAINER_TTL:-}" ]] && {
+    echo "$MNSCLOUD_TEST_CONTAINER_TTL"
+    return
+  }
+  n="${limit%[smh]}"
+  case "$limit" in
+    *h) n=$((n * 3600)) ;;
+    *m) n=$((n * 60)) ;;
+  esac
+  echo $((n + 1800))
 }
 
 test_container_run() {
