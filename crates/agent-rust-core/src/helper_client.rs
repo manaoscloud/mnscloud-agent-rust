@@ -38,9 +38,10 @@ impl HelperClient {
         let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper connect timed out"))??;
-        stream
-            .write_all(&encode_request(&Request { operation })?)
-            .await?;
+        let request = encode_request(&Request { operation })?;
+        tokio::time::timeout(self.timeout, stream.write_all(&request))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper request timed out"))??;
         let mut prefix = [0; 4];
         tokio::time::timeout(self.timeout, stream.read_exact(&mut prefix))
             .await

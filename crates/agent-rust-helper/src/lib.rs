@@ -1,17 +1,20 @@
 //! Typed privileged root helper for the unprivileged agent.
 
+use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read},
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    io::Cursor,
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
 };
+use tar::Archive;
 use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -146,8 +149,10 @@ pub struct HelperConfig {
     pub agent_user: String,
     pub releases_root: PathBuf,
     pub state_dir: PathBuf,
+    pub staging_dir: PathBuf,
     pub trusted_keys: Vec<String>,
     pub operation_timeout: Duration,
+    pub request_deadline: Duration,
     pub version: String,
 }
 impl Default for HelperConfig {
@@ -157,8 +162,10 @@ impl Default for HelperConfig {
             agent_user: "mnscloud-agent".into(),
             releases_root: "/opt/mnscloud/agent-rust/releases".into(),
             state_dir: "/var/lib/mnscloud/agent-rust".into(),
+            staging_dir: "/var/lib/mnscloud/agent-rust/staging".into(),
             trusted_keys: Vec::new(),
             operation_timeout: Duration::from_secs(30),
+            request_deadline: Duration::from_secs(5),
             version: env!("CARGO_PKG_VERSION").into(),
         }
     }
@@ -177,20 +184,32 @@ pub enum HelperError {
 pub async fn serve(config: HelperConfig) -> Result<(), HelperError> {
     let agent_uid = nix::unistd::User::from_name(&config.agent_user)
         .map_err(|e| HelperError::Message(e.to_string()))?
-        .ok_or_else(|| HelperError::User(config.agent_user.clone()))?
-        .uid
-        .as_raw();
+        .ok_or_else(|| HelperError::User(config.agent_user.clone()))?;
+    let agent_uid = (agent_uid.uid.as_raw(), agent_uid.gid.as_raw());
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent)?;
+        nix::unistd::chown(
+            parent,
+            Some(nix::unistd::Uid::from_raw(0)),
+            Some(nix::unistd::Gid::from_raw(agent_uid.1)),
+        )
+        .map_err(|e| HelperError::Message(e.to_string()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
     }
     let _ = fs::remove_file(&config.socket);
     let listener = UnixListener::bind(&config.socket)?;
+    nix::unistd::chown(
+        &config.socket,
+        Some(nix::unistd::Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(agent_uid.1)),
+    )
+    .map_err(|e| HelperError::Message(e.to_string()))?;
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
     loop {
         let (stream, _) = listener.accept().await?;
         let cfg = config.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, cfg, agent_uid).await {
+            if let Err(e) = handle_connection(stream, cfg, agent_uid.0).await {
                 eprintln!("helper connection: {e}");
             }
         });
@@ -207,19 +226,25 @@ async fn handle_connection(
         eprintln!("helper rejected peer uid {uid}");
         return Ok(());
     }
-    let mut prefix = [0; 4];
-    stream.read_exact(&mut prefix).await?;
-    let length = u32::from_be_bytes(prefix) as usize;
-    if length > MAX_REQUEST_BYTES {
-        return Err(FrameError::DeclaredBodyTooLarge {
-            length,
-            limit: MAX_REQUEST_BYTES,
+    let request = tokio::time::timeout(config.request_deadline, async {
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).await?;
+        let length = u32::from_be_bytes(prefix) as usize;
+        if length > MAX_REQUEST_BYTES {
+            return Err::<Request, Box<dyn std::error::Error + Send + Sync>>(
+                FrameError::DeclaredBodyTooLarge {
+                    length,
+                    limit: MAX_REQUEST_BYTES,
+                }
+                .into(),
+            );
         }
-        .into());
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).await?;
-    let request: Request = serde_json::from_slice(&body)?;
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        Ok(serde_json::from_slice(&body)?)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request deadline exceeded"))??;
     let response = match tokio::time::timeout(
         config.operation_timeout,
         execute(&request.operation, &config),
@@ -275,19 +300,29 @@ pub fn valid_version(version: &str) -> bool {
     semver::Version::parse(version).is_ok()
 }
 fn activate(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, String)> {
-    if !valid_version(version) {
-        return Err((ErrorCode::InvalidVersion, "version must be semver".into()));
+    let parsed_version = semver::Version::parse(version)
+        .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
+    let staging = config.staging_dir.join(version);
+    let sum_bytes = read_capped(&staging.join("SHA256SUMS"), 64 * 1024)?;
+    let sig_bytes = read_capped(&staging.join("SHA256SUMS.minisig"), 4 * 1024)?;
+    let tarball_name = format!(
+        "mnscloud-agent-rust-{version}-{}.tar.gz",
+        env!("BUILD_TARGET")
+    );
+    let tarball = read_capped(&staging.join(&tarball_name), 64 * 1024 * 1024)?;
+    let signature = Signature::decode(std::str::from_utf8(&sig_bytes).map_err(|_| {
+        (
+            ErrorCode::VerificationFailed,
+            "signature is not UTF-8".into(),
+        )
+    })?)
+    .map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    if signature.trusted_comment() != format!("mnscloud-agent-rust {version}") {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "trusted comment does not bind this version".into(),
+        ));
     }
-    let release = config.releases_root.join(version);
-    let binary = release.join("mnscloud-agent-rust");
-    if !release.is_dir() || !binary.is_file() {
-        return Err((ErrorCode::NotFound, "release is missing".into()));
-    }
-    let sums = release.join("SHA256SUMS");
-    let sig = release.join("SHA256SUMS.minisig");
-    let sum_bytes = fs::read(&sums).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
-    let signature =
-        Signature::from_file(&sig).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
     let verified = config
         .trusted_keys
         .iter()
@@ -299,49 +334,46 @@ fn activate(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, Stri
             "SHA256SUMS signature is not trusted".into(),
         ));
     }
-    let expected = String::from_utf8_lossy(&sum_bytes)
+    let expected = String::from_utf8(sum_bytes.clone())
+        .map_err(|_| {
+            (
+                ErrorCode::VerificationFailed,
+                "SHA256SUMS is not UTF-8".into(),
+            )
+        })?
         .lines()
         .find_map(|line| {
             let mut p = line.split_whitespace();
             let hash = p.next()?;
             let name = p.next()?.trim_start_matches('*');
-            (name == "mnscloud-agent-rust").then(|| hash.to_owned())
+            (name == tarball_name).then(|| hash.to_owned())
         })
         .ok_or_else(|| {
             (
                 ErrorCode::VerificationFailed,
-                "binary hash is absent".into(),
+                "target tarball hash is absent".into(),
             )
         })?;
-    let mut file =
-        File::open(&binary).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0; 8192];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    hasher.update(&tarball);
     if format!("{:x}", hasher.finalize()) != expected {
-        return Err((ErrorCode::VerificationFailed, "binary hash mismatch".into()));
+        return Err((
+            ErrorCode::VerificationFailed,
+            "tarball hash mismatch".into(),
+        ));
     }
+    let binary = extract_binary(&tarball).map_err(|m| (ErrorCode::VerificationFailed, m))?;
+    let floor = read_floor(config)?;
+    if parsed_version < floor {
+        return Err((
+            ErrorCode::InvalidVersion,
+            "release is below anti-rollback floor".into(),
+        ));
+    }
+    let release = config.releases_root.join(version);
+    install_release(&release, &binary, &sum_bytes, &sig_bytes, config)?;
     fs::create_dir_all(&config.state_dir)
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    let min = config.state_dir.join("min-version");
-    if min.is_file() {
-        let floor =
-            fs::read_to_string(&min).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        if version < floor.trim() {
-            return Err((
-                ErrorCode::InvalidVersion,
-                "release is below anti-rollback floor".into(),
-            ));
-        }
-    }
     let current = config.releases_root.join("current");
     let previous = config.releases_root.join("previous");
     let tmp = config
@@ -350,7 +382,7 @@ fn activate(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, Stri
     let _ = fs::remove_file(&tmp);
     std::os::unix::fs::symlink(version, &tmp)
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    if current.exists() {
+    if fs::symlink_metadata(&current).is_ok() {
         let old =
             fs::read_link(&current).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         let _ = fs::remove_file(&previous);
@@ -370,6 +402,25 @@ fn rollback(config: &HelperConfig) -> Result<String, (ErrorCode, String)> {
             "previous release is unavailable".into(),
         )
     })?;
+    let target_version = target.to_str().ok_or_else(|| {
+        (
+            ErrorCode::InvalidVersion,
+            "previous release path is not UTF-8".into(),
+        )
+    })?;
+    let floor = read_floor(config)?;
+    let target_parsed = semver::Version::parse(target_version).map_err(|_| {
+        (
+            ErrorCode::InvalidVersion,
+            "previous release path is not a semver version".into(),
+        )
+    })?;
+    if target_parsed < floor {
+        return Err((
+            ErrorCode::InvalidVersion,
+            "previous release is below anti-rollback floor".into(),
+        ));
+    }
     let tmp = config
         .releases_root
         .join(format!(".current-{}", std::process::id()));
@@ -381,7 +432,171 @@ fn rollback(config: &HelperConfig) -> Result<String, (ErrorCode, String)> {
     File::open(&config.releases_root)
         .and_then(|f| f.sync_all())
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    Ok(target.to_string_lossy().into())
+    Ok(target_version.into())
+}
+
+fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let file = File::open(path).map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take((cap + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    if bytes.len() > cap {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!("{} exceeds {}-byte limit", path.display(), cap),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn extract_binary(tarball: &[u8]) -> Result<Vec<u8>, String> {
+    let decoder = GzDecoder::new(Cursor::new(tarball));
+    let mut archive = Archive::new(decoder);
+    let mut found = None;
+    for item in archive.entries().map_err(|e| e.to_string())? {
+        let entry = item.map_err(|e| e.to_string())?;
+        if !entry.header().entry_type().is_file() {
+            return Err("release archive contains a non-regular member".into());
+        }
+        let path = entry.path().map_err(|e| e.to_string())?;
+        let mut components = path.components();
+        if components.next()
+            != Some(Component::Normal(std::ffi::OsStr::new(
+                "mnscloud-agent-rust",
+            )))
+            || components.next().is_some()
+        {
+            return Err("release archive contains an unexpected path".into());
+        }
+        if found.is_some() {
+            return Err("release archive contains an extra member".into());
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take((64 * 1024 * 1024 + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err("release binary exceeds 64 MiB".into());
+        }
+        found = Some(bytes);
+    }
+    found.ok_or_else(|| "release archive does not contain mnscloud-agent-rust".into())
+}
+
+fn install_release(
+    release: &Path,
+    binary: &[u8],
+    sums: &[u8],
+    signature: &[u8],
+    config: &HelperConfig,
+) -> Result<(), (ErrorCode, String)> {
+    fs::create_dir_all(&config.releases_root)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let binary_path = release.join("mnscloud-agent-rust");
+    if fs::symlink_metadata(release).is_ok() {
+        if !fs::symlink_metadata(release)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?
+            .file_type()
+            .is_dir()
+        {
+            return Err((
+                ErrorCode::OperationFailed,
+                "installed release is not a directory".into(),
+            ));
+        }
+        if !fs::symlink_metadata(&binary_path)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?
+            .file_type()
+            .is_file()
+        {
+            return Err((
+                ErrorCode::OperationFailed,
+                "installed release binary is not a regular file".into(),
+            ));
+        }
+        let existing =
+            fs::read(&binary_path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        if existing != binary {
+            return Err((
+                ErrorCode::OperationFailed,
+                "installed release differs from staged release".into(),
+            ));
+        }
+        fs::set_permissions(&binary_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        own_root(&binary_path)?;
+    } else {
+        let version = release.file_name().ok_or_else(|| {
+            (
+                ErrorCode::OperationFailed,
+                "release path has no version".into(),
+            )
+        })?;
+        let temporary = config.releases_root.join(format!(
+            "{}.tmp-{}",
+            version.to_string_lossy(),
+            std::process::id()
+        ));
+        if fs::symlink_metadata(&temporary).is_ok() {
+            fs::remove_dir_all(&temporary)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        }
+        fs::create_dir(&temporary).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        own_root(&temporary)?;
+        let path = temporary.join("mnscloud-agent-rust");
+        let mut file = fs::OpenOptions::new()
+            .mode(0o755)
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        file.write_all(binary)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        own_root(&path)?;
+        File::open(&temporary)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fs::rename(&temporary, release).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    }
+    fs::write(release.join("SHA256SUMS"), sums)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    fs::write(release.join("SHA256SUMS.minisig"), signature)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    fs::set_permissions(release, fs::Permissions::from_mode(0o755))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    own_root(release)?;
+    Ok(())
+}
+
+fn own_root(path: &Path) -> Result<(), (ErrorCode, String)> {
+    nix::unistd::chown(
+        path,
+        Some(nix::unistd::Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(0)),
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    Ok(())
+}
+
+fn read_floor(config: &HelperConfig) -> Result<semver::Version, (ErrorCode, String)> {
+    let path = config.state_dir.join("min-version");
+    if !path.is_file() {
+        return Ok(semver::Version::new(0, 0, 0));
+    }
+    let text =
+        fs::read_to_string(&path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    semver::Version::parse(text.trim()).map_err(|e| {
+        (
+            ErrorCode::InvalidVersion,
+            format!("invalid anti-rollback floor: {e}"),
+        )
+    })
 }
 fn command(action: &str, unit: &str) -> Result<(), String> {
     Command::new("systemctl")

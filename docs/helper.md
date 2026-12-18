@@ -1,21 +1,52 @@
 # Privileged helper
 
 `mnscloud-agent-rust helper` is the only root operation boundary. It listens on
-`/run/mnscloud-agent-rust/helper.sock` (the library configuration allows a test socket) with mode
-`0660` and group ownership supplied by the service installation. At startup it resolves the
-configured `mnscloud-agent` user name and accepts only that UID or UID 0; all other peers are
-closed and logged.
+`/run/mnscloud-agent-rust/helper.sock`. The socket parent is created as
+`root:<mnscloud-agent-primary-group>` mode `0750`; the socket is
+`root:<mnscloud-agent-primary-group>` mode `0660`. Only uid 0 or the configured
+agent uid is accepted, using Unix peer credentials.
 
-The protocol is one length-prefixed JSON request and one response. Requests are capped at 64 KiB,
-responses at 1 MiB, and every operation has a bounded timeout. The serde enum is closed and the
-request rejects unknown fields. There is no shell or arbitrary command operation.
+The protocol is one length-prefixed JSON request and one response per connection.
+Requests are capped at 64 KiB, responses at 1 MiB, and a complete request must
+arrive within five seconds (configurable for tests). Operations also have bounded
+execution timeouts. There is no shell or arbitrary command operation.
+
+## Activation
+
+The unprivileged agent owns `state_dir/staging/<version>/` and places the release
+tarball, `SHA256SUMS`, and `SHA256SUMS.minisig` there. `ActivateRelease` validates
+the requested semver, then reads all three files into memory once: 64 MiB for the
+tarball, 64 KiB for the sums, and 4 KiB for the signature. It verifies the sums
+signature against a configured trusted key and requires the trusted comment to be
+exactly `mnscloud-agent-rust <version>`.
+
+The signed sums must contain the helper's compile-target tarball name. The helper
+hashes those same in-memory tarball bytes, then extracts exactly one regular file
+named `mnscloud-agent-rust`; links, directories, absolute paths, `..` components,
+extra members, and files over 64 MiB are rejected. The binary is written root-owned
+mode `0755` in `<releases_root>/<version>.tmp-<pid>`, fsynced, and atomically
+renamed to the version directory. An existing version is reused only when its
+binary bytes match. The signed sums and signature are copied beside the binary for
+audit.
+
+The single-read design is intentional: signature verification, hashing, and
+extraction all use the same bytes, preventing a staging replacement from creating
+a time-of-check/time-of-use mismatch.
+
+After installation, `state_dir/min-version` is parsed as a `semver::Version`;
+malformed floors fail closed with `InvalidVersion`, and versions below the floor
+are refused. `current` is switched atomically and the former target is recorded as
+`previous`. Rollback also parses the floor and refuses a `previous` target below it.
+
+## Error codes
+
+`InvalidRequest` is malformed or oversized framing/JSON; `Unauthorized` is a
+rejected peer uid; `InvalidVersion` covers malformed versions and anti-rollback
+violations; `InvalidUnit` covers a non-allowlisted unit; `VerificationFailed`
+covers signature, trusted-comment, archive, and hash failures; `NotFound` covers
+missing staging inputs; `RollbackUnavailable` means no usable `previous` target;
+`OperationFailed` covers filesystem/systemd failures; and `Timeout` means an
+operation exceeded its execution timeout.
 
 Operations are `Ping`, signed `ActivateRelease`, `RollbackRelease`, fixed-argv
-`RestartAgent`, and allowlisted `UnitStatus`. Activation validates a semver version, checks the
-release binary SHA-256 against the signed `SHA256SUMS`, verifies that signature against the
-embedded release trust roots passed by the binary, enforces the anti-rollback floor, and atomically
-updates `current` through a temporary symlink plus directory fsync. `previous` is written before
-the switch and is used by rollback. Unit names are limited to the documented service-name pattern.
-
-The helper trusts only the local Unix socket credentials and release signatures. It does not install
-files, create systemd units, or orchestrate self-update; those are R1c responsibilities.
+`RestartAgent`, and allowlisted `UnitStatus`.
