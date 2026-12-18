@@ -181,6 +181,8 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
             fs::copy(source, destination).map_err(|e| InstallError::Other(e.to_string()))?;
         }
         let helper_config = agent_rust_helper::HelperConfig {
+            agent_uid: nix::unistd::getuid().as_raw(),
+            root_state_dir: root.join("root-state"),
             staging_dir: root,
             trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
                 .iter()
@@ -199,14 +201,6 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     }
     let token =
         installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))?;
-    let _ = token;
-    let helper_config = agent_rust_helper::HelperConfig {
-        trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
-            .iter()
-            .map(|key| (*key).to_owned())
-            .collect(),
-        ..Default::default()
-    };
     let systemd_version = std::process::Command::new("systemctl")
         .arg("--version")
         .output()
@@ -235,6 +229,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         "/opt/mnscloud/agent-rust/releases",
         "/etc/mnscloud/agent-rust",
         "/var/lib/mnscloud/agent-rust",
+        agent_rust_helper::DEFAULT_ROOT_STATE_DIR,
         "/var/log/mnscloud/agent-rust",
     ] {
         std::fs::create_dir_all(path)?;
@@ -243,16 +238,40 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         .ok_or("mnscloud-agent user was not created")?;
     let agent_group = nix::unistd::Group::from_name("mnscloud-agent")?
         .ok_or("mnscloud-agent group was not created")?;
+    let helper_config = agent_rust_helper::HelperConfig {
+        agent_uid: agent_user.uid.as_raw(),
+        root_state_dir: agent_rust_helper::DEFAULT_ROOT_STATE_DIR.into(),
+        trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect(),
+        ..Default::default()
+    };
     for path in [
         "/var/lib/mnscloud/agent-rust",
         "/var/log/mnscloud/agent-rust",
     ] {
         nix::unistd::chown(path, Some(agent_user.uid), Some(agent_group.gid))?;
     }
+    std::fs::set_permissions(
+        agent_rust_helper::DEFAULT_ROOT_STATE_DIR,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    nix::unistd::chown(
+        agent_rust_helper::DEFAULT_ROOT_STATE_DIR,
+        Some(nix::unistd::Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(0)),
+    )?;
     nix::unistd::chown(
         "/etc/mnscloud/agent-rust",
         Some(nix::unistd::Uid::from_raw(0)),
         Some(agent_group.gid),
+    )?;
+    installer::write_enrollment_token(
+        std::path::Path::new("/var/lib/mnscloud/agent-rust/enrollment-token"),
+        &token,
+        agent_user.uid,
+        agent_group.gid,
     )?;
     std::fs::create_dir_all(&helper_config.staging_dir)?;
     let stage = helper_config.staging_dir.join(version);
@@ -287,21 +306,20 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         helper_unit,
     )?;
     let config = format!(
-        "api_base={}\nenrollment_token={}\n{}",
+        "api_base={}\nENROLLMENT_TOKEN_FILE=/var/lib/mnscloud/agent-rust/enrollment-token\n{}",
         args.api_base,
-        token,
         args.proxy
             .map(|p| format!("proxy={p}\n"))
             .unwrap_or_default()
     );
-    std::fs::write("/etc/mnscloud/agent-rust/agent.conf", config)?;
+    installer::write_agent_config(
+        std::path::Path::new("/etc/mnscloud/agent-rust/agent.conf"),
+        &config,
+        agent_group.gid,
+    )?;
     std::fs::set_permissions(
         "/etc/mnscloud/agent-rust",
         std::os::unix::fs::PermissionsExt::from_mode(0o750),
-    )?;
-    std::fs::set_permissions(
-        "/etc/mnscloud/agent-rust/agent.conf",
-        std::os::unix::fs::PermissionsExt::from_mode(0o640),
     )?;
     for path in [
         "/var/lib/mnscloud/agent-rust",
@@ -336,6 +354,8 @@ fn helper() -> ! {
         .build()
         .expect("tokio runtime");
     let config = agent_rust_helper::HelperConfig {
+        agent_uid: 0,
+        root_state_dir: agent_rust_helper::DEFAULT_ROOT_STATE_DIR.into(),
         trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
             .iter()
             .map(|key| (*key).to_owned())
@@ -380,7 +400,12 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     let client = ProtocolClient::new(&config)?;
     let mut stored = identity::load(&config.identity_path)?;
     if stored.is_none() {
-        if let Some(token) = config.enrollment_token.as_deref() {
+        let enrollment_token = config.enrollment_token.clone().or_else(|| {
+            fs::read_to_string(&config.enrollment_token_file)
+                .ok()
+                .map(|s| s.trim().to_owned())
+        });
+        if let Some(token) = enrollment_token.as_deref() {
             let request = serde_json::json!({"enrollmentToken": token, "agentUUID": uuid::Uuid::new_v4(), "hostname": hostname()});
             let response = client.enroll(&request).await?;
             if let (Some(agent_uuid), Some(agent_token)) = (
@@ -398,6 +423,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     agent_token: agent_token.into(),
                 };
                 identity::store(&config.identity_path, &value)?;
+                let _ = fs::remove_file(&config.enrollment_token_file);
                 stored = Some(value);
             }
         }
@@ -436,16 +462,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                         .await
                         .is_ok();
                     if confirmed {
-                        if marker.job_uuid.is_empty() {
-                            let _ = update::write_result(
-                                &config.state_dir.join("self-update-result.json"),
-                                &update::UpdateResult {
-                                    version: marker.version.clone(),
-                                    outcome: "confirmed".into(),
-                                    reason: None,
-                                },
-                            );
-                        } else {
+                        if !marker.job_uuid.is_empty() {
                             let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
                             let _ = client
                                 .complete(
@@ -465,8 +482,17 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 }
             }
         }
-        if let Ok(bytes) = fs::read(config.state_dir.join("self-update-result.json")) {
-            if let Ok(result) = serde_json::from_slice::<update::UpdateResult>(&bytes) {
+        let helper = agent_rust_core::helper_client::HelperClient::new(
+            agent_rust_helper::DEFAULT_SOCKET,
+            Duration::from_secs(10),
+        );
+        if let Ok(response) = helper
+            .call(agent_rust_helper::Operation::TakeUpdateOutcome)
+            .await
+        {
+            if let Some(agent_rust_helper::ResultValue::UpdateOutcome(Some(result))) =
+                response.result
+            {
                 if let Ok(marker_bytes) = fs::read(config.state_dir.join("pending-update.json")) {
                     if let Ok(marker) =
                         serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
@@ -479,15 +505,17 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                                         job_type: "runtime.update".into(),
                                         lease_token: marker.lease_token,
                                         error_code: Some("RUNTIME_UPDATE_FAILED".into()),
-                                        message: result.reason.clone(),
-                                        result: Some(serde_json::to_value(result)?),
+                                        message: Some(result.reason.clone()),
+                                        result: Some(serde_json::to_value(update::UpdateResult {
+                                            version: result.version,
+                                            outcome: result.outcome,
+                                            reason: Some(result.reason.clone()),
+                                        })?),
                                     },
                                     &identity,
                                 )
                                 .await;
                             let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
-                            let _ =
-                                fs::remove_file(config.state_dir.join("self-update-result.json"));
                         } else {
                             let _ = fs::remove_file(config.state_dir.join("pending-update.json"));
                         }
@@ -496,7 +524,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             }
         }
         let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
-        for job in lease.data.jobs.into_iter().take(1) {
+        for job in lease.data.jobs {
             if run_job(&client, &identity, &registry, job).await? {
                 return Ok(());
             }
@@ -603,6 +631,22 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
         let update_source = self.update_source.clone();
         let helper = self.helper.clone();
         Box::pin(async move {
+            if state.join("pending-update.json").is_file() {
+                return Err(HandlerError::Message(
+                    "runtime update already in progress; pending-update.json is retained".into(),
+                ));
+            }
+            if let Ok(response) = helper.call(agent_rust_helper::Operation::Ping).await {
+                if let Some(agent_rust_helper::ResultValue::Version {
+                    update_in_progress: true,
+                    ..
+                }) = response.result
+                {
+                    return Err(HandlerError::Message(
+                        "runtime update already in progress; helper watchdog is armed".into(),
+                    ));
+                }
+            }
             let product = job
                 .product
                 .clone()

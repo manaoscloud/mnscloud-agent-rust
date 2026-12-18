@@ -14,9 +14,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 sha2 = "0.10"
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["fs", "net"] }
 nix = { version = "0.30", features = ["fs", "user"] }
-tokio = { version = "1", features = ["net", "io-util", "time", "rt", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "macros", "sync"] }
 semver = "1"
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

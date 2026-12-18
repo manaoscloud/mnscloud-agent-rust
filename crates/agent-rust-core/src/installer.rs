@@ -1,5 +1,5 @@
 use crate::systemd::{hardening_level, parse_systemd_version, render_units, HardeningLevel};
-use std::{io, path::Path};
+use std::{io, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallArgs {
     pub tarball: String,
@@ -43,6 +43,47 @@ pub fn read_enrollment_token(path: &Path) -> io::Result<String> {
         ));
     }
     Ok(token)
+}
+pub fn write_enrollment_token(
+    path: &Path,
+    token: &str,
+    uid: nix::unistd::Uid,
+    gid: nix::unistd::Gid,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "token path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".enrollment-token-{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    nix::unistd::fchown(&file, Some(uid), Some(gid)).map_err(io::Error::other)?;
+    std::fs::rename(&temporary, path)?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+pub fn write_agent_config(path: &Path, contents: &str, gid: nix::unistd::Gid) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".agent-conf-{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&temporary)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    nix::unistd::fchown(&file, Some(nix::unistd::Uid::from_raw(0)), Some(gid))
+        .map_err(io::Error::other)?;
+    std::fs::rename(&temporary, path)?;
+    std::fs::File::open(parent)?.sync_all()
 }
 pub fn user_creation_argv() -> Vec<Vec<&'static str>> {
     vec![

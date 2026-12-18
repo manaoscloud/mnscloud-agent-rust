@@ -8,11 +8,13 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
 pub const DEFAULT_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust/identity.json";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust";
 pub const DEFAULT_RELEASES_ROOT: &str = "/opt/mnscloud/agent-rust/releases";
+pub const DEFAULT_ENROLLMENT_TOKEN_FILE: &str = "/var/lib/mnscloud/agent-rust/enrollment-token";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     pub api_base: String,
     pub enrollment_token: Option<String>,
+    pub enrollment_token_file: PathBuf,
     pub proxy: Option<String>,
     pub request_timeout_ms: u64,
     pub heartbeat_interval_ms: u64,
@@ -29,6 +31,7 @@ impl Default for AgentConfig {
         Self {
             api_base: "https://dev1.publichost.cloud".into(),
             enrollment_token: None,
+            enrollment_token_file: DEFAULT_ENROLLMENT_TOKEN_FILE.into(),
             proxy: None,
             request_timeout_ms: 30_000,
             heartbeat_interval_ms: 60_000,
@@ -68,6 +71,9 @@ impl AgentConfig {
         };
         config.api_base = values.get("api_base").cloned().unwrap_or(config.api_base);
         config.enrollment_token = values.get("enrollment_token").cloned();
+        if let Some(value) = values.get("enrollment_token_file") {
+            config.enrollment_token_file = value.into();
+        }
         config.update_source = values
             .get("update_source")
             .cloned()

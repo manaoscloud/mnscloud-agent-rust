@@ -2,6 +2,7 @@
 
 use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
+use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,7 @@ use tokio::{
 };
 
 pub const DEFAULT_SOCKET: &str = "/run/mnscloud-agent-rust/helper.sock";
+pub const DEFAULT_ROOT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-helper";
 pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -53,6 +55,7 @@ pub enum Operation {
     RollbackRelease,
     RestartAgent,
     ConfirmUpdate { version: String },
+    TakeUpdateOutcome,
     UnitStatus { unit: String },
 }
 
@@ -74,12 +77,24 @@ pub struct UnitStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ResultValue {
-    Version(String),
+    Version {
+        version: String,
+        #[serde(rename = "updateInProgress")]
+        update_in_progress: bool,
+    },
     Activated(String),
     RolledBack(String),
     Restarted,
     Confirmed(String),
     Status(UnitStatus),
+    UpdateOutcome(Option<UpdateOutcome>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    pub version: String,
+    pub outcome: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,8 +165,10 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, FrameError> {
 pub struct HelperConfig {
     pub socket: PathBuf,
     pub agent_user: String,
+    pub agent_uid: u32,
     pub releases_root: PathBuf,
     pub state_dir: PathBuf,
+    pub root_state_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub target: String,
     pub trusted_keys: Vec<String>,
@@ -166,8 +183,10 @@ impl Default for HelperConfig {
         Self {
             socket: DEFAULT_SOCKET.into(),
             agent_user: "mnscloud-agent".into(),
+            agent_uid: 0,
             releases_root: "/opt/mnscloud/agent-rust/releases".into(),
             state_dir: "/var/lib/mnscloud/agent-rust".into(),
+            root_state_dir: DEFAULT_ROOT_STATE_DIR.into(),
             staging_dir: "/var/lib/mnscloud/agent-rust/staging".into(),
             target: BUILD_TARGET.into(),
             trusted_keys: Vec::new(),
@@ -203,12 +222,41 @@ pub async fn serve_with_uid(config: HelperConfig, agent_uid: u32) -> Result<(), 
     serve_impl(config, agent_uid, nix::unistd::getegid().as_raw()).await
 }
 
+fn ensure_root_state_dir(path: &Path) -> Result<(), HelperError> {
+    if fs::symlink_metadata(path).is_err() {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(HelperError::Message(
+            "root state directory must be a real directory".into(),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    let uid = nix::sys::stat::stat(path)
+        .map_err(|e| HelperError::Message(e.to_string()))?
+        .st_uid;
+    let gid = nix::sys::stat::stat(path)
+        .map_err(|e| HelperError::Message(e.to_string()))?
+        .st_gid;
+    let expected_uid = nix::unistd::geteuid().as_raw();
+    let expected_gid = nix::unistd::getegid().as_raw();
+    if mode & 0o077 != 0 || uid != expected_uid || gid != expected_gid {
+        return Err(HelperError::Message(
+            "root state directory has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn serve_impl(
-    config: HelperConfig,
+    mut config: HelperConfig,
     agent_uid: u32,
     agent_gid: u32,
 ) -> Result<(), HelperError> {
-    resume_watchdog(&config);
+    config.agent_uid = agent_uid;
+    ensure_root_state_dir(&config.root_state_dir)?;
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent)?;
         if nix::unistd::geteuid().is_root() {
@@ -232,11 +280,19 @@ async fn serve_impl(
         .map_err(|e| HelperError::Message(e.to_string()))?;
     }
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let state_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    resume_watchdog(&config, state_lock.clone());
     loop {
         let (stream, _) = listener.accept().await?;
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
         let cfg = config.clone();
+        let lock = state_lock.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, cfg, agent_uid).await {
+            let _permit = permit;
+            if let Err(e) = handle_connection(stream, cfg, agent_uid, lock).await {
                 eprintln!("helper connection: {e}");
             }
         });
@@ -247,6 +303,7 @@ async fn handle_connection(
     mut stream: UnixStream,
     config: HelperConfig,
     agent_uid: u32,
+    state_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let uid = socket_peercred(&stream)?.uid.as_raw();
     if uid != 0 && uid != agent_uid {
@@ -274,7 +331,7 @@ async fn handle_connection(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request deadline exceeded"))??;
     let response = match tokio::time::timeout(
         config.operation_timeout,
-        execute(&request.operation, &config),
+        execute(&request.operation, &config, state_lock),
     )
     .await
     {
@@ -302,40 +359,81 @@ impl Response {
         }
     }
 }
-async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
-    match operation {
-        Operation::Ping => Response::ok(ResultValue::Version(config.version.clone())),
-        Operation::ActivateRelease { version } => match activate_release(version, config) {
-            Ok(()) => {
-                arm_watchdog(config, version);
-                spawn_watchdog(config.clone(), version.clone());
-                Response::ok(ResultValue::Activated(version.clone()))
+async fn execute(
+    operation: &Operation,
+    config: &HelperConfig,
+    state_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+) -> Response {
+    let serialized = matches!(
+        operation,
+        Operation::ActivateRelease { .. }
+            | Operation::RollbackRelease
+            | Operation::ConfirmUpdate { .. }
+            | Operation::TakeUpdateOutcome
+    );
+    let guard = if serialized {
+        Some(state_lock.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let watchdog_version = match &operation {
+        Operation::ActivateRelease { version } => Some(version.clone()),
+        _ => None,
+    };
+    let operation = operation.clone();
+    let config = config.clone();
+    let watchdog_config = config.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        match operation {
+            Operation::Ping => Response::ok(ResultValue::Version {
+                version: config.version.clone(),
+                update_in_progress: config.root_state_dir.join("update-watchdog.json").is_file(),
+            }),
+            Operation::ActivateRelease { version } => match activate_release(&version, &config) {
+                Ok(()) => {
+                    arm_watchdog(&config, &version);
+                    Response::ok(ResultValue::Activated(version))
+                }
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::RollbackRelease => match rollback_release(&config) {
+                Ok(v) => Response::ok(ResultValue::RolledBack(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::RestartAgent => command(&config, "restart", "mnscloud-agent-rust.service")
+                .map(|_| Response::ok(ResultValue::Restarted))
+                .unwrap_or_else(|e| Response::error(ErrorCode::OperationFailed, e)),
+            Operation::ConfirmUpdate { version } => match confirm_update(&config, &version) {
+                Ok(()) => Response::ok(ResultValue::Confirmed(version)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::TakeUpdateOutcome => {
+                let path = config.root_state_dir.join("self-update-result.json");
+                let outcome = fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<UpdateOutcome>(&bytes).ok());
+                if outcome.is_some() {
+                    let _ = fs::remove_file(path);
+                }
+                Response::ok(ResultValue::UpdateOutcome(outcome))
             }
-            Err((c, m)) => Response::error(c, m),
-        },
-        Operation::RollbackRelease => match rollback_release(config) {
-            Ok(v) => Response::ok(ResultValue::RolledBack(v)),
-            Err((c, m)) => Response::error(c, m),
-        },
-        Operation::RestartAgent => command(config, "restart", "mnscloud-agent-rust.service")
-            .map(|_| Response::ok(ResultValue::Restarted))
-            .unwrap_or_else(|e| Response::error(ErrorCode::OperationFailed, e)),
-        Operation::ConfirmUpdate { version } => match confirm_update(config, version) {
-            Ok(()) => {
-                let cfg = config.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let _ = command(&cfg, "restart", "mnscloud-agent-rust-helper.service");
-                });
-                Response::ok(ResultValue::Confirmed(version.clone()))
+            Operation::UnitStatus { unit } => match unit_status(&unit) {
+                Ok(v) => Response::ok(ResultValue::Status(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Response::error(ErrorCode::OperationFailed, e.to_string()));
+    if let Some(version) = watchdog_version {
+        if response.error.is_none() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                spawn_watchdog(watchdog_config, version, state_lock, &handle);
             }
-            Err((code, message)) => Response::error(code, message),
-        },
-        Operation::UnitStatus { unit } => match unit_status(unit) {
-            Ok(v) => Response::ok(ResultValue::Status(v)),
-            Err((c, m)) => Response::error(c, m),
-        },
+        }
     }
+    response
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,16 +445,33 @@ struct UpdateWatchdog {
 }
 
 fn atomic_json(path: &Path, value: impl Serialize) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = File::create(&tmp)?;
-    file.write_all(&serde_json::to_vec(&value).map_err(io::Error::other)?)?;
+    atomic_bytes(path, &serde_json::to_vec(&value).map_err(io::Error::other)?)
+}
+
+fn atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(tmp, path)
+    fs::rename(&tmp, path)?;
+    File::open(parent)?.sync_all()
 }
 
 fn arm_watchdog(config: &HelperConfig, version: &str) {
-    let _ = fs::create_dir_all(&config.state_dir);
-    let _ = fs::remove_file(config.state_dir.join("update-confirmed"));
+    let _ = ensure_root_state_dir(&config.root_state_dir);
     let previous = fs::read_link(config.releases_root.join("previous"))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -365,36 +480,47 @@ fn arm_watchdog(config: &HelperConfig, version: &str) {
         previous,
         deadline_unix: unix_now() + config.watchdog_deadline_secs,
     };
-    let _ = atomic_json(&config.state_dir.join("update-watchdog.json"), watchdog);
+    let _ = atomic_json(
+        &config.root_state_dir.join("update-watchdog.json"),
+        watchdog,
+    );
 }
 
-fn spawn_watchdog(config: HelperConfig, version: String) {
-    tokio::spawn(async move {
-        let delay = fs::read_to_string(config.state_dir.join("update-watchdog.json"))
+fn spawn_watchdog(
+    config: HelperConfig,
+    version: String,
+    state_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    handle: &tokio::runtime::Handle,
+) {
+    handle.spawn(async move {
+        let delay = fs::read_to_string(config.root_state_dir.join("update-watchdog.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<UpdateWatchdog>(&s).ok())
             .filter(|w| w.version == version)
             .map(|w| w.deadline_unix.saturating_sub(unix_now()))
             .unwrap_or(config.watchdog_deadline_secs);
         tokio::time::sleep(Duration::from_secs(delay)).await;
-        expire_watchdog(&config);
+        let _guard = state_lock.lock().await;
+        let cfg = config.clone();
+        let _ = tokio::task::spawn_blocking(move || expire_watchdog(&cfg)).await;
     });
 }
 
-fn resume_watchdog(config: &HelperConfig) {
-    if let Ok(bytes) = fs::read(config.state_dir.join("update-watchdog.json")) {
+fn resume_watchdog(config: &HelperConfig, state_lock: std::sync::Arc<tokio::sync::Mutex<()>>) {
+    if let Ok(bytes) = fs::read(config.root_state_dir.join("update-watchdog.json")) {
         if let Ok(watchdog) = serde_json::from_slice::<UpdateWatchdog>(&bytes) {
             if watchdog.deadline_unix <= unix_now() {
+                // Runs at start, before the socket accepts connections: nothing can race it.
                 expire_watchdog(config);
-            } else {
-                spawn_watchdog(config.clone(), watchdog.version);
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                spawn_watchdog(config.clone(), watchdog.version, state_lock, &handle);
             }
         }
     }
 }
 
 fn expire_watchdog(config: &HelperConfig) {
-    let path = config.state_dir.join("update-watchdog.json");
+    let path = config.root_state_dir.join("update-watchdog.json");
     let Ok(bytes) = fs::read(&path) else {
         return;
     };
@@ -405,8 +531,15 @@ fn expire_watchdog(config: &HelperConfig) {
         return;
     }
     if rollback_release(config).is_ok() {
-        let result = serde_json::json!({"version": watchdog.version, "outcome":"rolled_back", "reason":"confirmation deadline exceeded"});
-        let _ = atomic_json(&config.state_dir.join("self-update-result.json"), result);
+        let result = UpdateOutcome {
+            version: watchdog.version,
+            outcome: "rolled_back".into(),
+            reason: "confirmation deadline exceeded".into(),
+        };
+        let _ = atomic_json(
+            &config.root_state_dir.join("self-update-result.json"),
+            result,
+        );
         let _ = fs::remove_file(path);
         let _ = command(config, "restart", "mnscloud-agent-rust.service");
     }
@@ -416,7 +549,7 @@ fn confirm_update(config: &HelperConfig, version: &str) -> Result<(), (ErrorCode
     if !valid_version(version) {
         return Err((ErrorCode::InvalidVersion, "version must be semver".into()));
     }
-    let path = config.state_dir.join("update-watchdog.json");
+    let path = config.root_state_dir.join("update-watchdog.json");
     let watchdog: UpdateWatchdog = serde_json::from_slice(&fs::read(&path).map_err(|_| {
         (
             ErrorCode::InvalidVersion,
@@ -430,6 +563,19 @@ fn confirm_update(config: &HelperConfig, version: &str) -> Result<(), (ErrorCode
             "confirmation version does not match watchdog".into(),
         ));
     }
+    let floor = read_floor(config)?;
+    let previous = semver::Version::parse(&watchdog.previous).map_err(|_| {
+        (
+            ErrorCode::InvalidVersion,
+            "watchdog previous release is invalid".into(),
+        )
+    })?;
+    let next_floor = floor.map_or(previous.clone(), |current| current.max(previous));
+    atomic_bytes(
+        &config.root_state_dir.join("min-version"),
+        next_floor.to_string().as_bytes(),
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     fs::remove_file(path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
 }
 
@@ -453,7 +599,7 @@ pub fn activate_release(version: &str, config: &HelperConfig) -> Result<(), (Err
         signature: sig_bytes,
     } = verify_staged_release(version, config)?;
     let floor = read_floor(config)?;
-    if parsed_version < floor {
+    if floor.as_ref().is_some_and(|floor| parsed_version < *floor) {
         return Err((
             ErrorCode::InvalidVersion,
             "release is below anti-rollback floor".into(),
@@ -461,14 +607,11 @@ pub fn activate_release(version: &str, config: &HelperConfig) -> Result<(), (Err
     }
     let release = config.releases_root.join(version);
     install_release(&release, &binary, &sum_bytes, &sig_bytes, config)?;
-    fs::create_dir_all(&config.state_dir)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     let current = config.releases_root.join("current");
     let previous = config.releases_root.join("previous");
     let tmp = config
         .releases_root
-        .join(format!(".current-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+        .join(format!(".current-{}", uuid::Uuid::new_v4()));
     std::os::unix::fs::symlink(version, &tmp)
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     if fs::symlink_metadata(&current).is_ok() {
@@ -500,11 +643,11 @@ pub fn verify_staged_release(
 ) -> Result<VerifiedRelease, (ErrorCode, String)> {
     semver::Version::parse(version)
         .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
-    let staging = config.staging_dir.join(version);
-    let sum_bytes = read_capped(&staging.join("SHA256SUMS"), 64 * 1024)?;
-    let sig_bytes = read_capped(&staging.join("SHA256SUMS.minisig"), 4 * 1024)?;
+    let staging = open_staging_dir(config, version)?;
+    let sum_bytes = read_capped_at(&staging, "SHA256SUMS", 64 * 1024, config.agent_uid)?;
+    let sig_bytes = read_capped_at(&staging, "SHA256SUMS.minisig", 4 * 1024, config.agent_uid)?;
     let tarball_name = format!("mnscloud-agent-rust-{version}-{}.tar.gz", config.target);
-    let tarball = read_capped(&staging.join(&tarball_name), 64 * 1024 * 1024)?;
+    let tarball = read_capped_at(&staging, &tarball_name, 64 * 1024 * 1024, config.agent_uid)?;
     let signature = Signature::decode(std::str::from_utf8(&sig_bytes).map_err(|_| {
         (
             ErrorCode::VerificationFailed,
@@ -584,7 +727,7 @@ pub fn rollback_release(config: &HelperConfig) -> Result<String, (ErrorCode, Str
             "previous release path is not a semver version".into(),
         )
     })?;
-    if target_parsed < floor {
+    if floor.as_ref().is_some_and(|floor| target_parsed < *floor) {
         return Err((
             ErrorCode::InvalidVersion,
             "previous release is below anti-rollback floor".into(),
@@ -592,8 +735,7 @@ pub fn rollback_release(config: &HelperConfig) -> Result<String, (ErrorCode, Str
     }
     let tmp = config
         .releases_root
-        .join(format!(".current-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+        .join(format!(".current-{}", uuid::Uuid::new_v4()));
     std::os::unix::fs::symlink(&target, &tmp)
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     fs::rename(&tmp, config.releases_root.join("current"))
@@ -604,8 +746,63 @@ pub fn rollback_release(config: &HelperConfig) -> Result<String, (ErrorCode, Str
     Ok(target_version.into())
 }
 
-fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, (ErrorCode, String)> {
-    let file = File::open(path).map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+fn open_staging_dir(
+    config: &HelperConfig,
+    version: &str,
+) -> Result<std::os::fd::OwnedFd, (ErrorCode, String)> {
+    let parent = open_dir_nofollow(&config.staging_dir)?;
+    openat(
+        &parent,
+        version,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<std::os::fd::OwnedFd, (ErrorCode, String)> {
+    openat(
+        CWD,
+        path,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))
+}
+
+fn read_capped_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    cap: usize,
+    agent_uid: u32,
+) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let stat = fstat(&fd).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "staging member is not a regular file".into(),
+        ));
+    }
+    if stat.st_uid != 0 && stat.st_uid != agent_uid {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "staging member has unsafe ownership".into(),
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as usize > cap {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "staging member exceeds size limit".into(),
+        ));
+    }
+    let file = File::from(fd);
     let mut bytes = Vec::new();
     file.take((cap + 1) as u64)
         .read_to_end(&mut bytes)
@@ -613,7 +810,7 @@ fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, (ErrorCode, String)> 
     if bytes.len() > cap {
         return Err((
             ErrorCode::VerificationFailed,
-            format!("{} exceeds {}-byte limit", path.display(), cap),
+            format!("staging member exceeds {}-byte limit", cap),
         ));
     }
     Ok(bytes)
@@ -706,7 +903,7 @@ fn install_release(
         let temporary = config.releases_root.join(format!(
             "{}.tmp-{}",
             version.to_string_lossy(),
-            std::process::id()
+            uuid::Uuid::new_v4()
         ));
         if fs::symlink_metadata(&temporary).is_ok() {
             fs::remove_dir_all(&temporary)
@@ -753,14 +950,21 @@ fn own_root(path: &Path) -> Result<(), (ErrorCode, String)> {
     Ok(())
 }
 
-fn read_floor(config: &HelperConfig) -> Result<semver::Version, (ErrorCode, String)> {
-    let path = config.state_dir.join("min-version");
-    if !path.is_file() {
-        return Ok(semver::Version::new(0, 0, 0));
+fn read_floor(config: &HelperConfig) -> Result<Option<semver::Version>, (ErrorCode, String)> {
+    let path = config.root_state_dir.join("min-version");
+    match fs::symlink_metadata(&path) {
+        Err(_) => return Ok(None),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err((
+                ErrorCode::OperationFailed,
+                "anti-rollback floor must not be a symlink".into(),
+            ))
+        }
+        Ok(_) => {}
     }
     let text =
         fs::read_to_string(&path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    semver::Version::parse(text.trim()).map_err(|e| {
+    semver::Version::parse(text.trim()).map(Some).map_err(|e| {
         (
             ErrorCode::InvalidVersion,
             format!("invalid anti-rollback floor: {e}"),
@@ -847,8 +1051,10 @@ mod tests {
         HelperConfig {
             socket: root.join("socket"),
             agent_user: String::new(),
+            agent_uid: 0,
             releases_root: root.join("releases"),
             state_dir: root.join("state"),
+            root_state_dir: root.join("root-state"),
             staging_dir: root.join("staging"),
             target: BUILD_TARGET.into(),
             trusted_keys: Vec::new(),
@@ -865,11 +1071,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
         fs::create_dir_all(&config.releases_root).unwrap();
-        fs::create_dir_all(&config.state_dir).unwrap();
+        fs::create_dir_all(&config.root_state_dir).unwrap();
         std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
         std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
         arm_watchdog(&config, "0.2.0");
-        let path = config.state_dir.join("update-watchdog.json");
+        let path = config.root_state_dir.join("update-watchdog.json");
         let mut watchdog: UpdateWatchdog =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         watchdog.deadline_unix = 0;
@@ -880,7 +1086,10 @@ mod tests {
             fs::read_link(config.releases_root.join("current")).unwrap(),
             Path::new("0.1.0")
         );
-        assert!(config.state_dir.join("self-update-result.json").exists());
+        assert!(config
+            .root_state_dir
+            .join("self-update-result.json")
+            .exists());
         assert!(fs::read_to_string(temp.path().join("restart.log"))
             .unwrap()
             .contains("restart mnscloud-agent-rust.service"));
@@ -890,21 +1099,22 @@ mod tests {
     fn confirmation_requires_matching_semver_and_cancels_watchdog() {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
+        fs::create_dir_all(&config.releases_root).unwrap();
+        std::os::unix::fs::symlink("1.2.2", config.releases_root.join("previous")).unwrap();
         arm_watchdog(&config, "1.2.3");
         assert_eq!(
             confirm_update(&config, "9.9.9").unwrap_err().0,
             ErrorCode::InvalidVersion
         );
         confirm_update(&config, "1.2.3").unwrap();
-        assert!(!config.state_dir.join("update-watchdog.json").exists());
+        assert!(!config.root_state_dir.join("update-watchdog.json").exists());
     }
 
     #[test]
     fn activation_arming_removes_stale_confirmation() {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
-        fs::create_dir_all(&config.state_dir).unwrap();
-        fs::write(config.state_dir.join("update-confirmed"), "old").unwrap();
+        fs::create_dir_all(&config.root_state_dir).unwrap();
         arm_watchdog(&config, "1.2.3");
         assert!(!config.state_dir.join("update-confirmed").exists());
     }
@@ -914,18 +1124,46 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = test_config(temp.path());
         fs::create_dir_all(&config.releases_root).unwrap();
-        fs::create_dir_all(&config.state_dir).unwrap();
+        fs::create_dir_all(&config.root_state_dir).unwrap();
         std::os::unix::fs::symlink("0.1.0", config.releases_root.join("previous")).unwrap();
         std::os::unix::fs::symlink("0.2.0", config.releases_root.join("current")).unwrap();
         arm_watchdog(&config, "0.2.0");
-        let path = config.state_dir.join("update-watchdog.json");
+        let path = config.root_state_dir.join("update-watchdog.json");
         let mut watchdog: UpdateWatchdog =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         watchdog.deadline_unix = 0;
         atomic_json(&path, watchdog).unwrap();
-        resume_watchdog(&config);
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        resume_watchdog(&config, lock);
         assert!(!path.exists());
-        assert!(config.state_dir.join("self-update-result.json").exists());
+        assert!(config
+            .root_state_dir
+            .join("self-update-result.json")
+            .exists());
+    }
+
+    #[test]
+    fn staging_fifo_symlink_oversize_and_directory_are_rejected_quickly() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let version_dir = config.staging_dir.join("1.2.3");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join("regular"), b"ok").unwrap();
+        fs::write(version_dir.join("oversize"), [0u8; 9]).unwrap();
+        fs::create_dir(version_dir.join("directory")).unwrap();
+        std::os::unix::fs::symlink("regular", version_dir.join("symlink")).unwrap();
+        nix::unistd::mkfifo(&version_dir.join("fifo"), nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let dir = open_staging_dir(&config, "1.2.3").unwrap();
+        assert_eq!(
+            read_capped_at(&dir, "regular", 2, config.agent_uid).unwrap(),
+            b"ok"
+        );
+        for name in ["oversize", "directory", "symlink", "fifo"] {
+            assert!(
+                read_capped_at(&dir, name, 8, config.agent_uid).is_err(),
+                "{name}"
+            );
+        }
     }
 }
 

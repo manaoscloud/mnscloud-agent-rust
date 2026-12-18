@@ -19,8 +19,8 @@ names when the key is present (`services/agentRuntimeService.ts:821-823`), and t
 object with additional properties (`routes/agentRoute.ts:708-709`). R1c sends the registered handler
 set, including `mnscloud.agent.update`.
 
-Leases send `limit: 3` and `waitSeconds: 20`; progress, complete, and fail preserve `jobType` and
-the lease token at the request-envelope level.
+Leases send `limit: 1` and `waitSeconds: 20`; R1 has one in-flight lane and settles that job before
+leasing again. Progress, complete, and fail preserve `jobType` and the lease token at the request-envelope level.
 
 `linux.status` verdict: not registered in R1a. The Deno reference has no `linux.status` handler, and
 the shared capability index explicitly records it as a feature gate with `denoHandler: null` and

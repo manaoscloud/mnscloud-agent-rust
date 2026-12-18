@@ -29,10 +29,10 @@ pub fn hardening_level(version: Option<u32>) -> Option<HardeningLevel> {
 }
 pub fn render_units(level: HardeningLevel) -> (String, String) {
     let mut agent = String::from("[Unit]\nDescription=MNSCloud Rust Agent\nAfter=network-online.target mnscloud-agent-rust-helper.service\nWants=network-online.target mnscloud-agent-rust-helper.service\n\n[Service]\nUser=mnscloud-agent\nGroup=mnscloud-agent\nExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust run --config /etc/mnscloud/agent-rust/agent.conf\nRestart=always\nRestartSec=5\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nReadWritePaths=/var/lib/mnscloud/agent-rust /var/log/mnscloud/agent-rust\nCapabilityBoundingSet=\n");
-    let mut helper = String::from("[Unit]\nDescription=MNSCloud Rust Agent privileged helper\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=root\nExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust helper\nProtectHome=yes\nPrivateTmp=yes\nReadWritePaths=/opt/mnscloud/agent-rust /var/lib/mnscloud/agent-rust\nRestart=always\nRestartSec=5\n");
+    let mut helper = String::from("[Unit]\nDescription=MNSCloud Rust Agent privileged helper\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=root\nExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust helper\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nReadWritePaths=/opt/mnscloud/agent-rust /var/lib/mnscloud/agent-rust-helper /run/mnscloud-agent-rust\nReadOnlyPaths=/var/lib/mnscloud/agent-rust\nNoNewPrivileges=yes\nRestart=always\nRestartSec=5\n");
     if matches!(level, HardeningLevel::Full) {
         agent.push_str("ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nLockPersonality=yes\nRestrictRealtime=yes\nSystemCallArchitectures=native\n");
-        helper.push_str("RuntimeDirectory=mnscloud-agent-rust\nRuntimeDirectoryMode=0750\n");
+        helper.push_str("RuntimeDirectory=mnscloud-agent-rust\nRuntimeDirectoryMode=0750\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_UNIX\nRestrictRealtime=yes\nLockPersonality=yes\nSystemCallArchitectures=native\n");
     }
     helper.push_str("\n[Install]\nWantedBy=multi-user.target\n");
     agent.push_str("\n[Install]\nWantedBy=multi-user.target\n");

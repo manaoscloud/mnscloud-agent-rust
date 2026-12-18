@@ -13,8 +13,10 @@ fn config(temp: &TempDir) -> HelperConfig {
     HelperConfig {
         socket: temp.path().join("helper.sock"),
         agent_user: String::new(),
+        agent_uid: nix::unistd::getuid().as_raw(),
         releases_root: temp.path().join("releases"),
         state_dir: temp.path().join("state"),
+        root_state_dir: temp.path().join("root-state"),
         staging_dir: temp.path().join("staging"),
         target: BUILD_TARGET.into(),
         trusted_keys: Vec::new(),
@@ -59,9 +61,10 @@ async fn allowed_uid_answers_ping() {
     let response = read_response(&mut stream).await.unwrap();
     assert_eq!(
         response.result,
-        Some(agent_rust_helper::ResultValue::Version(
-            "socket-test".into()
-        ))
+        Some(agent_rust_helper::ResultValue::Version {
+            version: "socket-test".into(),
+            update_in_progress: false,
+        })
     );
     task.abort();
 }

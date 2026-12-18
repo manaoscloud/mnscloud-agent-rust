@@ -20,8 +20,10 @@ impl Fixture {
         let config = HelperConfig {
             socket: root.join("helper.sock"),
             agent_user: String::new(),
+            agent_uid: nix::unistd::getuid().as_raw(),
             releases_root: root.join("releases"),
             state_dir: root.join("state"),
+            root_state_dir: root.join("root-state"),
             staging_dir: root.join("staging"),
             target: BUILD_TARGET.into(),
             trusted_keys: vec![signing.pk.to_base64()],
@@ -227,8 +229,12 @@ fn non_semver_versions_are_refused_before_file_access() {
 #[test]
 fn anti_rollback_floor_is_semver_and_fails_closed_when_malformed() {
     let fixture = Fixture::new();
-    fs::create_dir_all(&fixture.config.state_dir).unwrap();
-    fs::write(fixture.config.state_dir.join("min-version"), "0.10.0\n").unwrap();
+    fs::create_dir_all(&fixture.config.root_state_dir).unwrap();
+    fs::write(
+        fixture.config.root_state_dir.join("min-version"),
+        "0.10.0\n",
+    )
+    .unwrap();
     for version in ["0.9.0", "0.10.0", "0.11.0"] {
         fixture.stage(version, valid_archive(), version, &fixture.signing);
     }
@@ -238,7 +244,11 @@ fn anti_rollback_floor_is_semver_and_fails_closed_when_malformed() {
     );
     activate_release("0.10.0", &fixture.config).unwrap();
     activate_release("0.11.0", &fixture.config).unwrap();
-    fs::write(fixture.config.state_dir.join("min-version"), "not-semver\n").unwrap();
+    fs::write(
+        fixture.config.root_state_dir.join("min-version"),
+        "not-semver\n",
+    )
+    .unwrap();
     assert_error(
         activate_release("0.11.0", &fixture.config),
         ErrorCode::InvalidVersion,
@@ -252,11 +262,11 @@ fn rollback_respects_floor_and_normal_rollback_switches_current() {
     fixture.stage("1.0.0", valid_archive(), "1.0.0", &fixture.signing);
     activate_release("0.9.0", &fixture.config).unwrap();
     activate_release("1.0.0", &fixture.config).unwrap();
-    fs::create_dir_all(&fixture.config.state_dir).unwrap();
-    fs::write(fixture.config.state_dir.join("min-version"), "1.0.0\n").unwrap();
+    fs::create_dir_all(&fixture.config.root_state_dir).unwrap();
+    fs::write(fixture.config.root_state_dir.join("min-version"), "1.0.0\n").unwrap();
     let below_floor = agent_rust_helper::rollback_release(&fixture.config);
     assert_error(below_floor.map(|_| ()), ErrorCode::InvalidVersion);
-    fs::remove_file(fixture.config.state_dir.join("min-version")).unwrap();
+    fs::remove_file(fixture.config.root_state_dir.join("min-version")).unwrap();
     assert_eq!(
         agent_rust_helper::rollback_release(&fixture.config).unwrap(),
         "0.9.0"

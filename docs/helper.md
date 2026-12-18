@@ -11,6 +11,11 @@ Requests are capped at 64 KiB, responses at 1 MiB, and a complete request must
 arrive within five seconds (configurable for tests). Operations also have bounded
 execution timeouts. There is no shell or arbitrary command operation.
 
+The root-only state directory is `/var/lib/mnscloud/agent-rust-helper`, mode `0700`, owned by
+`root:root`; `serve` creates it if missing and refuses symlinks, unsafe modes, or other ownership.
+It contains the anti-rollback floor, watchdog, and self-update outcome. The agent cannot modify or
+read those files; it uses `TakeUpdateOutcome` over the socket.
+
 ## Activation
 
 The unprivileged agent owns `state_dir/staging/<version>/` and places the release
@@ -33,10 +38,14 @@ The single-read design is intentional: signature verification, hashing, and
 extraction all use the same bytes, preventing a staging replacement from creating
 a time-of-check/time-of-use mismatch.
 
-After installation, `state_dir/min-version` is parsed as a `semver::Version`;
-malformed floors fail closed with `InvalidVersion`, and versions below the floor
-are refused. `current` is switched atomically and the former target is recorded as
-`previous`. Rollback also parses the floor and refuses a `previous` target below it.
+The staging version directory is opened with `O_DIRECTORY|O_NOFOLLOW`; members are opened relative
+to it with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, checked with `fstat` as regular files, and
+read with a cap+1 bound. FIFOs, symlinks, directories, and oversize members are rejected quickly.
+
+After installation, root-state `min-version` is parsed as a `semver::Version`; malformed floors fail
+closed with `InvalidVersion`, and versions below the floor are refused. An absent floor means no
+floor until first confirmation. `ConfirmUpdate{v}` advances it to the maximum of its current value
+and the previous release, allowing exactly that one rollback step.
 
 ## Error codes
 
@@ -48,5 +57,6 @@ missing staging inputs; `RollbackUnavailable` means no usable `previous` target;
 `OperationFailed` covers filesystem/systemd failures; and `Timeout` means an
 operation exceeded its execution timeout.
 
-Operations are `Ping`, signed `ActivateRelease`, `RollbackRelease`, fixed-argv
-`RestartAgent`, and allowlisted `UnitStatus`.
+Operations are `Ping` (with `updateInProgress`), signed `ActivateRelease`, `RollbackRelease`,
+fixed-argv `RestartAgent`, `ConfirmUpdate`, `TakeUpdateOutcome`, and allowlisted `UnitStatus`.
+Four connections are admitted; state-changing operations are serialized.

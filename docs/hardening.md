@@ -15,3 +15,7 @@ the generated partial profile remains conservative for vendor backports. `Runtim
 the CentOS 7 baseline.
 
 The selected level is written to `/etc/mnscloud/agent-rust/hardening` and reported in heartbeat.
+The helper additionally uses `ProtectSystem=strict`, writes only its release, root-state, and
+runtime-socket paths, reads agent staging read-only, permits only `AF_UNIX`, and has private devices,
+kernel namespaces, realtime, personality, and syscall-architecture restrictions. These directives
+are filtered using the existing full/partial systemd-version policy.

@@ -107,7 +107,7 @@ impl ProtocolClient {
     pub async fn lease(&self, identity: &StoredIdentity) -> Result<JobLeaseResponse, ClientError> {
         self.post(
             "/agent/jobs/lease",
-            &serde_json::json!({"limit": 3, "waitSeconds": 20}),
+            &serde_json::json!({"limit": 1, "waitSeconds": 20}),
             Some(identity),
         )
         .await

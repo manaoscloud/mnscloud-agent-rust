@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20lease%20request.schema.json",
   "title": "Agent lease request",
-  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:753-785; mnscloud-api/services/agentRuntimeService.ts:1687-1693; mnscloud-agent/main.ts:9175-9180. API clamps limit to 10; the Deno Agent sends limit=3 and the Rust Agent must send limit=3.",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:753-785; mnscloud-api/services/agentRuntimeService.ts:1687-1693. R1 Rust Agent sends limit=1 because it has one in-flight lane.",
   "type": "object",
   "properties": {
     "limit": {
       "type": "integer",
       "minimum": 1,
       "maximum": 10,
-      "default": 3
+      "default": 1
     },
     "waitSeconds": {
       "type": "integer",

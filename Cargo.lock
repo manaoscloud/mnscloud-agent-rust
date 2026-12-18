@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "agent-rust-helper",
  "minisign-verify",
+ "nix",
  "reqwest",
  "rustls",
  "semver",
@@ -47,6 +48,7 @@ name = "agent-rust-helper"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libc",
  "minisign",
  "minisign-verify",
  "nix",
@@ -59,6 +61,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

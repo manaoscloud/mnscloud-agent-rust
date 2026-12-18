@@ -3,6 +3,7 @@ use std::{
     fs,
     future::Future,
     io,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -94,8 +95,18 @@ pub struct UpdateResult {
     pub reason: Option<String>,
 }
 pub fn write_pending(path: &Path, marker: &PendingUpdate) -> io::Result<()> {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::File::create(&temporary)?;
+    if path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "an update is already pending",
+        ));
+    }
+    let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
     use std::io::Write;
     file.write_all(&serde_json::to_vec_pretty(marker).map_err(io::Error::other)?)?;
     file.sync_all()?;
@@ -134,6 +145,9 @@ where
     S: ReleaseSource + ?Sized,
     H: UpdateHelper + ?Sized,
 {
+    if pending_path.exists() {
+        return Err("an update is already pending".into());
+    }
     source.fetch(version, staging).map_err(|e| e.to_string())?;
     let previous = fs::read_link(releases_root.join("current"))
         .map(|p| p.to_string_lossy().into_owned())
