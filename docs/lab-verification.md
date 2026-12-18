@@ -20,8 +20,13 @@ Steps on the Debian 13 host:
 3. Forced failure: stage the next release with `UPDATE_SOURCE=dir:/path`, block API egress with
    nftables, run `self-update --to <next>`. The new binary cannot heartbeat, so the helper watchdog
    restores the previous release after 180 seconds and records `outcome: rolled_back`.
-4. Success: remove the block and repeat `self-update --to <next>`; the agent confirms the version on
+4. Downgrade: `self-update --to <older>` is refused by the anti-rollback floor and the current
+   release stays active.
+5. Success: remove the block and repeat `self-update --to <next>`; the agent confirms the version on
    its next heartbeat and the anti-rollback floor moves up.
-5. Clean up: delete the DEV agent records, the containers and the lab image.
+6. Clean up: delete the DEV agent records, the containers and the lab image.
+
+The binary verifies the release under the version of the repository `VERSION` file, never the
+Cargo package version; the R1 lab found an install failure caused by that mix-up.
 
 Lab records are named `TESTE DEV <task-slug> ...` and are removed at the end of the run.
