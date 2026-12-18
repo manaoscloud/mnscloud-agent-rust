@@ -140,6 +140,7 @@ mod tests {
             (
                 "progress-request",
                 serde_json::to_value(ProgressRequest {
+                    job_uuid: String::new(),
                     job_type: "linux.status".into(),
                     lease_token: None,
                     step: Some("start".into()),
@@ -151,6 +152,7 @@ mod tests {
             (
                 "complete-request",
                 serde_json::to_value(CompleteRequest {
+                    job_uuid: String::new(),
                     job_type: "linux.status".into(),
                     lease_token: None,
                     result: Some(serde_json::json!({})),
@@ -161,6 +163,7 @@ mod tests {
             (
                 "fail-request",
                 serde_json::to_value(FailRequest {
+                    job_uuid: String::new(),
                     job_type: "linux.status".into(),
                     lease_token: None,
                     error_code: Some("AGENT_JOB_FAILED".into()),

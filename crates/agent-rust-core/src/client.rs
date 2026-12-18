@@ -117,23 +117,36 @@ impl ProtocolClient {
         body: &ProgressRequest,
         identity: &StoredIdentity,
     ) -> Result<serde_json::Value, ClientError> {
-        self.post("/agent/jobs/progress", body, Some(identity))
-            .await
+        let path = if body.job_uuid.is_empty() {
+            "/agent/jobs/progress".to_owned()
+        } else {
+            format!("/agent/jobs/{}/progress", body.job_uuid)
+        };
+        self.post(&path, body, Some(identity)).await
     }
     pub async fn complete(
         &self,
         body: &CompleteRequest,
         identity: &StoredIdentity,
     ) -> Result<serde_json::Value, ClientError> {
-        self.post("/agent/jobs/complete", body, Some(identity))
-            .await
+        let path = if body.job_uuid.is_empty() {
+            "/agent/jobs/complete".to_owned()
+        } else {
+            format!("/agent/jobs/{}/complete", body.job_uuid)
+        };
+        self.post(&path, body, Some(identity)).await
     }
     pub async fn fail(
         &self,
         body: &FailRequest,
         identity: &StoredIdentity,
     ) -> Result<serde_json::Value, ClientError> {
-        self.post("/agent/jobs/fail", body, Some(identity)).await
+        let path = if body.job_uuid.is_empty() {
+            "/agent/jobs/fail".to_owned()
+        } else {
+            format!("/agent/jobs/{}/fail", body.job_uuid)
+        };
+        self.post(&path, body, Some(identity)).await
     }
 }
 
@@ -204,6 +217,7 @@ mod tests {
         client
             .progress(
                 &ProgressRequest {
+                    job_uuid: String::new(),
                     job_type: "x".into(),
                     lease_token: None,
                     step: None,
@@ -217,6 +231,7 @@ mod tests {
         client
             .complete(
                 &CompleteRequest {
+                    job_uuid: String::new(),
                     job_type: "x".into(),
                     lease_token: None,
                     result: None,
@@ -229,6 +244,7 @@ mod tests {
         client
             .fail(
                 &FailRequest {
+                    job_uuid: String::new(),
                     job_type: "x".into(),
                     lease_token: None,
                     error_code: None,

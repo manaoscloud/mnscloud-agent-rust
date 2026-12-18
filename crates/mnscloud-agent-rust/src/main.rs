@@ -2,11 +2,14 @@ use agent_rust_core::{
     client::ProtocolClient,
     config::AgentConfig,
     identity::{self, StoredIdentity},
-    FailRequest, HeartbeatRequest,
+    CompleteRequest, FailRequest, HeartbeatRequest, ProgressRequest,
 };
-use agent_rust_handlers_base::{HandlerRegistry, UNSUPPORTED_JOB_ERROR};
+use agent_rust_handlers_base::{
+    HandlerError, HandlerRegistry, ProgressReporter, JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
+};
 use clap::{Parser, Subcommand};
-use std::{collections::BTreeMap, fs, time::Duration};
+use serde_json::Value;
+use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -109,25 +112,154 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         client.heartbeat(&request, &identity).await?;
         let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
         for job in lease.data.jobs.into_iter().take(1) {
-            if registry.find(&job.job_type).is_none() {
-                client
-                    .fail(
-                        &FailRequest {
-                            job_type: job.job_type,
-                            lease_token: job.lease_token,
-                            error_code: Some(UNSUPPORTED_JOB_ERROR.into()),
-                            message: Some("No handler is registered for this job type.".into()),
-                            result: None,
-                        },
-                        &identity,
-                    )
-                    .await?;
+            if run_job(&client, &identity, &registry, job).await? {
+                return Ok(());
             }
         }
         tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
     }
 }
+
+const LEASE_SECONDS: u64 = 30;
+
+async fn wait_for_shutdown_grace<F>(future: F, grace: Duration) -> Result<Value, HandlerError>
+where
+    F: std::future::Future<Output = Result<Value, HandlerError>>,
+{
+    tokio::time::timeout(grace, future)
+        .await
+        .map_err(|_| HandlerError::Interrupted)?
+}
+
+struct ApiProgress {
+    client: ProtocolClient,
+    identity: StoredIdentity,
+    job_uuid: String,
+    job_type: String,
+    lease_token: Option<String>,
+}
+impl ProgressReporter for ApiProgress {
+    fn report(
+        &self,
+        step: &str,
+        percent: u8,
+        message: Option<&str>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let client = self.client.clone();
+        let identity = self.identity.clone();
+        let request = ProgressRequest {
+            job_uuid: self.job_uuid.clone(),
+            job_type: self.job_type.clone(),
+            lease_token: self.lease_token.clone(),
+            step: Some(step.into()),
+            percent: Some(percent),
+            message: message.map(str::to_owned),
+        };
+        Box::pin(async move {
+            client
+                .progress(&request, &identity)
+                .await
+                .map(|_| serde_json::Value::Null)
+                .map_err(|e| HandlerError::Message(e.to_string()))
+        })
+    }
+}
+
+async fn run_job(
+    client: &ProtocolClient,
+    identity: &StoredIdentity,
+    registry: &HandlerRegistry,
+    job: agent_rust_core::LeasedJob,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(handler) = registry.find(&job.job_type) else {
+        client
+            .fail(
+                &FailRequest {
+                    job_uuid: job.job_uuid,
+                    job_type: job.job_type,
+                    lease_token: job.lease_token,
+                    error_code: Some(JOB_FAILED_ERROR.into()),
+                    message: Some("No handler is registered for this job type.".into()),
+                    result: None,
+                },
+                identity,
+            )
+            .await?;
+        return Ok(false);
+    };
+    let reporter = Arc::new(ApiProgress {
+        client: client.clone(),
+        identity: identity.clone(),
+        job_uuid: job.job_uuid.clone(),
+        job_type: job.job_type.clone(),
+        lease_token: job.lease_token.clone(),
+    });
+    let ticker_reporter = reporter.clone();
+    let ticker = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs((LEASE_SECONDS / 3).max(1)));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = ticker_reporter
+                .report("running", 0, Some("Job is still running."))
+                .await;
+        }
+    });
+    let payload = job.payload.unwrap_or(Value::Object(Default::default()));
+    let handler_future = handler.execute(payload, reporter);
+    tokio::pin!(handler_future);
+    let result = tokio::select! {
+        result = &mut handler_future => (false, result),
+        _ = shutdown_signal() => {
+            let result = wait_for_shutdown_grace(handler_future.as_mut(), Duration::from_secs(10)).await;
+            (true, result)
+        }
+    };
+    ticker.abort();
+    let (stopping, outcome) = result;
+    match outcome {
+        Ok(value) => {
+            client
+                .complete(
+                    &CompleteRequest {
+                        job_uuid: job.job_uuid,
+                        job_type: job.job_type,
+                        lease_token: job.lease_token,
+                        result: Some(value),
+                        message: None,
+                    },
+                    identity,
+                )
+                .await?;
+        }
+        Err(error) => {
+            client
+                .fail(
+                    &FailRequest {
+                        job_uuid: job.job_uuid,
+                        job_type: job.job_type,
+                        lease_token: job.lease_token,
+                        error_code: Some(
+                            if stopping {
+                                SHUTDOWN_JOB_ERROR
+                            } else {
+                                JOB_FAILED_ERROR
+                            }
+                            .into(),
+                        ),
+                        message: Some(error.to_string()),
+                        result: None,
+                    },
+                    identity,
+                )
+                .await?;
+        }
+    }
+    Ok(stopping)
+}
 fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
+    let host = agent_rust_host::collect();
+    let snapshot = serde_json::to_value(&host.host_snapshot).ok();
     HeartbeatRequest {
         implementation: Some("rust".into()),
         protocol_version: Some(1),
@@ -140,7 +272,14 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
         build_ref: Some(env!("MNSCLOUD_AGENT_GIT_REF").into()),
         build_date: (env!("MNSCLOUD_AGENT_BUILD_DATE") != "unknown")
             .then(|| env!("MNSCLOUD_AGENT_BUILD_DATE").into()),
-        uptime_seconds: Some(agent_rust_host::collect().uptime_seconds),
+        uptime_seconds: Some(
+            host.resources
+                .iter()
+                .find(|r| r.kind == "system" && r.name == "host")
+                .and_then(|r| r.values.get("uptime_seconds"))
+                .copied()
+                .unwrap_or(0.0) as u64,
+        ),
         capabilities: Some(
             registry
                 .capabilities()
@@ -149,7 +288,8 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
                 .collect::<BTreeMap<_, _>>(),
         ),
         os: Some("linux".into()),
-        host_metrics: serde_json::to_value(agent_rust_host::collect()).ok(),
+        host_metrics: serde_json::to_value(host).ok(),
+        host_snapshot: snapshot,
         ..Default::default()
     }
 }
@@ -169,4 +309,20 @@ fn hostname() -> String {
     fs::read_to_string("/etc/hostname")
         .map(|v| v.trim().to_owned())
         .unwrap_or_else(|_| "mnscloud-agent-rust".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_handler_is_interrupted_after_grace() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(Value::Null)
+        };
+        let result = wait_for_shutdown_grace(slow, Duration::from_millis(1)).await;
+        assert!(matches!(result, Err(HandlerError::Interrupted)));
+        assert_eq!(SHUTDOWN_JOB_ERROR, "AGENT_SHUTDOWN_INTERRUPTED");
+    }
 }

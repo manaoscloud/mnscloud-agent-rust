@@ -1,7 +1,9 @@
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-pub const UNSUPPORTED_JOB_ERROR: &str = "AGENT_JOB_FAILED";
+/// Generic handler failure code of the Deno Agent (main.ts patch lane and job runner).
+pub const JOB_FAILED_ERROR: &str = "AGENT_JOB_FAILED";
+/// New in the Rust Agent: the Deno Agent has no graceful-stop failure; the API stores error codes as text.
 pub const SHUTDOWN_JOB_ERROR: &str = "AGENT_SHUTDOWN_INTERRUPTED";
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send>>;
 pub trait ProgressReporter: Send + Sync {

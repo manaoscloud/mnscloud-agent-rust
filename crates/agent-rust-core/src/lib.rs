@@ -106,6 +106,8 @@ pub struct ProtocolEnvelope(pub serde_json::Value);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteRequest {
+    #[serde(skip)]
+    pub job_uuid: String,
     pub job_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_token: Option<String>,
@@ -118,6 +120,8 @@ pub struct CompleteRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailRequest {
+    #[serde(skip)]
+    pub job_uuid: String,
     pub job_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_token: Option<String>,
@@ -132,6 +136,8 @@ pub struct FailRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressRequest {
+    #[serde(skip)]
+    pub job_uuid: String,
     pub job_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_token: Option<String>,
