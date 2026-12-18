@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20enroll%20request.schema.json",
+  "title": "Agent enroll request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:86-126; mnscloud-api/controllers/agentController.ts:296-310.",
+  "type": "object",
+  "required": [
+    "enrollmentToken",
+    "agentUUID"
+  ],
+  "properties": {
+    "enrollmentToken": {
+      "type": "string"
+    },
+    "agentUUID": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "installationName": {
+      "type": "string"
+    },
+    "hostname": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}
+

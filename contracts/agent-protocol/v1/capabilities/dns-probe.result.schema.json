@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/mnscloud.dns.probe%20result.schema.json",
+  "title": "mnscloud.dns.probe result",
+  "$comment": "Source: mnscloud-agent/main.ts:9153, dns-probe.ts:1. Results are handler-specific and stored as extensible JSON.",
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "outcome": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "errorCode": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}
+

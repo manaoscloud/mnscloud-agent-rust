@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "cyber.security",
+  "timeoutMs": 1000
+}
+

@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "runtime.update",
+  "timeoutMs": 1000
+}
+

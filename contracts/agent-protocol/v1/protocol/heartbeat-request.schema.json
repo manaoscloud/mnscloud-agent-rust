@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20heartbeat%20request.schema.json",
+  "title": "Agent heartbeat request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:562-718; mnscloud-agent/main.ts:2071-2118. API ignores unknown top-level fields.",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "hostname": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "buildRef": {
+      "type": "string"
+    },
+    "buildDate": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updateChannel": {
+      "type": "string"
+    },
+    "uptimeSeconds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "privateAddresses": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "hostMetrics": {
+      "type": "object"
+    },
+    "hostSnapshot": {
+      "type": "object"
+    },
+    "runtimeVersions": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "securityInventory": {
+      "type": "object"
+    },
+    "cyberSecurityStatus": {
+      "type": "object"
+    },
+    "voipLoad": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    }
+  },
+  "additionalProperties": true
+}
+

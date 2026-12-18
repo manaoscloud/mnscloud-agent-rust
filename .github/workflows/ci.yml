@@ -28,9 +28,17 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
       - name: Dependency policy
-        run: cargo install cargo-deny --version 0.18.3 --locked && cargo deny check
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny@0.18.3
+      - name: Run dependency policy
+        run: cargo deny check
       - name: Advisory audit
-        run: cargo install cargo-audit --version 0.22.0 --locked && cargo audit
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit@0.21.2
+      - name: Run advisory audit
+        run: cargo audit
       - name: Build x86_64 musl
         run: rustup target add x86_64-unknown-linux-musl && cargo build --locked --release --target x86_64-unknown-linux-musl
       - name: Build aarch64 musl

@@ -20,7 +20,7 @@ test_container_run "$NAME" "${container_args[@]}" "$IMAGE" sleep 1200 >/dev/null
 run() { docker exec "$NAME" bash -c "$1"; }
 run 'set -euo pipefail
 cargo fmt --all
-if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+if [[ -f Cargo.lock ]]; then cargo update --workspace; else cargo generate-lockfile; fi
 rustup target add x86_64-unknown-linux-musl
 apt-get update -qq
 apt-get install -y -qq musl-tools

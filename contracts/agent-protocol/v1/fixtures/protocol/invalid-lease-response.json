@@ -1,0 +1,11 @@
+{
+  "status": "success",
+  "data": {
+    "jobs": [
+      {
+        "jobType": "linux.status"
+      }
+    ]
+  }
+}
+

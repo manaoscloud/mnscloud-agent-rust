@@ -6,6 +6,7 @@ members = [
     "crates/agent-rust-helper",
     "crates/agent-rust-handlers-base",
     "crates/mnscloud-agent-rust",
+    "crates/agent-rust-contract-tests",
 ]
 
 [workspace.package]

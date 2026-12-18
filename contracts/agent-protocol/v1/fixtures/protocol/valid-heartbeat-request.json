@@ -1,0 +1,14 @@
+{
+  "name": "agent-01",
+  "hostname": "agent-01.example.invalid",
+  "version": "0.1.0",
+  "buildDate": "2026-12-18T12:00:00Z",
+  "uptimeSeconds": 42,
+  "capabilities": {
+    "linux.status": true
+  },
+  "privateAddresses": [
+    "192.0.2.10"
+  ]
+}
+

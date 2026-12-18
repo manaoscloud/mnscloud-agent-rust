@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "linux.status",
+  "timeoutMs": 1000
+}
+

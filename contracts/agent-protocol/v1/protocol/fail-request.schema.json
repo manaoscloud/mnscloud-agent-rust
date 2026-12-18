@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20fail-request.schema.json",
+  "title": "Agent fail-request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:1029-1074; main.ts:2189-2210. API ignores additional properties.",
+  "type": "object",
+  "properties": {
+    "jobType": {
+      "type": "string"
+    },
+    "leaseToken": {
+      "type": "string"
+    },
+    "errorCode": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "result": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}
+

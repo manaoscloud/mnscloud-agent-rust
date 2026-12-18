@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "linux.file.manage",
+  "timeoutMs": 1000
+}
+

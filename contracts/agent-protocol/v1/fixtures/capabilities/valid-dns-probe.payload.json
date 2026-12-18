@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "dns.probe",
+  "timeoutMs": 1000
+}
+

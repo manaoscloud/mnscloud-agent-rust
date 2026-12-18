@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "filesystem.transfer",
+  "timeoutMs": 1000
+}
+

@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "linux.package.install",
+  "timeoutMs": 1000
+}
+

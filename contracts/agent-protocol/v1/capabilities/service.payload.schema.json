@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.service.manage%20payload.schema.json",
+  "title": "linux.service.manage payload",
+  "$comment": "Source: mnscloud-agent/main.ts:9099. Job payloads are extensible; handlers validate capability-specific fields.",
+  "type": "object",
+  "properties": {
+    "command": {
+      "type": "string"
+    },
+    "jobType": {
+      "const": "linux.service.manage"
+    },
+    "timeoutMs": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "additionalProperties": true
+}
+

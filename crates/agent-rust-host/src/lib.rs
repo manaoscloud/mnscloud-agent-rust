@@ -85,10 +85,9 @@ mod tests {
 
     #[test]
     fn reads_kernel_fixture() {
-        let path = std::env::temp_dir().join(format!("agent-rust-kernel-{}", std::process::id()));
-        fs::write(&path, "6.1.0-test\n").unwrap();
-        assert_eq!(kernel_release_from(&path).unwrap(), "6.1.0-test");
-        fs::remove_file(path).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), "6.1.0-test\n").unwrap();
+        assert_eq!(kernel_release_from(file.path()).unwrap(), "6.1.0-test");
     }
 
     #[test]

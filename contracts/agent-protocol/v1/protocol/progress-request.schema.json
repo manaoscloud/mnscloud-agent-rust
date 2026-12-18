@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20progress-request.schema.json",
+  "title": "Agent progress-request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:870-907; main.ts:1268-1290. API ignores additional properties.",
+  "type": "object",
+  "properties": {
+    "jobType": {
+      "type": "string"
+    },
+    "leaseToken": {
+      "type": "string"
+    },
+    "step": {
+      "type": "string"
+    },
+    "percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}
+

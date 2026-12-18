@@ -1,0 +1,6 @@
+{
+  "command": "status",
+  "jobType": "dns.monitor",
+  "timeoutMs": 1000
+}
+
