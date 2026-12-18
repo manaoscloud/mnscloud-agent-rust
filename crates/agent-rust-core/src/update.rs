@@ -121,6 +121,20 @@ pub fn write_pending(path: &Path, marker: &PendingUpdate) -> io::Result<()> {
     use std::io::Write;
     file.write_all(&serde_json::to_vec_pretty(marker).map_err(io::Error::other)?)?;
     file.sync_all()?;
+    // The operator `self-update` runs as root, but the agent user must read, rewrite and remove the
+    // marker: give it to the owner of the state directory through the open descriptor (no path race).
+    if nix::unistd::geteuid().is_root() {
+        if let Some(parent) = path.parent() {
+            use std::os::unix::fs::MetadataExt;
+            let owner = fs::metadata(parent)?;
+            if let Err(error) =
+                std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
+            {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        }
+    }
     let result = fs::hard_link(&temporary, path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             io::Error::new(io::ErrorKind::AlreadyExists, "an update is already pending")
@@ -205,6 +219,35 @@ fn unix_timestamp() -> String {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    #[test]
+    fn root_written_marker_belongs_to_the_state_owner() {
+        use std::os::unix::fs::MetadataExt;
+        if !nix::unistd::geteuid().is_root() {
+            return; // only root changes ownership; the CI runs the suite as root and as a user
+        }
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::chown(d.path(), Some(65534), Some(65534)).unwrap();
+        let path = d.path().join("pending-update.json");
+        write_pending(
+            &path,
+            &PendingUpdate {
+                version: "1.2.3".into(),
+                previous: "1.2.2".into(),
+                confirmed: false,
+                started_at: "0".into(),
+                job_uuid: String::new(),
+                lease_token: None,
+                target_ref: None,
+                target_build_ref: None,
+            },
+        )
+        .unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o777),
+            (65534, 65534, 0o600)
+        );
+    }
     #[test]
     fn local_release_source() {
         let d = tempfile::tempdir().unwrap();

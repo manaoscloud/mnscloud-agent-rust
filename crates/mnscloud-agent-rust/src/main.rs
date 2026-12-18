@@ -497,12 +497,18 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                         Duration::from_secs(10),
                     );
                     let confirmed = marker.confirmed
-                        || helper
+                        || match helper
                             .call(agent_rust_helper::Operation::ConfirmUpdate {
                                 version: marker.version.clone(),
                             })
                             .await
-                            .is_ok();
+                        {
+                            Ok(_) => true,
+                            Err(e) => {
+                                eprintln!("update confirmation failed: {e}");
+                                false
+                            }
+                        };
                     if confirmed {
                         if !marker.confirmed {
                             let _ = update::mark_confirmed(
@@ -538,17 +544,45 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             agent_rust_helper::DEFAULT_SOCKET,
             Duration::from_secs(10),
         );
-        if let Ok(response) = helper
+        let peeked = helper
             .call(agent_rust_helper::Operation::PeekUpdateOutcome)
-            .await
-        {
+            .await;
+        if let Err(e) = &peeked {
+            eprintln!("update outcome check failed: {e}");
+        }
+        if let Ok(response) = peeked {
             if let Some(agent_rust_helper::ResultValue::UpdateOutcome(Some(result))) =
                 response.result
             {
-                if let Ok(marker_bytes) = fs::read(config.state_dir.join("pending-update.json")) {
-                    if let Ok(marker) =
-                        serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
-                    {
+                let marker = match fs::read(config.state_dir.join("pending-update.json")) {
+                    Ok(bytes) => match serde_json::from_slice::<update::PendingUpdate>(&bytes) {
+                        Ok(marker) => Some(marker),
+                        Err(e) => {
+                            eprintln!("pending update marker is unreadable: {e}");
+                            None
+                        }
+                    },
+                    // No marker (operator update interrupted before it was written, or already
+                    // reported): there is no job to fail, so the outcome is only acknowledged.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Some(update::PendingUpdate {
+                            version: result.version.clone(),
+                            previous: String::new(),
+                            confirmed: false,
+                            started_at: String::new(),
+                            job_uuid: String::new(),
+                            lease_token: None,
+                            target_ref: None,
+                            target_build_ref: None,
+                        })
+                    }
+                    Err(e) => {
+                        eprintln!("pending update marker is unreadable: {e}");
+                        None
+                    }
+                };
+                {
+                    if let Some(marker) = marker {
                         let api_acknowledged = if !marker.job_uuid.is_empty() {
                             client
                                 .fail(
@@ -572,12 +606,18 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                             true
                         };
                         if api_acknowledged {
-                            let acknowledged = helper
+                            let acknowledged = match helper
                                 .call(agent_rust_helper::Operation::AckUpdateOutcome {
                                     version: result.version.clone(),
                                 })
                                 .await
-                                .is_ok();
+                            {
+                                Ok(_) => true,
+                                Err(e) => {
+                                    eprintln!("update outcome acknowledgement failed: {e}");
+                                    false
+                                }
+                            };
                             if acknowledged {
                                 let _ =
                                     fs::remove_file(config.state_dir.join("pending-update.json"));
@@ -664,6 +704,18 @@ fn self_update(version: &str, config_path: &str) -> Result<Value, Box<dyn std::e
     );
     let target_ref = format!("v{version}");
     let pending_path = config.state_dir.join("pending-update.json");
+    // Running as root: create the shared staging directory for the agent user, so later updates
+    // the agent stages itself still work. lchown never follows a planted symlink.
+    let staging_root = config.state_dir.join("staging");
+    match fs::create_dir(&staging_root) {
+        Ok(()) => {
+            use std::os::unix::fs::MetadataExt;
+            let owner = fs::metadata(&config.state_dir)?;
+            std::os::unix::fs::lchown(&staging_root, Some(owner.uid()), Some(owner.gid()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
     let staging = config.state_dir.join("staging").join(&version);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
