@@ -83,5 +83,5 @@ smoke_status=$(docker wait "$SMOKE")
 smoke_json=$(docker logs "$SMOKE")
 printf '%s\n' "$smoke_json"
 [[ "$smoke_status" == 0 ]]
-printf '%s\n' "$smoke_json" | python3 -c 'import json, sys; value = json.load(sys.stdin); assert value.get("implementation") == "rust"'
+printf '%s\n' "$smoke_json" | head -n 1 | python3 -c 'import json, sys; value = json.load(sys.stdin); assert value.get("implementation") == "rust"'
 echo 'PASS: format, clippy, tests, musl build, and CentOS 7 installer smoke test'

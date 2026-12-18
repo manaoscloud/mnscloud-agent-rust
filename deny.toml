@@ -1,6 +1,9 @@
 [licenses]
 version = 2
-allow = ["Apache-2.0", "MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
+# ISC: permissive, OSI-approved (ring, rustls-webpki, untrusted: the rustls TLS stack).
+allow = ["Apache-2.0", "MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "ISC"]
+# Mozilla CA bundle data shipped as a crate; data licence, allowed for this crate only.
+exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
 
 [bans]
 multiple-versions = "warn"
