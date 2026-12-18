@@ -1,0 +1,8 @@
+{
+  "jobType": "linux.status",
+  "result": {
+    "ok": true,
+    "outcome": "success"
+  }
+}
+

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20job%20result%20response.schema.json",
+  "title": "Agent job result response",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:1092-1128; mnscloud-api/controllers/agentController.ts:339-410.",
+  "type": "object",
+  "required": [
+    "status",
+    "data"
+  ],
+  "properties": {
+    "status": {
+      "const": "success"
+    },
+    "data": {
+      "type": "object",
+      "properties": {
+        "jobUUID": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
+

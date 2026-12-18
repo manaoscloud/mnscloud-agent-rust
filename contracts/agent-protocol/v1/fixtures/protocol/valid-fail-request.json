@@ -1,0 +1,6 @@
+{
+  "jobType": "linux.status",
+  "errorCode": "EXAMPLE_FAILURE",
+  "message": "Example failure"
+}
+

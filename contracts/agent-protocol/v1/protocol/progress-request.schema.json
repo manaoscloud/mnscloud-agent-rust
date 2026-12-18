@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20progress-request.schema.json",
+  "title": "Agent progress-request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:870-907; services/agentRuntimeService.ts:2224-2271; main.ts:1268-1290. jobType selects the handler. The API clamps/normalizes numeric progress values.",
+  "type": "object",
+  "required": ["jobType"],
+  "properties": {
+    "jobType": {
+      "type": "string",
+      "minLength": 1
+    },
+    "leaseToken": {
+      "type": "string"
+    },
+    "step": {
+      "type": "string"
+    },
+    "percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "message": {
+      "type": "string",
+      "maxLength": 500
+    }
+  },
+  "additionalProperties": true
+}
+

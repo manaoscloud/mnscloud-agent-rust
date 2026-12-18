@@ -1,0 +1,11 @@
+[package]
+name = "agent-rust-contract-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+agent-rust-core = { path = "../agent-rust-core" }
+jsonschema = "0.28.3"
+serde_json.workspace = true

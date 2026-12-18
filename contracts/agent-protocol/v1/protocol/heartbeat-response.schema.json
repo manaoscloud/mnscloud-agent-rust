@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20heartbeat%20response.schema.json",
+  "title": "Agent heartbeat response",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:718-751; mnscloud-api/controllers/agentController.ts:113-125.",
+  "type": "object",
+  "required": [
+    "status",
+    "data"
+  ],
+  "properties": {
+    "status": {
+      "const": "success"
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "agentUUID"
+      ],
+      "properties": {
+        "agentUUID": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "securityInventory": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "needsFull"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "needsFull": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
+

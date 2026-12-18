@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20inventory-request.schema.json",
+  "title": "Agent security inventory request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:411-553; controllers/agentController.ts:208-232; helpers/cyberSecurityInventory.ts:7. Body is limited to 4 MiB and one accepted request per Agent per five minutes.",
+  "type": "object",
+  "required": ["hash", "collectedAt", "os"],
+  "properties": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "collectedAt": {"type": "string", "format": "date-time"},
+    "os": {"type": "object", "properties": {"family": {"type": ["string", "null"], "enum": ["linux", "windows", "macos", null]}, "id": {"type": ["string", "null"], "maxLength": 64}, "versionId": {"type": ["string", "null"], "maxLength": 64}, "codename": {"type": ["string", "null"], "maxLength": 64}, "name": {"type": ["string", "null"], "maxLength": 255}, "kernel": {"type": ["string", "null"], "maxLength": 128}, "arch": {"type": ["string", "null"], "maxLength": 32}, "build": {"type": ["string", "null"], "maxLength": 64}, "ubr": {"type": ["string", "null"], "maxLength": 10, "pattern": "^[0-9]+$"}, "displayVersion": {"type": ["string", "null"], "maxLength": 64}}, "additionalProperties": true},
+    "packageManager": {"type": ["string", "null"], "enum": ["dpkg", "rpm", "apk", "windows", "macos", null]},
+    "packages": {"type": "array", "maxItems": 20000, "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "maxLength": 255}, "version": {"type": ["string", "null"], "maxLength": 128}, "arch": {"type": ["string", "null"], "maxLength": 32}, "source": {"type": ["string", "null"], "maxLength": 255}, "sourceVersion": {"type": ["string", "null"], "maxLength": 128}}, "additionalProperties": true}},
+    "hotfixes": {"type": "array", "maxItems": 2000, "items": {"type": "string", "maxLength": 32}},
+    "ports": {"type": "array", "maxItems": 2000, "items": {"type": "object", "required": ["protocol", "address", "port"], "properties": {"protocol": {"type": "string", "enum": ["tcp", "udp"]}, "address": {"type": "string", "maxLength": 64}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "process": {"type": ["string", "null"], "maxLength": 128}}, "additionalProperties": true}},
+    "rebootRequired": {"type": ["boolean", "null"]},
+    "truncated": {"type": "boolean"},
+    "footprint": {"type": "object", "properties": {"durationMs": {"type": ["integer", "null"], "minimum": 0}, "cpuMs": {"type": ["integer", "null"], "minimum": 0}, "memoryPeakBytes": {"type": ["integer", "null"], "minimum": 0}, "payloadBytes": {"type": ["integer", "null"], "minimum": 0}}, "additionalProperties": true}
+  },
+  "additionalProperties": true
+}

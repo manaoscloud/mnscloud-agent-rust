@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20complete-request.schema.json",
+  "title": "Agent complete-request",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:964-1009; services/agentRuntimeService.ts:2145-2177; main.ts:2275-2295. jobType selects the handler. leaseToken is conditionally required by fenced job handlers.",
+  "type": "object",
+  "required": ["jobType"],
+  "properties": {
+    "jobType": {
+      "type": "string",
+      "minLength": 1
+    },
+    "leaseToken": {
+      "type": "string"
+    },
+    "result": {
+      "type": "object"
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}
+

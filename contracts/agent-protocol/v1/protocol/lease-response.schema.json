@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/Agent%20lease%20response.schema.json",
+  "title": "Agent lease response",
+  "$comment": "Source: mnscloud-api/routes/agentRoute.ts:786-842; mnscloud-agent/main.ts:9170-9200.",
+  "type": "object",
+  "required": [
+    "status",
+    "data"
+  ],
+  "properties": {
+    "status": {
+      "const": "success"
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "jobs"
+      ],
+      "properties": {
+        "waitSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "jobUUID",
+              "jobType"
+            ],
+            "properties": {
+              "jobUUID": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "jobType": {
+                "type": "string"
+              },
+              "leaseToken": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "attempt": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "payload": {
+                "type": "object"
+              },
+              "capability": {
+                "type": "string"
+              },
+              "product": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
+

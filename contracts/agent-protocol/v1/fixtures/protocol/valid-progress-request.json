@@ -1,0 +1,7 @@
+{
+  "jobType": "linux.status",
+  "step": "collect",
+  "percent": 50,
+  "message": "Collecting status"
+}
+

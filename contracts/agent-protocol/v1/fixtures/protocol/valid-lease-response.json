@@ -1,0 +1,18 @@
+{
+  "status": "success",
+  "data": {
+    "waitSeconds": 0,
+    "jobs": [
+      {
+        "jobUUID": "00000000-0000-4000-8000-000000000002",
+        "jobType": "linux.status",
+        "attempt": 1,
+        "payload": {
+          "command": "status"
+        },
+        "capability": "linux.status"
+      }
+    ]
+  }
+}
+

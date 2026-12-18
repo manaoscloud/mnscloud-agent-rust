@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-rust-core",
+    "crates/agent-rust-host",
+    "crates/agent-rust-helper",
+    "crates/agent-rust-handlers-base",
+    "crates/mnscloud-agent-rust",
+    "crates/agent-rust-contract-tests",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/manaoscloud/mnscloud-agent-rust"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+minisign-verify = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
