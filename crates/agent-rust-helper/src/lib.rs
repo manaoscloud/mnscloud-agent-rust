@@ -22,6 +22,7 @@ use tokio::{
 };
 
 pub const DEFAULT_SOCKET: &str = "/run/mnscloud-agent-rust/helper.sock";
+pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = MAX_RESPONSE_BYTES;
@@ -150,6 +151,7 @@ pub struct HelperConfig {
     pub releases_root: PathBuf,
     pub state_dir: PathBuf,
     pub staging_dir: PathBuf,
+    pub target: String,
     pub trusted_keys: Vec<String>,
     pub operation_timeout: Duration,
     pub request_deadline: Duration,
@@ -163,6 +165,7 @@ impl Default for HelperConfig {
             releases_root: "/opt/mnscloud/agent-rust/releases".into(),
             state_dir: "/var/lib/mnscloud/agent-rust".into(),
             staging_dir: "/var/lib/mnscloud/agent-rust/staging".into(),
+            target: BUILD_TARGET.into(),
             trusted_keys: Vec::new(),
             operation_timeout: Duration::from_secs(30),
             request_deadline: Duration::from_secs(5),
@@ -185,31 +188,48 @@ pub async fn serve(config: HelperConfig) -> Result<(), HelperError> {
     let agent_uid = nix::unistd::User::from_name(&config.agent_user)
         .map_err(|e| HelperError::Message(e.to_string()))?
         .ok_or_else(|| HelperError::User(config.agent_user.clone()))?;
-    let agent_uid = (agent_uid.uid.as_raw(), agent_uid.gid.as_raw());
+    serve_impl(config, agent_uid.uid.as_raw(), agent_uid.gid.as_raw()).await
+}
+
+/// Serve the helper while accepting the supplied uid. This entry point also
+/// makes the socket protocol testable without requiring a configured system user.
+pub async fn serve_with_uid(config: HelperConfig, agent_uid: u32) -> Result<(), HelperError> {
+    serve_impl(config, agent_uid, nix::unistd::getegid().as_raw()).await
+}
+
+async fn serve_impl(
+    config: HelperConfig,
+    agent_uid: u32,
+    agent_gid: u32,
+) -> Result<(), HelperError> {
     if let Some(parent) = config.socket.parent() {
         fs::create_dir_all(parent)?;
-        nix::unistd::chown(
-            parent,
-            Some(nix::unistd::Uid::from_raw(0)),
-            Some(nix::unistd::Gid::from_raw(agent_uid.1)),
-        )
-        .map_err(|e| HelperError::Message(e.to_string()))?;
+        if nix::unistd::geteuid().is_root() {
+            nix::unistd::chown(
+                parent,
+                Some(nix::unistd::Uid::from_raw(0)),
+                Some(nix::unistd::Gid::from_raw(agent_gid)),
+            )
+            .map_err(|e| HelperError::Message(e.to_string()))?;
+        }
         fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
     }
     let _ = fs::remove_file(&config.socket);
     let listener = UnixListener::bind(&config.socket)?;
-    nix::unistd::chown(
-        &config.socket,
-        Some(nix::unistd::Uid::from_raw(0)),
-        Some(nix::unistd::Gid::from_raw(agent_uid.1)),
-    )
-    .map_err(|e| HelperError::Message(e.to_string()))?;
+    if nix::unistd::geteuid().is_root() {
+        nix::unistd::chown(
+            &config.socket,
+            Some(nix::unistd::Uid::from_raw(0)),
+            Some(nix::unistd::Gid::from_raw(agent_gid)),
+        )
+        .map_err(|e| HelperError::Message(e.to_string()))?;
+    }
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
     loop {
         let (stream, _) = listener.accept().await?;
         let cfg = config.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, cfg, agent_uid.0).await {
+            if let Err(e) = handle_connection(stream, cfg, agent_uid).await {
                 eprintln!("helper connection: {e}");
             }
         });
@@ -278,11 +298,11 @@ impl Response {
 async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
     match operation {
         Operation::Ping => Response::ok(ResultValue::Version(config.version.clone())),
-        Operation::ActivateRelease { version } => match activate(version, config) {
+        Operation::ActivateRelease { version } => match activate_release(version, config) {
             Ok(()) => Response::ok(ResultValue::Activated(version.clone())),
             Err((c, m)) => Response::error(c, m),
         },
-        Operation::RollbackRelease => match rollback(config) {
+        Operation::RollbackRelease => match rollback_release(config) {
             Ok(v) => Response::ok(ResultValue::RolledBack(v)),
             Err((c, m)) => Response::error(c, m),
         },
@@ -299,16 +319,13 @@ async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
 pub fn valid_version(version: &str) -> bool {
     semver::Version::parse(version).is_ok()
 }
-fn activate(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, String)> {
+pub fn activate_release(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, String)> {
     let parsed_version = semver::Version::parse(version)
         .map_err(|_| (ErrorCode::InvalidVersion, "version must be semver".into()))?;
     let staging = config.staging_dir.join(version);
     let sum_bytes = read_capped(&staging.join("SHA256SUMS"), 64 * 1024)?;
     let sig_bytes = read_capped(&staging.join("SHA256SUMS.minisig"), 4 * 1024)?;
-    let tarball_name = format!(
-        "mnscloud-agent-rust-{version}-{}.tar.gz",
-        env!("BUILD_TARGET")
-    );
+    let tarball_name = format!("mnscloud-agent-rust-{version}-{}.tar.gz", config.target);
     let tarball = read_capped(&staging.join(&tarball_name), 64 * 1024 * 1024)?;
     let signature = Signature::decode(std::str::from_utf8(&sig_bytes).map_err(|_| {
         (
@@ -395,7 +412,7 @@ fn activate(version: &str, config: &HelperConfig) -> Result<(), (ErrorCode, Stri
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     Ok(())
 }
-fn rollback(config: &HelperConfig) -> Result<String, (ErrorCode, String)> {
+pub fn rollback_release(config: &HelperConfig) -> Result<String, (ErrorCode, String)> {
     let target = fs::read_link(config.releases_root.join("previous")).map_err(|_| {
         (
             ErrorCode::RollbackUnavailable,
