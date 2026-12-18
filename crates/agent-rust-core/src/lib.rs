@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod config;
+pub mod helper_client;
 pub mod identity;
 pub mod release_keys;
 

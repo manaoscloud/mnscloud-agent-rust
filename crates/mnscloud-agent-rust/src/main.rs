@@ -45,11 +45,33 @@ fn main() {
             env!("MNSCLOUD_AGENT_BUILD_DATE")
         ),
         Command::Run { config, identity } => run(&config, identity.as_deref()),
+        Command::Helper => helper(),
         _ => {
             eprintln!("not implemented in R1a");
             std::process::exit(2);
         }
     }
+}
+
+fn helper() -> ! {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let config = agent_rust_helper::HelperConfig {
+        trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect(),
+        ..Default::default()
+    };
+    runtime.block_on(async move {
+        if let Err(error) = agent_rust_helper::serve(config).await {
+            eprintln!("helper stopped: {error}");
+            std::process::exit(1);
+        }
+    });
+    unreachable!()
 }
 
 fn run(config_path: &str, identity_path: Option<&str>) -> ! {

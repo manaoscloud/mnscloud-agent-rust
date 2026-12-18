@@ -8,6 +8,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+minisign-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+sha2 = "0.10"
+rustix = { version = "1", features = ["net"] }
+nix = { version = "0.30", features = ["user"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "macros"] }
+semver = "1"
