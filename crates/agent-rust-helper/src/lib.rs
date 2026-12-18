@@ -211,6 +211,11 @@ pub enum HelperError {
 }
 
 pub async fn serve(config: HelperConfig) -> Result<(), HelperError> {
+    if !nix::unistd::geteuid().is_root() {
+        return Err(HelperError::Message(
+            "the helper must run as root (mnscloud-agent-rust-helper.service)".into(),
+        ));
+    }
     let agent_uid = nix::unistd::User::from_name(&config.agent_user)
         .map_err(|e| HelperError::Message(e.to_string()))?
         .ok_or_else(|| HelperError::User(config.agent_user.clone()))?;
@@ -1000,8 +1005,9 @@ fn install_release(
 fn own_root(path: &Path) -> Result<(), (ErrorCode, String)> {
     nix::unistd::chown(
         path,
-        Some(nix::unistd::Uid::from_raw(0)),
-        Some(nix::unistd::Gid::from_raw(0)),
+        // Owned by the helper's own identity: root in production (serve refuses anything else).
+        Some(nix::unistd::geteuid()),
+        Some(nix::unistd::getegid()),
     )
     .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     Ok(())
@@ -1121,7 +1127,7 @@ mod tests {
         HelperConfig {
             socket: root.join("socket"),
             agent_user: String::new(),
-            agent_uid: 0,
+            agent_uid: nix::unistd::geteuid().as_raw(),
             releases_root: root.join("releases"),
             state_dir: root.join("state"),
             root_state_dir: root.join("root-state"),
