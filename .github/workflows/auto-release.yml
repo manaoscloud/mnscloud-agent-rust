@@ -99,12 +99,17 @@ jobs:
       - name: Generate CycloneDX SBOM
         env:
           VERSION: ${{ steps.release-tag.outputs.version }}
-        run: cargo install cargo-cyclonedx --version 0.5.7 --locked && cargo cyclonedx --format json --output "mnscloud-agent-rust-$VERSION-sbom.json"
+        run: >-
+          cargo install cargo-cyclonedx --version 0.5.7 --locked &&
+          cargo cyclonedx --manifest-path crates/mnscloud-agent-rust/Cargo.toml --format json
+          --override-filename "mnscloud-agent-rust-$VERSION.cdx" &&
+          mv "crates/mnscloud-agent-rust/mnscloud-agent-rust-$VERSION.cdx.json"
+          "mnscloud-agent-rust-$VERSION.cdx.json"
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release-tag.outputs.version }}
-        run: gh release upload "v$VERSION" mnscloud-agent-rust-*.tar.gz SHA256SUMS SHA256SUMS.minisig "mnscloud-agent-rust-$VERSION-sbom.json" --clobber
+        run: gh release upload "v$VERSION" mnscloud-agent-rust-*.tar.gz SHA256SUMS SHA256SUMS.minisig "mnscloud-agent-rust-$VERSION.cdx.json" --clobber
       - name: Attest x86_64 tarball
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.2.0
         with:

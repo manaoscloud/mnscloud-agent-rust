@@ -48,7 +48,11 @@ jobs:
       - name: Check aarch64 artifact
         run: file target/aarch64-unknown-linux-musl/release/mnscloud-agent-rust | grep -E 'ARM aarch64|aarch64'
       - name: SBOM
-        run: cargo install cargo-cyclonedx --version 0.5.7 --locked && cargo cyclonedx --format json --output mnscloud-agent-rust-sbom.json
+        run: >-
+          cargo install cargo-cyclonedx --version 0.5.7 --locked &&
+          cargo cyclonedx --manifest-path crates/mnscloud-agent-rust/Cargo.toml --format json
+          --override-filename mnscloud-agent-rust.cdx &&
+          mv crates/mnscloud-agent-rust/mnscloud-agent-rust.cdx.json mnscloud-agent-rust-sbom.json
       - name: Upload build outputs
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
         with:
