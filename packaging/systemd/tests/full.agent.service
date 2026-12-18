@@ -6,7 +6,7 @@ Wants=network-online.target mnscloud-agent-rust-helper.service
 [Service]
 User=mnscloud-agent
 Group=mnscloud-agent
-ExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust run --config /etc/mnscloud/agent-rust/agent.conf
+ExecStart=/opt/mnscloud/agent-rust/releases/current/mnscloud-agent-rust run --config /etc/mnscloud/agent-rust/agent.conf
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

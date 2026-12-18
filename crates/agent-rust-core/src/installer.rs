@@ -22,6 +22,7 @@ pub fn validate_args(args: &InstallArgs) -> Result<(), String> {
             return Err(format!("--{name} is required"));
         }
     }
+    validate_api_base(&args.api_base)?;
     for path in [
         &args.tarball,
         &args.sums,
@@ -31,6 +32,24 @@ pub fn validate_args(args: &InstallArgs) -> Result<(), String> {
         if !Path::new(path).is_file() {
             return Err(format!("input file does not exist: {path}"));
         }
+    }
+    Ok(())
+}
+/// The API base is the scheme and host only (like the Deno Agent); the client adds `/api/v1`.
+pub fn validate_api_base(api_base: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(api_base)
+        .map_err(|_| format!("--api-base is not a URL: {api_base}"))?;
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return Err("--api-base must be an http(s) URL".into());
+    }
+    if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
+        return Err("--api-base must be scheme and host only".into());
+    }
+    if !url.path().trim_end_matches('/').is_empty() {
+        return Err(format!(
+            "--api-base must be scheme and host only, without a path such as {} (the agent adds /api/v1)",
+            url.path()
+        ));
     }
     Ok(())
 }
@@ -114,6 +133,14 @@ pub fn rendered_units(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api_base_is_scheme_and_host_only() {
+        assert!(validate_api_base("https://dev.publichost.cloud").is_ok());
+        assert!(validate_api_base("https://dev.publichost.cloud/").is_ok());
+        assert!(validate_api_base("https://dev.publichost.cloud/api/v1").is_err());
+        assert!(validate_api_base("ftp://dev.publichost.cloud").is_err());
+        assert!(validate_api_base("dev.publichost.cloud").is_err());
+    }
     #[test]
     fn validation_and_argv_are_pure() {
         assert_eq!(user_creation_argv()[1][0], "useradd");

@@ -431,7 +431,17 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         });
         if let Some(token) = enrollment_token.as_deref() {
             let request = serde_json::json!({"enrollmentToken": token, "agentUUID": uuid::Uuid::new_v4(), "hostname": hostname()});
-            let response = client.enroll(&request).await?;
+            let mut attempt = 0;
+            let response = loop {
+                match client.enroll(&request).await {
+                    Ok(response) => break response,
+                    Err(e) => {
+                        if backoff_or_shutdown(&mut attempt, "enrollment", &e).await {
+                            return Ok(());
+                        }
+                    }
+                }
+            };
             if let (Some(agent_uuid), Some(agent_token)) = (
                 response
                     .get("data")
@@ -465,9 +475,16 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             Duration::from_secs(10),
         ),
     }));
+    // API failures never stop the process: they are retried with full-jitter backoff (1 s to 60 s).
+    let mut failures = 0;
     loop {
         let request = heartbeat_request(&registry);
-        client.heartbeat(&request, &identity).await?;
+        if let Err(e) = client.heartbeat(&request, &identity).await {
+            if backoff_or_shutdown(&mut failures, "heartbeat", &e).await {
+                return Ok(());
+            }
+            continue;
+        }
         let _ = fs::write(
             config.state_dir.join("last-heartbeat"),
             format!("{}\n", unix_timestamp()),
@@ -480,12 +497,18 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                         Duration::from_secs(10),
                     );
                     let confirmed = marker.confirmed
-                        || helper
+                        || match helper
                             .call(agent_rust_helper::Operation::ConfirmUpdate {
                                 version: marker.version.clone(),
                             })
                             .await
-                            .is_ok();
+                        {
+                            Ok(_) => true,
+                            Err(e) => {
+                                eprintln!("update confirmation failed: {e}");
+                                false
+                            }
+                        };
                     if confirmed {
                         if !marker.confirmed {
                             let _ = update::mark_confirmed(
@@ -521,17 +544,45 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             agent_rust_helper::DEFAULT_SOCKET,
             Duration::from_secs(10),
         );
-        if let Ok(response) = helper
+        let peeked = helper
             .call(agent_rust_helper::Operation::PeekUpdateOutcome)
-            .await
-        {
+            .await;
+        if let Err(e) = &peeked {
+            eprintln!("update outcome check failed: {e}");
+        }
+        if let Ok(response) = peeked {
             if let Some(agent_rust_helper::ResultValue::UpdateOutcome(Some(result))) =
                 response.result
             {
-                if let Ok(marker_bytes) = fs::read(config.state_dir.join("pending-update.json")) {
-                    if let Ok(marker) =
-                        serde_json::from_slice::<update::PendingUpdate>(&marker_bytes)
-                    {
+                let marker = match fs::read(config.state_dir.join("pending-update.json")) {
+                    Ok(bytes) => match serde_json::from_slice::<update::PendingUpdate>(&bytes) {
+                        Ok(marker) => Some(marker),
+                        Err(e) => {
+                            eprintln!("pending update marker is unreadable: {e}");
+                            None
+                        }
+                    },
+                    // No marker (operator update interrupted before it was written, or already
+                    // reported): there is no job to fail, so the outcome is only acknowledged.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Some(update::PendingUpdate {
+                            version: result.version.clone(),
+                            previous: String::new(),
+                            confirmed: false,
+                            started_at: String::new(),
+                            job_uuid: String::new(),
+                            lease_token: None,
+                            target_ref: None,
+                            target_build_ref: None,
+                        })
+                    }
+                    Err(e) => {
+                        eprintln!("pending update marker is unreadable: {e}");
+                        None
+                    }
+                };
+                {
+                    if let Some(marker) = marker {
                         let api_acknowledged = if !marker.job_uuid.is_empty() {
                             client
                                 .fail(
@@ -555,12 +606,18 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                             true
                         };
                         if api_acknowledged {
-                            let acknowledged = helper
+                            let acknowledged = match helper
                                 .call(agent_rust_helper::Operation::AckUpdateOutcome {
                                     version: result.version.clone(),
                                 })
                                 .await
-                                .is_ok();
+                            {
+                                Ok(_) => true,
+                                Err(e) => {
+                                    eprintln!("update outcome acknowledgement failed: {e}");
+                                    false
+                                }
+                            };
                             if acknowledged {
                                 let _ =
                                     fs::remove_file(config.state_dir.join("pending-update.json"));
@@ -570,10 +627,22 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 }
             }
         }
-        let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
+        let lease = tokio::select! { result = client.lease(&identity) => result, _ = shutdown_signal() => return Ok(()) };
+        let lease = match lease {
+            Ok(lease) => lease,
+            Err(e) => {
+                if backoff_or_shutdown(&mut failures, "job lease", &e).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        failures = 0;
         for job in lease.data.jobs {
-            if run_job(&client, &identity, &registry, job).await? {
-                return Ok(());
+            match run_job(&client, &identity, &registry, job).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => eprintln!("job handling failed: {e}"),
             }
         }
         tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
@@ -635,6 +704,18 @@ fn self_update(version: &str, config_path: &str) -> Result<Value, Box<dyn std::e
     );
     let target_ref = format!("v{version}");
     let pending_path = config.state_dir.join("pending-update.json");
+    // Running as root: create the shared staging directory for the agent user, so later updates
+    // the agent stages itself still work. lchown never follows a planted symlink.
+    let staging_root = config.state_dir.join("staging");
+    match fs::create_dir(&staging_root) {
+        Ok(()) => {
+            use std::os::unix::fs::MetadataExt;
+            let owner = fs::metadata(&config.state_dir)?;
+            std::os::unix::fs::lchown(&staging_root, Some(owner.uid()), Some(owner.gid()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
     let staging = config.state_dir.join("staging").join(&version);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -946,6 +1027,26 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
         ..Default::default()
     }
 }
+/// Waits a full-jitter backoff after a failed API call; returns true when shutdown was requested.
+async fn backoff_or_shutdown(attempt: &mut u32, what: &str, error: &dyn std::fmt::Display) -> bool {
+    let delay = agent_rust_handlers_base::full_jitter_backoff(*attempt, jitter_unit());
+    *attempt = attempt.saturating_add(1);
+    eprintln!(
+        "{what} failed, retrying in {} ms: {error}",
+        delay.as_millis()
+    );
+    tokio::select! { _ = tokio::time::sleep(delay) => false, _ = shutdown_signal() => true }
+}
+
+/// A value in [0, 1) for backoff jitter; it needs spread across hosts, not cryptographic quality.
+fn jitter_unit() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    f64::from(nanos % 1_000_000) / 1_000_000.0
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -973,6 +1074,19 @@ fn unix_timestamp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn api_failures_back_off_instead_of_stopping() {
+        for _ in 0..100 {
+            let unit = jitter_unit();
+            assert!((0.0..1.0).contains(&unit));
+        }
+        let mut attempt = 0;
+        let started = std::time::Instant::now();
+        assert!(!backoff_or_shutdown(&mut attempt, "heartbeat", &"offline").await);
+        assert_eq!(attempt, 1);
+        assert!(started.elapsed() <= Duration::from_millis(1_100));
+    }
 
     #[tokio::test]
     async fn slow_handler_is_interrupted_after_grace() {
