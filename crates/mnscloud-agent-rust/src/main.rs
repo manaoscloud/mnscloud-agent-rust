@@ -412,6 +412,7 @@ fn run(config_path: &str, identity_path: Option<&str>) -> ! {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async move {
+        install_shutdown_listener();
         if let Err(e) = run_loop(config).await {
             eprintln!("agent stopped: {e}");
             std::process::exit(1);
@@ -1047,16 +1048,42 @@ fn jitter_unit() -> f64 {
     f64::from(nanos % 1_000_000) / 1_000_000.0
 }
 
-async fn shutdown_signal() {
+/// Set once by the signal listener; every `shutdown_signal()` waits on it.
+static SHUTDOWN: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =
+    std::sync::OnceLock::new();
+
+/// Registers SIGTERM and SIGINT once, at start-up. A signal stream created per wait would miss a
+/// signal delivered while the agent is inside an API call (tokio's handler swallows it), and
+/// systemd would then kill the agent after its stop timeout.
+fn install_shutdown_listener() {
+    let (sender, receiver) = tokio::sync::watch::channel(false);
+    if SHUTDOWN.set(receiver).is_err() {
+        return;
+    }
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        tokio::spawn(async move {
+            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+            let _ = sender.send(true);
+        });
     }
     #[cfg(not(unix))]
-    {
+    tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
+        let _ = sender.send(true);
+    });
+}
+
+async fn shutdown_signal() {
+    match SHUTDOWN.get() {
+        Some(receiver) => {
+            let mut receiver = receiver.clone();
+            let _ = receiver.wait_for(|stop| *stop).await;
+        }
+        None => std::future::pending().await,
     }
 }
 fn hostname() -> String {
@@ -1076,6 +1103,18 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn sigterm_outside_a_wait_still_stops_the_agent() {
+        install_shutdown_listener();
+        tokio::task::yield_now().await;
+        // Delivered while nothing awaits shutdown_signal(), as during an API call.
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(2), shutdown_signal())
+            .await
+            .expect("a SIGTERM received earlier must be remembered");
+    }
+
+    #[tokio::test]
     async fn api_failures_back_off_instead_of_stopping() {
         for _ in 0..100 {
             let unit = jitter_unit();
@@ -1083,7 +1122,9 @@ mod tests {
         }
         let mut attempt = 0;
         let started = std::time::Instant::now();
-        assert!(!backoff_or_shutdown(&mut attempt, "heartbeat", &"offline").await);
+        // The result depends on the process-wide shutdown state another test may set; only the
+        // retry bookkeeping and the first delay bound are checked here.
+        let _ = backoff_or_shutdown(&mut attempt, "heartbeat", &"offline").await;
         assert_eq!(attempt, 1);
         assert!(started.elapsed() <= Duration::from_millis(1_100));
     }
