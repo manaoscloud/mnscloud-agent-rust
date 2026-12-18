@@ -27,6 +27,13 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --workspace
+      - name: Tests as an unprivileged user
+        # The release job runs the tests without root; root-only assumptions must fail here first.
+        run: |
+          useradd --create-home tester
+          chmod -R a+rwX /usr/local/cargo /usr/local/rustup
+          chown -R tester "$GITHUB_WORKSPACE"
+          su tester -c "cd '$GITHUB_WORKSPACE' && PATH=/usr/local/cargo/bin:\$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup cargo test --locked --workspace"
       - name: Dependency policy
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
