@@ -1,0 +1,17 @@
+{
+  "jobType": "runtime.update",
+  "payload": {
+    "product": "mnscloud-agent",
+    "targetRef": "v0.1.0",
+    "targetVersion": "0.1.0",
+    "targetBuildRef": null
+  },
+  "result": {
+    "product": "mnscloud-agent",
+    "targetRef": "v0.1.0",
+    "targetVersion": "0.1.0",
+    "targetBuildRef": null,
+    "installedRuntime": null,
+    "scheduled": true
+  }
+}

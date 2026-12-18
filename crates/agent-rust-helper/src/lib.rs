@@ -52,6 +52,7 @@ pub enum Operation {
     ActivateRelease { version: String },
     RollbackRelease,
     RestartAgent,
+    ConfirmUpdate { version: String },
     UnitStatus { unit: String },
 }
 
@@ -77,6 +78,7 @@ pub enum ResultValue {
     Activated(String),
     RolledBack(String),
     Restarted,
+    Confirmed(String),
     Status(UnitStatus),
 }
 
@@ -299,7 +301,26 @@ async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
     match operation {
         Operation::Ping => Response::ok(ResultValue::Version(config.version.clone())),
         Operation::ActivateRelease { version } => match activate_release(version, config) {
-            Ok(()) => Response::ok(ResultValue::Activated(version.clone())),
+            Ok(()) => {
+                let watchdog_config = config.clone();
+                let watchdog_version = version.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(180)).await;
+                    let confirmed =
+                        fs::read_to_string(watchdog_config.state_dir.join("update-confirmed"))
+                            .map(|value| value.trim() == watchdog_version)
+                            .unwrap_or(false);
+                    if !confirmed && rollback_release(&watchdog_config).is_ok() {
+                        let result = serde_json::json!({"version": watchdog_version, "outcome": "rolled_back", "reason": "confirmation deadline exceeded"});
+                        let _ = fs::write(
+                            watchdog_config.state_dir.join("self-update-result.json"),
+                            result.to_string(),
+                        );
+                        let _ = command("restart", "mnscloud-agent-rust.service");
+                    }
+                });
+                Response::ok(ResultValue::Activated(version.clone()))
+            }
             Err((c, m)) => Response::error(c, m),
         },
         Operation::RollbackRelease => match rollback_release(config) {
@@ -309,6 +330,13 @@ async fn execute(operation: &Operation, config: &HelperConfig) -> Response {
         Operation::RestartAgent => command("restart", "mnscloud-agent-rust.service")
             .map(|_| Response::ok(ResultValue::Restarted))
             .unwrap_or_else(|e| Response::error(ErrorCode::OperationFailed, e)),
+        Operation::ConfirmUpdate { version } => {
+            let path = config.state_dir.join("update-confirmed");
+            match fs::write(&path, version) {
+                Ok(()) => Response::ok(ResultValue::Confirmed(version.clone())),
+                Err(e) => Response::error(ErrorCode::OperationFailed, e.to_string()),
+            }
+        }
         Operation::UnitStatus { unit } => match unit_status(unit) {
             Ok(v) => Response::ok(ResultValue::Status(v)),
             Err((c, m)) => Response::error(c, m),

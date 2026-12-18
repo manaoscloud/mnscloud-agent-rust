@@ -1,0 +1,18 @@
+[Unit]
+Description=MNSCloud Rust Agent privileged helper
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/opt/mnscloud/agent-rust/current/mnscloud-agent-rust helper
+RuntimeDirectory=mnscloud-agent-rust
+RuntimeDirectoryMode=0750
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/mnscloud/agent-rust /var/lib/mnscloud/agent-rust
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -16,8 +16,8 @@ omitted rather than emitting an invalid date-time value.
 
 An empty capability object is tolerated: `AgentRuntimeService.heartbeat` only derives capability
 names when the key is present (`services/agentRuntimeService.ts:821-823`), and the route accepts an
-object with additional properties (`routes/agentRoute.ts:708-709`). R1a sends the registered handler
-set, currently empty.
+object with additional properties (`routes/agentRoute.ts:708-709`). R1c sends the registered handler
+set, including `mnscloud.agent.update`.
 
 Leases send `limit: 3` and `waitSeconds: 20`; progress, complete, and fail preserve `jobType` and
 the lease token at the request-envelope level.
@@ -25,4 +25,5 @@ the lease token at the request-envelope level.
 `linux.status` verdict: not registered in R1a. The Deno reference has no `linux.status` handler, and
 the shared capability index explicitly records it as a feature gate with `denoHandler: null` and
 `portedIn: "R3"` (`contracts/agent-protocol/v1/capabilities.json`). Consequently heartbeat
-capabilities are empty until a later phase adds a real handler.
+capabilities include the R1c update handler; `linux.status` remains absent until a later phase adds
+that real handler.

@@ -1,9 +1,11 @@
+use agent_rust_core::update::ReleaseSource;
 use agent_rust_core::{
     client::ProtocolClient,
     config::AgentConfig,
     identity::{self, StoredIdentity},
     CompleteRequest, FailRequest, HeartbeatRequest, ProgressRequest,
 };
+use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
     HandlerError, HandlerRegistry, ProgressReporter, JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
 };
@@ -29,7 +31,22 @@ enum Command {
         identity: Option<String>,
     },
     Helper,
-    Install,
+    Install {
+        #[arg(long)]
+        tarball: String,
+        #[arg(long)]
+        sums: String,
+        #[arg(long)]
+        signature: String,
+        #[arg(long = "api-base")]
+        api_base: String,
+        #[arg(long = "enrollment-token-file")]
+        enrollment_token_file: String,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     Migrate,
     RollbackToDeno,
     Version,
@@ -46,11 +63,178 @@ fn main() {
         ),
         Command::Run { config, identity } => run(&config, identity.as_deref()),
         Command::Helper => helper(),
+        Command::Install {
+            tarball,
+            sums,
+            signature,
+            api_base,
+            enrollment_token_file,
+            proxy,
+            dry_run,
+        } => {
+            if let Err(error) = install(installer::InstallArgs {
+                tarball,
+                sums,
+                signature,
+                api_base,
+                enrollment_token_file,
+                proxy,
+                dry_run,
+            }) {
+                eprintln!("install failed: {error}");
+                std::process::exit(2);
+            }
+        }
         _ => {
-            eprintln!("not implemented in R1a");
+            eprintln!("not implemented");
             std::process::exit(2);
         }
     }
+}
+
+fn install(args: installer::InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
+    installer::validate_args(&args).map_err(std::io::Error::other)?;
+    let version = env!("CARGO_PKG_VERSION");
+    if args.dry_run {
+        let output = std::process::Command::new("systemctl")
+            .arg("--version")
+            .output()
+            .map_err(|_| "systemd is not available; R1 installation requires systemd")?;
+        let level = installer::detect_hardening(&String::from_utf8_lossy(&output.stdout))
+            .map_err(std::io::Error::other)?;
+        println!("{}", systemd::plan(level));
+        return Ok(());
+    }
+    if !nix::unistd::geteuid().is_root() {
+        return Err("install must run as root".into());
+    }
+    let token =
+        installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))?;
+    let _ = token;
+    let helper_config = agent_rust_helper::HelperConfig {
+        trusted_keys: agent_rust_core::release_keys::TRUSTED_RELEASE_KEYS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect(),
+        ..Default::default()
+    };
+    let systemd_version = std::process::Command::new("systemctl")
+        .arg("--version")
+        .output()
+        .map_err(|_| "systemd is not available; R1 installation requires systemd")?;
+    if !systemd_version.status.success() {
+        return Err("systemd is not available; R1 installation requires systemd".into());
+    }
+    for argv in installer::user_creation_argv() {
+        let status = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .status()?;
+        let exists = if argv[0] == "groupadd" {
+            nix::unistd::Group::from_name("mnscloud-agent")?.is_some()
+        } else {
+            nix::unistd::User::from_name("mnscloud-agent")?.is_some()
+        };
+        if !status.success() && !exists {
+            return Err(format!("{} failed with {status}", argv[0]).into());
+        }
+    }
+    for path in [
+        "/opt/mnscloud/agent-rust/releases",
+        "/etc/mnscloud/agent-rust",
+        "/var/lib/mnscloud/agent-rust",
+        "/var/log/mnscloud/agent-rust",
+    ] {
+        std::fs::create_dir_all(path)?;
+    }
+    let agent_user = nix::unistd::User::from_name("mnscloud-agent")?
+        .ok_or("mnscloud-agent user was not created")?;
+    let agent_group = nix::unistd::Group::from_name("mnscloud-agent")?
+        .ok_or("mnscloud-agent group was not created")?;
+    for path in [
+        "/var/lib/mnscloud/agent-rust",
+        "/var/log/mnscloud/agent-rust",
+    ] {
+        nix::unistd::chown(path, Some(agent_user.uid), Some(agent_group.gid))?;
+    }
+    nix::unistd::chown(
+        "/etc/mnscloud/agent-rust",
+        Some(nix::unistd::Uid::from_raw(0)),
+        Some(agent_group.gid),
+    )?;
+    std::fs::create_dir_all(&helper_config.staging_dir)?;
+    let stage = helper_config.staging_dir.join(version);
+    std::fs::create_dir_all(&stage)?;
+    for (source, name) in [
+        (
+            &args.tarball,
+            format!(
+                "mnscloud-agent-rust-{version}-{}.tar.gz",
+                helper_config.target
+            ),
+        ),
+        (&args.sums, "SHA256SUMS".into()),
+        (&args.signature, "SHA256SUMS.minisig".into()),
+    ] {
+        std::fs::copy(source, stage.join(name))?;
+    }
+    agent_rust_helper::activate_release(version, &helper_config)
+        .map_err(|(_, message)| std::io::Error::other(message))?;
+    let level = installer::rendered_units(&String::from_utf8_lossy(&systemd_version.stdout))
+        .map_err(std::io::Error::other)?
+        .0;
+    let (agent_unit, helper_unit) = systemd::render_units(level);
+    std::fs::create_dir_all("/etc/mnscloud/agent-rust")?;
+    std::fs::write("/etc/mnscloud/agent-rust/hardening", level.as_str())?;
+    std::fs::write(
+        "/etc/systemd/system/mnscloud-agent-rust.service",
+        agent_unit,
+    )?;
+    std::fs::write(
+        "/etc/systemd/system/mnscloud-agent-rust-helper.service",
+        helper_unit,
+    )?;
+    let config = format!(
+        "api_base={}\nenrollment_token={}\n{}",
+        args.api_base,
+        token,
+        args.proxy
+            .map(|p| format!("proxy={p}\n"))
+            .unwrap_or_default()
+    );
+    std::fs::write("/etc/mnscloud/agent-rust/agent.conf", config)?;
+    std::fs::set_permissions(
+        "/etc/mnscloud/agent-rust",
+        std::os::unix::fs::PermissionsExt::from_mode(0o750),
+    )?;
+    std::fs::set_permissions(
+        "/etc/mnscloud/agent-rust/agent.conf",
+        std::os::unix::fs::PermissionsExt::from_mode(0o640),
+    )?;
+    for path in [
+        "/var/lib/mnscloud/agent-rust",
+        "/var/log/mnscloud/agent-rust",
+    ] {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o750))?;
+    }
+    let _ = std::fs::remove_file("/var/lib/mnscloud/agent-rust/last-heartbeat");
+    let _ = std::process::Command::new("systemctl")
+        .args(["daemon-reload"])
+        .status()?;
+    let _ = std::process::Command::new("systemctl")
+        .args(["enable", "--now", "mnscloud-agent-rust-helper.service"])
+        .status()?;
+    let _ = std::process::Command::new("systemctl")
+        .args(["enable", "--now", "mnscloud-agent-rust.service"])
+        .status()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if std::path::Path::new("/var/lib/mnscloud/agent-rust/last-heartbeat").is_file() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!("agent did not heartbeat within 60 seconds; inspect: journalctl -u mnscloud-agent-rust.service -n 100 --no-pager");
+    Err("agent did not produce a successful heartbeat".into())
 }
 
 fn helper() -> ! {
@@ -128,10 +312,55 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     let Some(identity) = stored else {
         return Err("no identity and no enrollment token configured".into());
     };
-    let registry = HandlerRegistry::new();
+    let mut registry = HandlerRegistry::new();
+    registry.register(Arc::new(SelfUpdateHandler {
+        state_dir: "/var/lib/mnscloud/agent-rust".into(),
+        helper: agent_rust_core::helper_client::HelperClient::new(
+            agent_rust_helper::DEFAULT_SOCKET,
+            Duration::from_secs(10),
+        ),
+    }));
     loop {
         let request = heartbeat_request(&registry);
         client.heartbeat(&request, &identity).await?;
+        let _ = fs::write(
+            "/var/lib/mnscloud/agent-rust/last-heartbeat",
+            format!("{}\n", unix_timestamp()),
+        );
+        if let Ok(bytes) = fs::read("/var/lib/mnscloud/agent-rust/pending-update.json") {
+            if let Ok(marker) = serde_json::from_slice::<update::PendingUpdate>(&bytes) {
+                if marker.version == env!("MNSCLOUD_AGENT_VERSION") {
+                    let helper = agent_rust_core::helper_client::HelperClient::new(
+                        agent_rust_helper::DEFAULT_SOCKET,
+                        Duration::from_secs(10),
+                    );
+                    let _ = helper
+                        .call(agent_rust_helper::Operation::ConfirmUpdate {
+                            version: marker.version,
+                        })
+                        .await;
+                    let _ = fs::remove_file("/var/lib/mnscloud/agent-rust/pending-update.json");
+                }
+            }
+        }
+        if let Ok(bytes) = fs::read("/var/lib/mnscloud/agent-rust/self-update-result.json") {
+            if let Ok(result) = serde_json::from_slice::<update::UpdateResult>(&bytes) {
+                let _ = client
+                    .fail(
+                        &FailRequest {
+                            job_uuid: result.version.clone(),
+                            job_type: "runtime.update".into(),
+                            lease_token: None,
+                            error_code: Some("RUNTIME_UPDATE_FAILED".into()),
+                            message: result.reason.clone(),
+                            result: Some(serde_json::to_value(result)?),
+                        },
+                        &identity,
+                    )
+                    .await;
+                let _ = fs::remove_file("/var/lib/mnscloud/agent-rust/self-update-result.json");
+            }
+        }
         let lease = tokio::select! { result = client.lease(&identity) => result?, _ = shutdown_signal() => return Ok(()) };
         for job in lease.data.jobs.into_iter().take(1) {
             if run_job(&client, &identity, &registry, job).await? {
@@ -139,6 +368,83 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             }
         }
         tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
+    }
+}
+
+struct SelfUpdateHandler {
+    state_dir: std::path::PathBuf,
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
+    fn id(&self) -> &'static str {
+        "runtime.update"
+    }
+    fn capability(&self) -> &'static str {
+        "mnscloud.agent.update"
+    }
+    fn execute(
+        &self,
+        payload: Value,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let state = self.state_dir.clone();
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let version = payload
+                .get("targetVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    payload
+                        .get("targetRef")
+                        .and_then(Value::as_str)
+                        .map(|v| v.trim_start_matches('v').to_owned())
+                })
+                .ok_or_else(|| {
+                    HandlerError::Message("targetVersion or targetRef is required".into())
+                })?;
+            progress
+                .report("staging", 20, Some("Staging agent release."))
+                .await?;
+            let staging = state.join("staging").join(&version);
+            let source = update::ApiPackageSource;
+            source
+                .fetch(&version, &staging)
+                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            let previous = fs::read_link("/opt/mnscloud/agent-rust/current")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            update::write_pending(
+                &state.join("pending-update.json"),
+                &update::PendingUpdate {
+                    version: version.clone(),
+                    previous,
+                    started_at: unix_timestamp().to_string(),
+                    job_uuid: payload
+                        .get("jobUUID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into(),
+                },
+            )
+            .map_err(|e| HandlerError::Message(e.to_string()))?;
+            helper
+                .call(agent_rust_helper::Operation::ActivateRelease {
+                    version: version.clone(),
+                })
+                .await
+                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            progress
+                .report("restarting", 80, Some("Restarting agent."))
+                .await?;
+            helper
+                .call(agent_rust_helper::Operation::RestartAgent)
+                .await
+                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            Ok(
+                serde_json::json!({"product":"mnscloud-agent","targetVersion":version,"scheduled":true}),
+            )
+        })
     }
 }
 
@@ -285,7 +591,12 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
     HeartbeatRequest {
         implementation: Some("rust".into()),
         protocol_version: Some(1),
-        hardening: Some("unknown".into()),
+        hardening: Some(
+            fs::read_to_string("/etc/mnscloud/agent-rust/hardening")
+                .unwrap_or_else(|_| "none".into())
+                .trim()
+                .to_owned(),
+        ),
         libc: Some("musl-static".into()),
         kernel: agent_rust_host::kernel_release().ok(),
         name: Some("mnscloud-agent-rust".into()),
@@ -331,6 +642,12 @@ fn hostname() -> String {
     fs::read_to_string("/etc/hostname")
         .map(|v| v.trim().to_owned())
         .unwrap_or_else(|_| "mnscloud-agent-rust".into())
+}
+fn unix_timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

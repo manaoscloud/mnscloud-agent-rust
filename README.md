@@ -7,9 +7,9 @@ fixtures are maintained by the contract workstream.
 
 ## Status
 
-`mnscloud-agent-rust version` and the initial enrollment/heartbeat run loop are implemented in R1a.
-The other lifecycle subcommands return `not implemented in R1a` and exit with status 2. The main process is designed to run unprivileged;
-privileged operations will be added only through the typed root helper, never free command execution.
+R1c adds systemd installation, full/partial hardening reporting, staged A/B activation, and the typed
+self-update capability. API package download remains an R2 stub. The main process runs unprivileged;
+privileged operations go only through the typed root helper.
 
 The repository targets static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` builds,
 with one active Agent per host and protocol/capability parity defined by `contracts/agent-protocol/v1`

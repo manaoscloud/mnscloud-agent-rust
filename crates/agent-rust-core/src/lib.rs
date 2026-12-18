@@ -4,7 +4,10 @@ pub mod client;
 pub mod config;
 pub mod helper_client;
 pub mod identity;
+pub mod installer;
 pub mod release_keys;
+pub mod systemd;
+pub mod update;
 
 use serde::{Deserialize, Serialize};
 

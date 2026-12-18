@@ -962,6 +962,7 @@ dependencies = [
  "agent-rust-host",
  "clap",
  "mimalloc",
+ "nix",
  "serde_json",
  "tokio",
  "uuid",
