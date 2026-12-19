@@ -1,5 +1,62 @@
 use crate::systemd::{hardening_level, parse_systemd_version, render_units, HardeningLevel};
-use std::{io, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    io,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+/// Create a directory tree with an explicit mode, independent of the process umask.
+pub fn create_dir_mode(path: &Path, mode: u32) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "directory already exists",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current);
+                current = current.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "directory path has no parent")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for (index, directory) in missing.iter().rev().enumerate() {
+        let directory_mode = if index + 1 == missing.len() {
+            mode
+        } else {
+            0o755
+        };
+        std::fs::DirBuilder::new()
+            .mode(directory_mode)
+            .create(directory)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)?;
+        file.set_permissions(std::fs::Permissions::from_mode(directory_mode))?;
+    }
+    Ok(())
+}
+
+pub fn create_dir_mode_if_missing(path: &Path, mode: u32) -> io::Result<()> {
+    match create_dir_mode(path, mode) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallArgs {
     pub tarball: String,
@@ -72,7 +129,7 @@ pub fn write_enrollment_token(
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "token path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
+    create_dir_mode_if_missing(parent, 0o750)?;
     let temporary = parent.join(format!(".enrollment-token-{}", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -90,7 +147,7 @@ pub fn write_agent_config(path: &Path, contents: &str, gid: nix::unistd::Gid) ->
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
+    create_dir_mode_if_missing(parent, 0o750)?;
     let temporary = parent.join(format!(".agent-conf-{}", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -151,5 +208,89 @@ mod tests {
         let p = d.path().join("token");
         std::fs::write(&p, " secret\n").unwrap();
         assert_eq!(read_enrollment_token(&p).unwrap(), "secret");
+    }
+
+    #[test]
+    fn directory_mode_is_independent_of_umask() {
+        let _umask = crate::test_support::umask_guard(0o077);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("install/releases/1.2.3");
+        create_dir_mode(&path, 0o755).unwrap();
+        for directory in [
+            temp.path().join("install"),
+            temp.path().join("install/releases"),
+            path,
+        ] {
+            assert_eq!(
+                std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
+    fn existing_directory_returns_already_exists_without_changing_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("existing");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = create_dir_mode(&path, 0o755).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn symlink_leaf_returns_already_exists_without_changing_target_mode() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let error = create_dir_mode(&link, 0o755).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn intermediate_directories_use_755_and_leaf_uses_requested_mode_under_umask_077() {
+        let _umask = crate::test_support::umask_guard(0o077);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("one/two/leaf");
+        let result = create_dir_mode(&path, 0o711);
+        result.unwrap();
+
+        assert_eq!(
+            std::fs::metadata(temp.path().join("one"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(temp.path().join("one/two"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o711
+        );
     }
 }
