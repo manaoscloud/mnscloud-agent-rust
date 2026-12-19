@@ -47,6 +47,8 @@ curl -fsSL '<api>/api/v1/agent/rust/install.sh' | sudo MNSCLOUD_API_BASE='<api>'
 
 The repository is private, so hosts never download releases from GitHub. The MNSCloud API serves the signed release files.
 
+Remote updates queued through the MNSCloud API (`POST /monitoring/agents/{uuid}/update` with product `mnscloud-agent-rust`, or the App update action) require Rust Agent 0.1.11 or newer, the first release that downloads signed packages from the API (`UPDATE_SOURCE=api`) and enrolls idempotently; older Rust Agents are reported as not supporting remote updates and are reinstalled with the API installer. The Deno Agent keeps its own minimum.
+
 In DEV, the Auto Release workflow step `Publish runtime release cache`
 (`scripts/publish-release-cache.sh`) uploads the two musl tarballs, `SHA256SUMS`, and `SHA256SUMS.minisig`
 as base64 JSON to `POST /api/v1/runtime/releases/artifacts` using the release-sync token, then publishes
