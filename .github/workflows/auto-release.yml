@@ -120,6 +120,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release-tag.outputs.version }}
         run: gh release upload "v$VERSION" mnscloud-agent-rust-*.tar.gz SHA256SUMS SHA256SUMS.minisig "mnscloud-agent-rust-$VERSION.cdx.json" --clobber
+      - name: Publish runtime release cache
+        env:
+          VERSION: ${{ steps.release-tag.outputs.version }}
+          MNSCLOUD_RELEASE_SYNC_URL: ${{ vars.MNSCLOUD_RELEASE_SYNC_URL }}
+          MNSCLOUD_RELEASE_SYNC_TOKEN: ${{ secrets.MNSCLOUD_RELEASE_SYNC_TOKEN }}
+        run: scripts/publish-release-cache.sh "$VERSION" .
       - name: Attest x86_64 tarball
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.2.0
         with:

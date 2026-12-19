@@ -1,4 +1,7 @@
+use crate::{config::AgentConfig, identity::StoredIdentity};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     future::Future,
@@ -6,16 +9,25 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
+    time::Duration,
 };
+
+const PACKAGE_SIZE_LIMIT: usize = 64 * 1024 * 1024;
+const CATALOG_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum ReleaseSourceError {
-    #[error("release package is not available until R2")]
-    NotAvailableUntilR2,
     #[error("{0}")]
     Io(#[from] io::Error),
+    #[error("request failed: {0}")]
+    Request(#[from] reqwest::Error),
+    #[error("invalid release catalog: {0}")]
+    Catalog(String),
+    #[error("release file {file}: {message}")]
+    File { file: String, message: String },
 }
+pub type ReleaseFetch = Pin<Box<dyn Future<Output = Result<PathBuf, ReleaseSourceError>> + Send>>;
 pub trait ReleaseSource {
-    fn fetch(&self, version: &str, staging: &Path) -> Result<PathBuf, ReleaseSourceError>;
+    fn fetch(&self, version: &str, staging: &Path) -> ReleaseFetch;
 }
 
 pub type HelperCall<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
@@ -38,31 +50,220 @@ pub struct LocalDirSource {
     pub root: PathBuf,
 }
 impl ReleaseSource for LocalDirSource {
-    fn fetch(&self, version: &str, staging: &Path) -> Result<PathBuf, ReleaseSourceError> {
+    fn fetch(&self, version: &str, staging: &Path) -> ReleaseFetch {
         let source = self.root.join(version);
-        fs::create_dir_all(staging)?;
-        for entry in fs::read_dir(source)? {
-            let e = entry?;
-            if !e.path().is_file() {
-                continue;
+        let staging = staging.to_owned();
+        Box::pin(async move {
+            fs::create_dir_all(&staging)?;
+            for entry in fs::read_dir(source)? {
+                let e = entry?;
+                if !e.path().is_file() {
+                    continue;
+                }
+                fs::copy(e.path(), staging.join(e.file_name()))?;
             }
-            fs::copy(e.path(), staging.join(e.file_name()))?;
-        }
-        for required in ["SHA256SUMS", "SHA256SUMS.minisig"] {
-            if !staging.join(required).is_file() {
-                return Err(ReleaseSourceError::Io(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    required,
-                )));
+            for required in ["SHA256SUMS", "SHA256SUMS.minisig"] {
+                if !staging.join(required).is_file() {
+                    return Err(ReleaseSourceError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        required,
+                    )));
+                }
             }
-        }
-        Ok(staging.to_owned())
+            Ok(staging)
+        })
     }
 }
-pub struct ApiPackageSource;
+
+#[derive(Clone)]
+pub struct ApiPackageSource {
+    client: reqwest::Client,
+    base: String,
+    identity: StoredIdentity,
+}
+
+impl ApiPackageSource {
+    pub fn new(config: &AgentConfig, identity: StoredIdentity) -> Result<Self, ReleaseSourceError> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_millis(config.request_timeout_ms));
+        if let Some(proxy) = &config.proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        }
+        Ok(Self {
+            client: builder.build()?,
+            base: config.api_base.trim_end_matches('/').to_owned(),
+            identity,
+        })
+    }
+    fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&self.identity.agent_uuid) {
+            headers.insert("x-mnscloud-agent-uuid", value);
+        }
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", self.identity.agent_token)) {
+            headers.insert(AUTHORIZATION, value);
+        }
+        headers
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactCatalog {
+    status: String,
+    data: ArtifactCatalogData,
+}
+#[derive(Debug, Deserialize)]
+struct ArtifactCatalogData {
+    version: String,
+    files: Vec<ArtifactFile>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactFile {
+    file_name: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
 impl ReleaseSource for ApiPackageSource {
-    fn fetch(&self, _: &str, _: &Path) -> Result<PathBuf, ReleaseSourceError> {
-        Err(ReleaseSourceError::NotAvailableUntilR2)
+    fn fetch(&self, version: &str, staging: &Path) -> ReleaseFetch {
+        let this = self.clone();
+        let version = version.to_owned();
+        let staging = staging.to_owned();
+        Box::pin(async move {
+            fs::create_dir_all(&staging)?;
+            let catalog_url = format!(
+                "{}/api/v1/agent/runtime/artifacts/mnscloud-agent-rust/{}",
+                this.base, version
+            );
+            let response = this
+                .client
+                .get(catalog_url)
+                .headers(this.headers())
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(ReleaseSourceError::Catalog(format!(
+                    "HTTP {}",
+                    response.status()
+                )));
+            }
+            let body = response.bytes().await?;
+            if body.len() > CATALOG_SIZE_LIMIT {
+                return Err(ReleaseSourceError::Catalog("response is too large".into()));
+            }
+            let catalog: ArtifactCatalog = serde_json::from_slice(&body)
+                .map_err(|e| ReleaseSourceError::Catalog(e.to_string()))?;
+            if catalog.status != "success" {
+                return Err(ReleaseSourceError::Catalog("status was not success".into()));
+            }
+            if catalog.data.version != version {
+                return Err(ReleaseSourceError::Catalog(format!(
+                    "catalog answered version {} for {}",
+                    catalog.data.version, version
+                )));
+            }
+            let arch = match std::env::consts::ARCH {
+                "x86_64" | "aarch64" => std::env::consts::ARCH,
+                other => {
+                    return Err(ReleaseSourceError::Catalog(format!(
+                        "unsupported architecture: {other}"
+                    )))
+                }
+            };
+            let tarball = format!(
+                "mnscloud-agent-rust-{}-{}-unknown-linux-musl.tar.gz",
+                catalog.data.version, arch
+            );
+            let names = [tarball, "SHA256SUMS".into(), "SHA256SUMS.minisig".into()];
+            for name in names {
+                let entry = catalog
+                    .data
+                    .files
+                    .iter()
+                    .find(|file| file.file_name == name)
+                    .ok_or_else(|| ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "missing from release catalog".into(),
+                    })?;
+                if entry.size_bytes > PACKAGE_SIZE_LIMIT as u64 {
+                    return Err(ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "exceeds 64 MiB size limit".into(),
+                    });
+                }
+                let url = format!(
+                    "{}/api/v1/agent/runtime/artifacts/mnscloud-agent-rust/{}/{}",
+                    this.base, catalog.data.version, name
+                );
+                let response = this.client.get(url).headers(this.headers()).send().await?;
+                if !response.status().is_success() {
+                    return Err(ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: format!("HTTP {}", response.status()),
+                    });
+                }
+                let expected_header = response
+                    .headers()
+                    .get("X-Content-SHA256")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "missing X-Content-SHA256".into(),
+                    })?;
+                if !expected_header.eq_ignore_ascii_case(&entry.sha256) {
+                    return Err(ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "catalog and response header SHA-256 differ".into(),
+                    });
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|size| size > PACKAGE_SIZE_LIMIT as u64)
+                {
+                    return Err(ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "exceeds 64 MiB size limit".into(),
+                    });
+                }
+                let temp = staging.join(format!(".{}.tmp-{}", name, uuid::Uuid::new_v4()));
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)?;
+                let mut hasher = Sha256::new();
+                let mut size = 0u64;
+                let mut response = response;
+                while let Some(chunk) = response.chunk().await? {
+                    size += chunk.len() as u64;
+                    if size > PACKAGE_SIZE_LIMIT as u64 || size > entry.size_bytes {
+                        let _ = fs::remove_file(&temp);
+                        return Err(ReleaseSourceError::File {
+                            file: name.clone(),
+                            message: "response exceeded catalog size".into(),
+                        });
+                    }
+                    hasher.update(&chunk);
+                    use std::io::Write;
+                    file.write_all(&chunk)?;
+                }
+                file.sync_all()?;
+                let actual = format!("{:x}", hasher.finalize());
+                if size != entry.size_bytes || !actual.eq_ignore_ascii_case(&entry.sha256) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(ReleaseSourceError::File {
+                        file: name.clone(),
+                        message: "SHA-256 or size mismatch".into(),
+                    });
+                }
+                fs::rename(temp, staging.join(name))?;
+            }
+            Ok(staging)
+        })
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,7 +382,10 @@ where
     if pending_path.exists() {
         return Err("an update is already pending".into());
     }
-    source.fetch(version, staging).map_err(|e| e.to_string())?;
+    source
+        .fetch(version, staging)
+        .await
+        .map_err(|e| e.to_string())?;
     let previous = fs::read_link(releases_root.join("current"))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -224,7 +428,180 @@ fn unix_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn artifact_server(
+        files: BTreeMap<String, Vec<u8>>,
+        catalog_override: Option<serde_json::Value>,
+        header_override: Option<String>,
+    ) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let files = Arc::new(files);
+        let catalog = catalog_override.unwrap_or_else(|| {
+            serde_json::json!({"status":"success","data":{"version":"1.2.3","files":files.iter().map(|(name, data)| serde_json::json!({"fileName":name,"sha256":format!("{:x}", Sha256::digest(data)),"sizeBytes":data.len(),"contentType":"application/octet-stream"})).collect::<Vec<_>>()}})
+        });
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let files = files.clone();
+                let catalog = catalog.clone();
+                let header_override = header_override.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let size = stream.read(&mut request).await.unwrap();
+                    let line = String::from_utf8_lossy(&request[..size]);
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let (body, header) = if path.ends_with("/1.2.3") {
+                        (serde_json::to_vec(&catalog).unwrap(), None)
+                    } else if let Some(name) = path.rsplit('/').next() {
+                        match files.get(name) {
+                            Some(data) => (
+                                data.clone(),
+                                Some(
+                                    header_override
+                                        .clone()
+                                        .unwrap_or_else(|| format!("{:x}", Sha256::digest(data))),
+                                ),
+                            ),
+                            None => (b"missing".to_vec(), Some(String::new())),
+                        }
+                    } else {
+                        (b"missing".to_vec(), Some(String::new()))
+                    };
+                    let status = if path.ends_with("/1.2.3")
+                        || files.contains_key(path.rsplit('/').next().unwrap_or(""))
+                    {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let header = header
+                        .map(|value| format!("X-Content-SHA256: {value}\r\n"))
+                        .unwrap_or_default();
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                });
+            }
+        });
+        format!("http://{}", address)
+    }
+
+    fn api_config(base: String) -> AgentConfig {
+        AgentConfig {
+            api_base: base,
+            request_timeout_ms: 5_000,
+            ..Default::default()
+        }
+    }
+
+    fn release_files() -> BTreeMap<String, Vec<u8>> {
+        let tarball = format!(
+            "mnscloud-agent-rust-1.2.3-{}-unknown-linux-musl.tar.gz",
+            std::env::consts::ARCH
+        );
+        [
+            (tarball, b"tarball".to_vec()),
+            ("SHA256SUMS".into(), b"sums".to_vec()),
+            ("SHA256SUMS.minisig".into(), b"signature".to_vec()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn api_package_source_downloads_and_verifies_release() {
+        let files = release_files();
+        let base = artifact_server(files, None, None).await;
+        let source = ApiPackageSource::new(
+            &api_config(base),
+            StoredIdentity {
+                agent_uuid: "u".into(),
+                agent_token: "t".into(),
+            },
+        )
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        source.fetch("1.2.3", staging.path()).await.unwrap();
+        assert_eq!(
+            fs::read(staging.path().join("SHA256SUMS")).unwrap(),
+            b"sums"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_package_source_refuses_sha_mismatch() {
+        let files = release_files();
+        let base = artifact_server(files, None, Some("00".repeat(32))).await;
+        let source = ApiPackageSource::new(
+            &api_config(base),
+            StoredIdentity {
+                agent_uuid: "u".into(),
+                agent_token: "t".into(),
+            },
+        )
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        assert!(source.fetch("1.2.3", staging.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn api_package_source_refuses_oversized_and_missing_catalog_files() {
+        let files = release_files();
+        let oversized = serde_json::json!({"status":"success","data":{"version":"1.2.3","files":files.iter().map(|(name, data)| serde_json::json!({"fileName":name,"sha256":format!("{:x}", Sha256::digest(data)),"sizeBytes":if name == "SHA256SUMS" { PACKAGE_SIZE_LIMIT as u64 + 1 } else { data.len() as u64 }})).collect::<Vec<_>>()}});
+        let base = artifact_server(files.clone(), Some(oversized), None).await;
+        let source = ApiPackageSource::new(
+            &api_config(base),
+            StoredIdentity {
+                agent_uuid: "u".into(),
+                agent_token: "t".into(),
+            },
+        )
+        .unwrap();
+        assert!(source
+            .fetch("1.2.3", tempfile::tempdir().unwrap().path())
+            .await
+            .is_err());
+        let tarball = format!(
+            "mnscloud-agent-rust-1.2.3-{}-unknown-linux-musl.tar.gz",
+            std::env::consts::ARCH
+        );
+        let other_arch = if std::env::consts::ARCH == "x86_64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let wrong_arch_name =
+            format!("mnscloud-agent-rust-1.2.3-{other_arch}-unknown-linux-musl.tar.gz");
+        let mut wrong_arch = files
+            .into_iter()
+            .filter(|(name, _)| name != &tarball)
+            .collect::<BTreeMap<_, _>>();
+        wrong_arch.insert(wrong_arch_name, b"wrong architecture".to_vec());
+        let base = artifact_server(wrong_arch, None, None).await;
+        let source = ApiPackageSource::new(
+            &api_config(base),
+            StoredIdentity {
+                agent_uuid: "u".into(),
+                agent_token: "t".into(),
+            },
+        )
+        .unwrap();
+        assert!(source
+            .fetch("1.2.3", tempfile::tempdir().unwrap().path())
+            .await
+            .is_err());
+    }
     #[test]
     fn root_written_marker_belongs_to_the_state_owner() {
         use std::os::unix::fs::MetadataExt;
@@ -254,8 +631,8 @@ mod tests {
             (65534, 65534, 0o600)
         );
     }
-    #[test]
-    fn local_release_source() {
+    #[tokio::test]
+    async fn local_release_source() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("1.2.3");
         fs::create_dir(&src).unwrap();
@@ -265,12 +642,12 @@ mod tests {
             root: d.path().into(),
         };
         assert!(matches!(
-            source.fetch("1.2.3", &out),
+            source.fetch("1.2.3", &out).await,
             Err(ReleaseSourceError::Io(e)) if e.kind() == io::ErrorKind::NotFound
         ));
         fs::write(src.join("SHA256SUMS"), "sums").unwrap();
         fs::write(src.join("SHA256SUMS.minisig"), "sig").unwrap();
-        source.fetch("1.2.3", &out).unwrap();
+        source.fetch("1.2.3", &out).await.unwrap();
         assert_eq!(fs::read_to_string(out.join("x")).unwrap(), "x");
         assert_eq!(fs::read_to_string(out.join("SHA256SUMS")).unwrap(), "sums");
     }

@@ -431,7 +431,8 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 .map(|s| s.trim().to_owned())
         });
         if let Some(token) = enrollment_token.as_deref() {
-            let request = serde_json::json!({"enrollmentToken": token, "agentUUID": uuid::Uuid::new_v4(), "hostname": hostname()});
+            let agent_uuid = load_or_create_enrollment_uuid(&config.state_dir)?;
+            let request = serde_json::json!({"enrollmentToken": token, "agentUUID": agent_uuid, "hostname": hostname(), "implementation":"rust", "protocolVersion":1});
             let mut attempt = 0;
             let response = loop {
                 match client.enroll(&request).await {
@@ -458,6 +459,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     agent_token: agent_token.into(),
                 };
                 identity::store(&config.identity_path, &value)?;
+                clear_enrollment_uuid(&config.state_dir)?;
                 let _ = fs::remove_file(&config.enrollment_token_file);
                 stored = Some(value);
             }
@@ -471,6 +473,8 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         state_dir: config.state_dir.clone(),
         releases_root: config.releases_root.clone(),
         update_source: config.update_source.clone(),
+        api_config: config.clone(),
+        identity: identity.clone(),
         helper: agent_rust_core::helper_client::HelperClient::new(
             agent_rust_helper::DEFAULT_SOCKET,
             Duration::from_secs(10),
@@ -654,6 +658,8 @@ struct SelfUpdateHandler {
     state_dir: std::path::PathBuf,
     releases_root: std::path::PathBuf,
     update_source: String,
+    api_config: AgentConfig,
+    identity: StoredIdentity,
     helper: agent_rust_core::helper_client::HelperClient,
 }
 fn validate_runtime_update(
@@ -693,7 +699,13 @@ fn self_update(version: &str, config_path: &str) -> Result<Value, Box<dyn std::e
         .to_string();
     let config = AgentConfig::from_file(config_path)?;
     let source: Box<dyn ReleaseSource + Send + Sync> = if config.update_source == "api" {
-        Box::new(update::ApiPackageSource)
+        let stored_identity = identity::load(&config.identity_path)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "stored identity is required for API self-update",
+            )
+        })?;
+        Box::new(update::ApiPackageSource::new(&config, stored_identity)?)
     } else {
         Box::new(update::LocalDirSource {
             root: config.update_source.trim_start_matches("dir:").into(),
@@ -758,6 +770,8 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
         let state = self.state_dir.clone();
         let releases_root = self.releases_root.clone();
         let update_source = self.update_source.clone();
+        let api_config = self.api_config.clone();
+        let identity = self.identity.clone();
         let helper = self.helper.clone();
         Box::pin(async move {
             if state.join("pending-update.json").is_file() {
@@ -785,7 +799,7 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 })
-                .unwrap_or_else(|| "mnscloud-agent".into());
+                .unwrap_or_else(|| "mnscloud-agent-rust".into());
             let target_ref = job
                 .target_ref
                 .clone()
@@ -809,7 +823,10 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                 .await?;
             let staging = state.join("staging").join(&version);
             let source: Box<dyn ReleaseSource + Send + Sync> = if update_source == "api" {
-                Box::new(update::ApiPackageSource)
+                Box::new(
+                    update::ApiPackageSource::new(&api_config, identity.clone())
+                        .map_err(|e| HandlerError::Message(e.to_string()))?,
+                )
             } else {
                 Box::new(update::LocalDirSource {
                     root: update_source.trim_start_matches("dir:").into(),
@@ -1091,6 +1108,66 @@ fn hostname() -> String {
         .map(|v| v.trim().to_owned())
         .unwrap_or_else(|_| "mnscloud-agent-rust".into())
 }
+
+fn enrollment_uuid_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("enrollment-agent-uuid")
+}
+
+fn load_or_create_enrollment_uuid(state_dir: &std::path::Path) -> std::io::Result<uuid::Uuid> {
+    fs::create_dir_all(state_dir)?;
+    let path = enrollment_uuid_path(state_dir);
+    if let Ok(value) = fs::read_to_string(&path) {
+        if let Ok(uuid) = uuid::Uuid::parse_str(value.trim()) {
+            return Ok(uuid);
+        }
+        let _ = fs::remove_file(&path);
+    }
+    loop {
+        let uuid = uuid::Uuid::new_v4();
+        let temporary = state_dir.join(format!(".enrollment-agent-uuid-{}", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        use std::io::Write;
+        file.write_all(uuid.to_string().as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        if nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::MetadataExt;
+            let owner = fs::metadata(state_dir)?;
+            std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
+        }
+        match fs::rename(&temporary, &path) {
+            Ok(()) => {
+                fs::File::open(state_dir)?.sync_all()?;
+                return Ok(uuid);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temporary);
+                if let Ok(value) = fs::read_to_string(&path) {
+                    if let Ok(existing) = uuid::Uuid::parse_str(value.trim()) {
+                        return Ok(existing);
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn clear_enrollment_uuid(state_dir: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(enrollment_uuid_path(state_dir)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn unix_timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1154,5 +1231,29 @@ mod tests {
         );
         assert!(validate_runtime_update("mnscloud-agent-rust", "../v1.2.3", None).is_err());
         assert!(validate_runtime_update("mnscloud-agent-rust", "v1.2.3", Some("1.2.4")).is_err());
+    }
+
+    #[test]
+    fn enrollment_uuid_is_created_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_enrollment_uuid(dir.path()).unwrap();
+        let second = load_or_create_enrollment_uuid(dir.path()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            fs::metadata(enrollment_uuid_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn enrollment_uuid_is_deleted_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        load_or_create_enrollment_uuid(dir.path()).unwrap();
+        clear_enrollment_uuid(dir.path()).unwrap();
+        assert!(!enrollment_uuid_path(dir.path()).exists());
     }
 }
