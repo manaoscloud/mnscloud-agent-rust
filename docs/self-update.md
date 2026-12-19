@@ -24,5 +24,10 @@ succeeds. After restart, the confirmation path records `outcome: confirmed` in
 the root-only anti-rollback floor without creating an agent-side result file. A
 non-root invocation is refused.
 
+With the default `UPDATE_SOURCE=api`, the agent fetches the catalog and matching `x86_64` or
+`aarch64` musl package, verifies catalog and response SHA-256 values, and stages `SHA256SUMS` plus
+`SHA256SUMS.minisig` for the existing helper/installer signature verification. `LocalDirSource`
+remains available for tests and lab deployments.
+
 The watchdog and outcome are root-helper state. The agent only owns `pending-update.json`; it
 confirms through `ConfirmUpdate` and consumes rollback outcomes through `PeekUpdateOutcome + AckUpdateOutcome`.
