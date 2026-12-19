@@ -6,7 +6,7 @@ use std::{
     fs,
     future::Future,
     io,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     time::Duration,
@@ -54,13 +54,17 @@ impl ReleaseSource for LocalDirSource {
         let source = self.root.join(version);
         let staging = staging.to_owned();
         Box::pin(async move {
-            fs::create_dir_all(&staging)?;
+            crate::installer::create_dir_mode_if_missing(&staging, 0o750)?;
             for entry in fs::read_dir(source)? {
                 let e = entry?;
                 if !e.path().is_file() {
                     continue;
                 }
                 fs::copy(e.path(), staging.join(e.file_name()))?;
+                fs::set_permissions(
+                    staging.join(e.file_name()),
+                    fs::Permissions::from_mode(0o600),
+                )?;
             }
             for required in ["SHA256SUMS", "SHA256SUMS.minisig"] {
                 if !staging.join(required).is_file() {
@@ -134,7 +138,7 @@ impl ReleaseSource for ApiPackageSource {
         let version = version.to_owned();
         let staging = staging.to_owned();
         Box::pin(async move {
-            fs::create_dir_all(&staging)?;
+            crate::installer::create_dir_mode_if_missing(&staging, 0o750)?;
             let catalog_url = format!(
                 "{}/api/v1/agent/runtime/artifacts/mnscloud-agent-rust/{}",
                 this.base, version
@@ -353,7 +357,11 @@ pub fn confirm(path: &Path, version: &str) -> io::Result<bool> {
 
 pub fn write_result(path: &Path, result: &UpdateResult) -> io::Result<()> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::File::create(&temporary)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
     use std::io::Write;
     file.write_all(&serde_json::to_vec_pretty(result).map_err(io::Error::other)?)?;
     file.sync_all()?;
@@ -650,6 +658,47 @@ mod tests {
         source.fetch("1.2.3", &out).await.unwrap();
         assert_eq!(fs::read_to_string(out.join("x")).unwrap(), "x");
         assert_eq!(fs::read_to_string(out.join("SHA256SUMS")).unwrap(), "sums");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(out.join("SHA256SUMS"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn staging_directory_mode_survives_umask_077() {
+        let _umask = crate::test_support::umask_guard(0o077);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use std::os::unix::fs::PermissionsExt;
+                let d = tempfile::tempdir().unwrap();
+                let src = d.path().join("1.2.3");
+                fs::create_dir(&src).unwrap();
+                fs::write(src.join("SHA256SUMS"), "sums").unwrap();
+                fs::write(src.join("SHA256SUMS.minisig"), "sig").unwrap();
+                let out = d.path().join("state/staging/1.2.3");
+                LocalDirSource {
+                    root: d.path().into(),
+                }
+                .fetch("1.2.3", &out)
+                .await
+                .unwrap();
+                assert_eq!(
+                    fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                    0o750
+                );
+            });
     }
     #[test]
     fn pending_marker_and_confirm() {

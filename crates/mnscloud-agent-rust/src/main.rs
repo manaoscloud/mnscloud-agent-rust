@@ -174,7 +174,8 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
             .map_err(|e| InstallError::Other(e.to_string()))?;
         let root = temp.path().to_path_buf();
         let staging = root.join(version);
-        fs::create_dir_all(&staging).map_err(|e| InstallError::Other(e.to_string()))?;
+        installer::create_dir_mode_if_missing(&staging, 0o700)
+            .map_err(|e| InstallError::Other(e.to_string()))?;
         let target = agent_rust_helper::BUILD_TARGET;
         let copies = [
             (
@@ -238,6 +239,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
             return Err(format!("{} failed with {status}", argv[0]).into());
         }
     }
+    installer::create_dir_mode_if_missing(std::path::Path::new("/opt/mnscloud/agent-rust"), 0o755)?;
     for path in [
         "/opt/mnscloud/agent-rust/releases",
         "/etc/mnscloud/agent-rust",
@@ -245,7 +247,14 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         agent_rust_helper::DEFAULT_ROOT_STATE_DIR,
         "/var/log/mnscloud/agent-rust",
     ] {
-        std::fs::create_dir_all(path)?;
+        let mode = if path == "/opt/mnscloud/agent-rust/releases" {
+            0o755
+        } else if path == agent_rust_helper::DEFAULT_ROOT_STATE_DIR {
+            0o700
+        } else {
+            0o750
+        };
+        installer::create_dir_mode_if_missing(std::path::Path::new(path), mode)?;
     }
     let agent_user = nix::unistd::User::from_name("mnscloud-agent")?
         .ok_or("mnscloud-agent user was not created")?;
@@ -287,9 +296,9 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         agent_user.uid,
         agent_group.gid,
     )?;
-    std::fs::create_dir_all(&helper_config.staging_dir)?;
+    installer::create_dir_mode_if_missing(&helper_config.staging_dir, 0o700)?;
     let stage = helper_config.staging_dir.join(version);
-    std::fs::create_dir_all(&stage)?;
+    installer::create_dir_mode_if_missing(&stage, 0o700)?;
     for (source, name) in [
         (
             &args.tarball,
@@ -319,8 +328,12 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         .map_err(std::io::Error::other)?
         .0;
     let (agent_unit, helper_unit) = systemd::render_units(level);
-    std::fs::create_dir_all("/etc/mnscloud/agent-rust")?;
+    installer::create_dir_mode_if_missing(std::path::Path::new("/etc/mnscloud/agent-rust"), 0o750)?;
     std::fs::write("/etc/mnscloud/agent-rust/hardening", level.as_str())?;
+    std::fs::set_permissions(
+        "/etc/mnscloud/agent-rust/hardening",
+        std::fs::Permissions::from_mode(0o644),
+    )?;
     std::fs::write(
         "/etc/systemd/system/mnscloud-agent-rust.service",
         agent_unit,
@@ -329,6 +342,12 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         "/etc/systemd/system/mnscloud-agent-rust-helper.service",
         helper_unit,
     )?;
+    for unit in [
+        "/etc/systemd/system/mnscloud-agent-rust.service",
+        "/etc/systemd/system/mnscloud-agent-rust-helper.service",
+    ] {
+        std::fs::set_permissions(unit, std::fs::Permissions::from_mode(0o644))?;
+    }
     let config = format!(
         "api_base={}\nENROLLMENT_TOKEN_FILE=/var/lib/mnscloud/agent-rust/enrollment-token\n{}",
         args.api_base,
@@ -349,7 +368,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         "/var/lib/mnscloud/agent-rust",
         "/var/log/mnscloud/agent-rust",
     ] {
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o750))?;
+        set_directory_permissions_fd(std::path::Path::new(path), 0o750)?;
     }
     let _ = std::fs::remove_file(helper_config.state_dir.join("last-heartbeat"));
     let _ = std::process::Command::new("systemctl")
@@ -370,6 +389,14 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     }
     eprintln!("agent did not heartbeat within 60 seconds; inspect: journalctl -u mnscloud-agent-rust.service -n 100 --no-pager");
     Err("agent did not produce a successful heartbeat".into())
+}
+
+fn set_directory_permissions_fd(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 fn helper() -> ! {
@@ -490,10 +517,10 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             }
             continue;
         }
-        let _ = fs::write(
-            config.state_dir.join("last-heartbeat"),
-            format!("{}\n", unix_timestamp()),
-        );
+        let heartbeat_path = config.state_dir.join("last-heartbeat");
+        if fs::write(&heartbeat_path, format!("{}\n", unix_timestamp())).is_ok() {
+            let _ = fs::set_permissions(&heartbeat_path, fs::Permissions::from_mode(0o600));
+        }
         if let Ok(bytes) = fs::read(config.state_dir.join("pending-update.json")) {
             if let Ok(marker) = serde_json::from_slice::<update::PendingUpdate>(&bytes) {
                 if marker.version == env!("MNSCLOUD_AGENT_VERSION") {
@@ -720,7 +747,7 @@ fn self_update(version: &str, config_path: &str) -> Result<Value, Box<dyn std::e
     // Running as root: create the shared staging directory for the agent user, so later updates
     // the agent stages itself still work. lchown never follows a planted symlink.
     let staging_root = config.state_dir.join("staging");
-    match fs::create_dir(&staging_root) {
+    match installer::create_dir_mode(&staging_root, 0o750) {
         Ok(()) => {
             use std::os::unix::fs::MetadataExt;
             let owner = fs::metadata(&config.state_dir)?;
@@ -1114,7 +1141,7 @@ fn enrollment_uuid_path(state_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn load_or_create_enrollment_uuid(state_dir: &std::path::Path) -> std::io::Result<uuid::Uuid> {
-    fs::create_dir_all(state_dir)?;
+    installer::create_dir_mode_if_missing(state_dir, 0o750)?;
     let path = enrollment_uuid_path(state_dir);
     if let Ok(value) = fs::read_to_string(&path) {
         if let Ok(uuid) = uuid::Uuid::parse_str(value.trim()) {

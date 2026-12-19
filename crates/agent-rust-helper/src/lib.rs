@@ -10,7 +10,7 @@ use std::{
     fs::{self, File},
     io::Cursor,
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -477,7 +477,7 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no parent"))?;
-    fs::create_dir_all(parent)?;
+    create_dir_mode_if_missing(parent, 0o700)?;
     let tmp = parent.join(format!(
         ".{}.tmp-{}",
         path.file_name().unwrap().to_string_lossy(),
@@ -493,6 +493,57 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(&tmp, path)?;
     File::open(parent)?.sync_all()
+}
+
+fn create_dir_mode(path: &Path, mode: u32) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "directory already exists",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current);
+                current = current.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "directory path has no parent")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for (index, directory) in missing.iter().rev().enumerate() {
+        let directory_mode = if index + 1 == missing.len() {
+            mode
+        } else {
+            0o755
+        };
+        fs::DirBuilder::new()
+            .mode(directory_mode)
+            .create(directory)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)?;
+        file.set_permissions(fs::Permissions::from_mode(directory_mode))?;
+    }
+    Ok(())
+}
+
+fn create_dir_mode_if_missing(path: &Path, mode: u32) -> io::Result<()> {
+    match create_dir_mode(path, mode) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn arm_watchdog(config: &HelperConfig, version: &str) -> Result<(), (ErrorCode, String)> {
@@ -920,10 +971,11 @@ fn install_release(
     signature: &[u8],
     config: &HelperConfig,
 ) -> Result<(), (ErrorCode, String)> {
-    fs::create_dir_all(&config.releases_root)
+    create_dir_mode_if_missing(&config.releases_root, 0o755)
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     let binary_path = release.join("mnscloud-agent-rust");
-    if fs::symlink_metadata(release).is_ok() {
+    let release_exists = fs::symlink_metadata(release).is_ok();
+    if release_exists {
         if !fs::symlink_metadata(release)
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?
             .file_type()
@@ -976,30 +1028,38 @@ fn install_release(
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         own_root(&temporary)?;
         let path = temporary.join("mnscloud-agent-rust");
-        let mut file = fs::OpenOptions::new()
-            .mode(0o755)
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        file.write_all(binary)
-            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        write_release_file(&path, binary, 0o755)?;
         own_root(&path)?;
+
+        write_release_file(&temporary.join("SHA256SUMS"), sums, 0o644)?;
+        write_release_file(&temporary.join("SHA256SUMS.minisig"), signature, 0o644)?;
         File::open(&temporary)
             .and_then(|f| f.sync_all())
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         fs::rename(&temporary, release).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     }
-    fs::write(release.join("SHA256SUMS"), sums)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    fs::write(release.join("SHA256SUMS.minisig"), signature)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if release_exists {
+        write_release_file(&release.join("SHA256SUMS"), sums, 0o644)?;
+        write_release_file(&release.join("SHA256SUMS.minisig"), signature, 0o644)?;
+    }
     fs::set_permissions(release, fs::Permissions::from_mode(0o755))
         .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     own_root(release)?;
     Ok(())
+}
+
+fn write_release_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), (ErrorCode, String)> {
+    let mut file = fs::OpenOptions::new()
+        .mode(mode)
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.set_permissions(fs::Permissions::from_mode(mode)))
+        .and_then(|_| file.sync_all())
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
 }
 
 fn own_root(path: &Path) -> Result<(), (ErrorCode, String)> {
@@ -1229,6 +1289,48 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn activation_paths_are_explicit_under_umask_077() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Mutex, OnceLock};
+        static UMASK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _lock = UMASK_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(temp.path());
+        let release = config.releases_root.join("1.2.3");
+        install_release(&release, b"binary", b"sums", b"signature", &config).unwrap();
+        nix::sys::stat::umask(old);
+        assert_eq!(
+            fs::metadata(&config.releases_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&release).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(release.join("mnscloud-agent-rust"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(release.join("SHA256SUMS"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
         );
     }
 

@@ -42,3 +42,28 @@ installer can bootstrap a host directly:
 ```sh
 curl -fsSL '<api>/api/v1/agent/rust/install.sh' | sudo MNSCLOUD_API_BASE='<api>' MNSCLOUD_ENROLLMENT_TOKEN='<token>' sh
 ```
+
+## Release distribution
+
+The repository is private, so hosts never download releases from GitHub. The MNSCloud API serves the signed release files.
+
+In DEV, the Auto Release workflow step `Publish runtime release cache`
+(`scripts/publish-release-cache.sh`) uploads the two musl tarballs, `SHA256SUMS`, and `SHA256SUMS.minisig`
+as base64 JSON to `POST /api/v1/runtime/releases/artifacts` using the release-sync token, then publishes
+the catalog entry with `POST /api/v1/runtime/releases/publish`; the API keeps the five newest versions per product.
+
+In PROD, workspace production promotion downloads the GitHub release assets, checks them against
+`SHA256SUMS` and the GitHub asset digest, and uploads them with the promotion token before promoting the catalog entry.
+
+Hosts read `GET /api/v1/agent/runtime/artifacts/mnscloud-agent-rust/<version|latest>` and the files
+under it, authenticated as an enrolled Rust Agent (agent UUID header plus agent token) or with a
+pending, unexpired enrollment token (installer only). The installer and `UPDATE_SOURCE=api` still
+verify minisign and SHA-256 locally; the API is a cache, not a trust anchor.
+
+Each upload request is up to about 1.34x the file size because of base64. The edge gateway and API
+host proxy give `/api/v1/runtime/releases/artifacts` its own body limit; the API reads at most
+48 MiB of JSON and 32 MiB per file. A `413 Request Entity Too Large` from nginx during publishing
+means one of those proxies is missing that route.
+
+If `Publish runtime release cache` fails after the tag exists, fix the cause and run `gh run rerun <run-id> --failed`.
+The job rebuilds, re-signs, and re-uploads the four files together (`--clobber`) so the set stays consistent, then attests the tarballs.

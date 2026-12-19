@@ -9,6 +9,9 @@ pub mod release_keys;
 pub mod systemd;
 pub mod update;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
