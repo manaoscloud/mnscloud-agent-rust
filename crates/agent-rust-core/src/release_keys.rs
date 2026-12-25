@@ -3,7 +3,7 @@
 use minisign_verify::PublicKey;
 
 pub const TRUSTED_RELEASE_KEYS: &[&str] =
-    &["RWQaJcmXI523fxBfMI9XDyNDrWbV6vpTyfHd5C3NHToB6bsnNODfC+Qn"];
+    &["RWTnUFhupBwZtb9odzoRfUtKa8/8XYm3RG0RVIpqCLyGkhr6g6SONfjS"];
 
 pub fn trusted_public_keys() -> impl Iterator<Item = Result<PublicKey, minisign_verify::Error>> {
     TRUSTED_RELEASE_KEYS

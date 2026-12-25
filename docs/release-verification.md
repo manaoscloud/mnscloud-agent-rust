@@ -9,7 +9,12 @@ sha256sum -c SHA256SUMS
 ```
 
 The public key is also embedded in the Agent binary and the repository copy is
-`keys/minisign-2026-12-18.pub`. A rotation adds the new public key to
-`agent-rust-core/src/release_keys.rs` in a release signed by an existing trusted key. The new key is
-then used for later releases; the old key remains trusted during the transition needed to verify the
-previous release and is removed only in a subsequently signed release.
+`keys/minisign-2026-12-25.pub`.
+
+## Key history
+
+- `7FB79D2397C9251A` (2026-12-18) was retired on 2026-12-25 because its secret was lost with the
+  GitHub Actions secret store. Releases through v0.1.13 are signed with it. Installed v0.1.3-v0.1.13
+  binaries trust only that key and must be reinstalled.
+- `B5191CA46E5850E7` (2026-12-25) is the current key. Its secret is stored as the local CI release
+  secret `AGENT_RUST_MINISIGN_KEY`, with a backup outside CI.
