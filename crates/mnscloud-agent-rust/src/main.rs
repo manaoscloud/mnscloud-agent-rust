@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+const AGENT_VERSION: &str = env!("MNSCLOUD_AGENT_VERSION");
+
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -69,8 +71,8 @@ fn main() {
     match Cli::parse().command {
         Command::Version => println!(
             r#"{{"name":"mnscloud-agent-rust","version":"{}","target":"{}","gitRef":"{}","buildDate":"{}","implementation":"rust","protocolVersion":1}}"#,
-            env!("MNSCLOUD_AGENT_VERSION"),
-            env!("BUILD_TARGET"),
+            AGENT_VERSION,
+            agent_rust_helper::BUILD_TARGET,
             env!("MNSCLOUD_AGENT_GIT_REF"),
             env!("MNSCLOUD_AGENT_BUILD_DATE")
         ),
@@ -162,7 +164,7 @@ impl From<nix::Error> for InstallError {
 
 fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     installer::validate_args(&args).map_err(InstallError::Validation)?;
-    let version = env!("MNSCLOUD_AGENT_VERSION");
+    let version = AGENT_VERSION;
     if args.dry_run {
         installer::read_enrollment_token(std::path::Path::new(&args.enrollment_token_file))
             .map_err(|e| InstallError::Validation(e.to_string()))?;
@@ -451,8 +453,8 @@ fn run(config_path: &str, identity_path: Option<&str>) -> ! {
 async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
         "agent started: version={} implementation=rust target={} update_source={}",
-        env!("MNSCLOUD_AGENT_VERSION"),
-        env!("BUILD_TARGET"),
+        AGENT_VERSION,
+        agent_rust_helper::BUILD_TARGET,
         &config.update_source
     );
     let client = ProtocolClient::new(&config)?;
@@ -529,7 +531,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         }
         if let Ok(bytes) = fs::read(config.state_dir.join("pending-update.json")) {
             if let Ok(marker) = serde_json::from_slice::<update::PendingUpdate>(&bytes) {
-                if marker.version == env!("MNSCLOUD_AGENT_VERSION") {
+                if marker.version == AGENT_VERSION {
                     let helper = agent_rust_core::helper_client::HelperClient::new(
                         agent_rust_helper::DEFAULT_SOCKET,
                         Duration::from_secs(10),
@@ -1053,7 +1055,7 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
         kernel: agent_rust_host::kernel_release().ok(),
         name: Some("mnscloud-agent-rust".into()),
         hostname: Some(hostname()),
-        version: Some(env!("MNSCLOUD_AGENT_VERSION").into()),
+        version: Some(AGENT_VERSION.into()),
         build_ref: Some(env!("MNSCLOUD_AGENT_GIT_REF").into()),
         build_date: (env!("MNSCLOUD_AGENT_BUILD_DATE") != "unknown")
             .then(|| env!("MNSCLOUD_AGENT_BUILD_DATE").into()),
