@@ -449,6 +449,12 @@ fn run(config_path: &str, identity_path: Option<&str>) -> ! {
 }
 
 async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "agent started: version={} implementation=rust target={} update_source={}",
+        env!("MNSCLOUD_AGENT_VERSION"),
+        env!("BUILD_TARGET"),
+        &config.update_source
+    );
     let client = ProtocolClient::new(&config)?;
     let mut stored = identity::load(&config.identity_path)?;
     if stored.is_none() {
