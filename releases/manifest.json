@@ -1,0 +1,12 @@
+{
+  "product": "mnscloud-agent-rust",
+  "repository": "manaoscloud/mnscloud-agent-rust",
+  "channels": {
+    "stable": {
+      "version": "0.1.17",
+      "ref": "v0.1.17",
+      "releasedAt": "2026-12-26T01:12:04Z",
+      "minimumVersion": "0.1.0"
+    }
+  }
+}
