@@ -517,6 +517,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     }));
     // API failures never stop the process: they are retried with full-jitter backoff (1 s to 60 s).
     let mut failures = 0;
+    let heartbeat_path = config.state_dir.join("last-heartbeat");
     loop {
         let request = heartbeat_request(&registry);
         if let Err(e) = client.heartbeat(&request, &identity).await {
@@ -525,7 +526,6 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             }
             continue;
         }
-        let heartbeat_path = config.state_dir.join("last-heartbeat");
         if fs::write(&heartbeat_path, format!("{}\n", unix_timestamp())).is_ok() {
             let _ = fs::set_permissions(&heartbeat_path, fs::Permissions::from_mode(0o600));
         }
