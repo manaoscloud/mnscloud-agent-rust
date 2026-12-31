@@ -11,7 +11,7 @@ use agent_rust_handlers_base::{
     FilesystemTransferHandler, HandlerError, HandlerJob, HandlerRegistry, JournalShipDeclaration,
     JournalShipManager, LinuxPackageInstallHandler, LinuxServiceManageHandler, LinuxStatusHandler,
     LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
-    SHUTDOWN_JOB_ERROR,
+    LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -660,6 +660,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                                         job_type: "runtime.update".into(),
                                         lease_token: marker.lease_token,
                                         result: Some(result),
+                                        extra: None,
                                         message: None,
                                     },
                                     &identity,
@@ -1148,15 +1149,38 @@ async fn run_job(
     };
     ticker.abort();
     let (stopping, outcome) = result;
+    if job.job_type == LOGS_REFRESH_JOB_TYPE {
+        // Parity with the Deno Agent: the API settles this job at lease time and has no
+        // completion branch for it, so the outcome is only logged locally.
+        match &outcome {
+            Ok(_) => eprintln!("logs configuration refresh started (job {})", job.job_uuid),
+            Err(error) => {
+                eprintln!(
+                    "logs configuration refresh unavailable (job {}): {error}",
+                    job.job_uuid
+                )
+            }
+        }
+        return Ok(stopping);
+    }
     match outcome {
         Ok(value) => {
+            let (result, extra) = if job.job_type == "dns.monitor" {
+                match value {
+                    Value::Object(object) => (None, Some(object)),
+                    value => (Some(value), None),
+                }
+            } else {
+                (Some(value), None)
+            };
             client
                 .complete(
                     &CompleteRequest {
                         job_uuid: job.job_uuid,
                         job_type: job.job_type,
                         lease_token: job.lease_token,
-                        result: Some(value),
+                        result,
+                        extra,
                         message: None,
                     },
                     identity,
@@ -1171,8 +1195,14 @@ async fn run_job(
                             job_uuid: job.job_uuid,
                             job_type: job.job_type,
                             lease_token: job.lease_token,
-                            result: Some(
-                                serde_json::json!({"errorCode":"DNS_PROBE_INVALID_TARGET"}),
+                            result: None,
+                            extra: Some(
+                                [(
+                                    "errorCode".to_string(),
+                                    serde_json::json!("DNS_PROBE_INVALID_TARGET"),
+                                )]
+                                .into_iter()
+                                .collect(),
                             ),
                             message: None,
                         },

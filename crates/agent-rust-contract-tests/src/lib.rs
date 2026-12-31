@@ -159,6 +159,7 @@ mod tests {
                     job_type: "linux.status".into(),
                     lease_token: None,
                     result: Some(serde_json::json!({})),
+                    extra: None,
                     message: None,
                 })
                 .unwrap(),
@@ -185,6 +186,114 @@ mod tests {
                 validator_for(&schema).unwrap().is_valid(&value),
                 "{name}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn completion_bodies_match_deno_shapes() {
+        fn body(
+            job_type: &str,
+            lease_token: Option<&str>,
+            result: Option<Value>,
+            extra: Option<Value>,
+        ) -> Value {
+            serde_json::to_value(CompleteRequest {
+                job_uuid: String::new(),
+                job_type: job_type.into(),
+                lease_token: lease_token.map(String::from),
+                result,
+                extra: extra.map(|value| value.as_object().unwrap().clone()),
+                message: None,
+            })
+            .unwrap()
+        }
+
+        let cases = [
+            (
+                "linux.status",
+                body(
+                    "linux.status",
+                    None,
+                    Some(serde_json::json!({"version":"1"})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"linux.status","result":{"version":"1"}}),
+            ),
+            (
+                "linux.service.manage",
+                body(
+                    "linux.service.manage",
+                    Some("lease"),
+                    Some(serde_json::json!({"active":true})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"linux.service.manage","leaseToken":"lease","result":{"active":true}}),
+            ),
+            (
+                "linux.package.install",
+                body(
+                    "linux.package.install",
+                    Some("lease"),
+                    Some(serde_json::json!({"installed":["curl"]})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"linux.package.install","leaseToken":"lease","result":{"installed":["curl"]}}),
+            ),
+            (
+                "filesystem.transfer",
+                body(
+                    "filesystem.transfer",
+                    Some("lease"),
+                    Some(serde_json::json!({"exists":true,"sizeBytes":3,"sha256":"abc","bytes":3})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"filesystem.transfer","leaseToken":"lease","result":{"exists":true,"sizeBytes":3,"sha256":"abc","bytes":3}}),
+            ),
+            (
+                "runtime.update",
+                body(
+                    "runtime.update",
+                    Some("lease"),
+                    Some(serde_json::json!({"scheduled":true})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"runtime.update","leaseToken":"lease","result":{"scheduled":true}}),
+            ),
+            (
+                "dns.probe success",
+                body(
+                    "dns.probe",
+                    Some("lease"),
+                    Some(serde_json::json!({"version":1})),
+                    None,
+                ),
+                serde_json::json!({"jobType":"dns.probe","leaseToken":"lease","result":{"version":1}}),
+            ),
+            (
+                "dns.probe invalid target",
+                body(
+                    "dns.probe",
+                    Some("lease"),
+                    None,
+                    Some(serde_json::json!({"errorCode":"DNS_PROBE_INVALID_TARGET"})),
+                ),
+                serde_json::json!({"jobType":"dns.probe","leaseToken":"lease","errorCode":"DNS_PROBE_INVALID_TARGET"}),
+            ),
+            (
+                "dns.monitor",
+                body(
+                    "dns.monitor",
+                    Some("lease"),
+                    None,
+                    Some(
+                        serde_json::json!({"results":[{"targetUUID":"target"}],"egress":{"ipv4":"198.51.100.1"}}),
+                    ),
+                ),
+                serde_json::json!({"jobType":"dns.monitor","leaseToken":"lease","results":[{"targetUUID":"target"}],"egress":{"ipv4":"198.51.100.1"}}),
+            ),
+        ];
+        for (name, actual, expected) in cases {
+            assert_eq!(actual, expected, "{name}");
         }
     }
 }
