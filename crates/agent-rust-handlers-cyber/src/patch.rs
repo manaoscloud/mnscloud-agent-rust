@@ -211,6 +211,8 @@ fn minutes(value: Option<&Value>, default: u64, max: u64, minimum: u64) -> u64 {
     value
         .and_then(|item| match item {
             Value::Number(number) => number.as_f64(),
+            // Match JavaScript Number(): an empty (or whitespace-only) string is zero.
+            Value::String(text) if text.trim().is_empty() => Some(0.0),
             Value::String(text) => text.parse().ok(),
             Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
             _ => None,
@@ -1046,16 +1048,27 @@ fn parse_dnf_simulation(text: &str) -> SimulationPlan {
 fn parse_apk_simulation(text: &str) -> SimulationPlan {
     let mut plan = SimulationPlan::default();
     for line in text.lines() {
-        let Some((prefix, versions)) = line.split_once('(') else {
+        let line = line.trim();
+        let Some(progress_end) = line.find(") ") else {
             continue;
         };
-        let fields = prefix.split_whitespace().collect::<Vec<_>>();
-        if fields.len() < 3 {
+        if !line.starts_with('(') {
             continue;
         }
-        let action = fields[1];
-        let name = fields[2];
-        let versions = versions.trim_end_matches(')').trim();
+        let fields = line[progress_end + 2..]
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        if fields.len() < 3 || !fields[2].starts_with('(') {
+            continue;
+        }
+        let action = fields[0];
+        let name = fields[1];
+        let Some((_, versions)) = line[progress_end + 2..].split_once('(') else {
+            continue;
+        };
+        let Some(versions) = versions.split(')').next() else {
+            continue;
+        };
         let (from, to) = versions
             .split_once(" -> ")
             .map_or((None, Some(versions.into())), |(from, to)| {
@@ -1174,16 +1187,28 @@ mod tests {
     #[test]
     fn simulation_parsers_cover_three_managers() {
         assert_eq!(
-            parse_apt_simulation("Inst openssl [1] (2 stable)\nRemv old [1]\n").upgrade[0].to,
-            Some("2".into())
+            parse_apt_simulation(
+                "NOTE: This is only a simulation!\nInst libssl3 [3.0.11-1~deb12u1] (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])\nInst openssl [3.0.11-1~deb12u1] (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])\nInst libnew1 (2.0-1 Debian:12/stable [amd64])\nRemv oldpkg [0.9-1]\nConf libssl3 (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])\n"
+            )
+            .upgrade[0]
+            .to,
+            Some("3.0.15-1~deb12u1".into())
         );
         assert_eq!(
-            parse_dnf_simulation("Upgrading:\n openssl x 2 repo\n").upgrade[0].name,
+            parse_dnf_simulation(
+                "Dependencies resolved.\n================================================================================\n Package              Arch     Version              Repository          Size\n================================================================================\nUpgrading:\n openssl              x86_64   1:3.0.7-27.el9       baseos             1.2 M\n openssl-libs-very-long-name-that-wraps\n                      x86_64   1:3.0.7-27.el9       baseos             2.1 M\n     replacing  openssl-libs.x86_64 1:3.0.7-25.el9\nInstalling dependencies:\n libnew               x86_64   2.0-1.el9            appstream           50 k\nSkipping packages with broken dependencies:\n brokenpkg            x86_64   1.0-1.el9            appstream           10 k\nRemoving dependent packages:\n legacy-tool          x86_64   0.9-3.el9            @baseos            100 k\n\nTransaction Summary\n================================================================================\nUpgrade  2 Packages\nOperation aborted.\n"
+            )
+            .upgrade[0]
+            .name,
             "openssl"
         );
         assert_eq!(
-            parse_apk_simulation("(1/1) Upgrading musl (1 -> 2)\n").upgrade[0].to,
-            Some("2".into())
+            parse_apk_simulation(
+                "(1/3) Upgrading musl (1.2.4-r1 -> 1.2.4-r2)\n(2/3) Installing libnew (2.0-r0)\n(3/3) Purging oldpkg (0.9-r0)\nOK: 10 MiB in 20 packages\n"
+            )
+            .upgrade[0]
+            .to,
+            Some("1.2.4-r2".into())
         );
     }
 
@@ -1235,10 +1260,10 @@ mod tests {
     #[test]
     fn complex_simulation_output_and_abort_are_deterministic() {
         let plan = parse_apk_simulation(
-            "(1/2) Upgrading lib-test (3.19.1-r0 -> 3.19.1-r1)\n(2/2) Installing foo (1.0-r0)\n",
+            "(1/3) Upgrading musl (1.2.4-r1 -> 1.2.4-r2)\n(2/3) Installing libnew (2.0-r0)\n(3/3) Purging oldpkg (0.9-r0)\nOK: 10 MiB in 20 packages\n",
         );
-        assert_eq!(plan.upgrade[0].from, Some("3.19.1-r0".into()));
-        assert_eq!(plan.install[0].to, Some("1.0-r0".into()));
+        assert_eq!(plan.upgrade[0].from, Some("1.2.4-r1".into()));
+        assert_eq!(plan.install[0].to, Some("2.0-r0".into()));
         assert!("Operation aborted".contains("Operation aborted"));
     }
     #[test]
