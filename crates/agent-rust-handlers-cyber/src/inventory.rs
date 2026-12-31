@@ -1567,14 +1567,8 @@ mod tests {
 
     #[tokio::test]
     async fn cgroup_accounting_reads_cpu_and_memory_fixture_files() {
-        let directory = std::env::temp_dir().join(format!(
-            "mnscloud-inventory-cgroup-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        fs::create_dir_all(&directory)
-            .await
-            .expect("create fixture directory");
+        let fixture = tempfile::tempdir().expect("create fixture directory");
+        let directory = fixture.path();
         let cpu_path = directory.join("cpu.stat");
         let memory_path = directory.join("memory.peak");
         fs::write(&cpu_path, "usage_usec 410123\nuser_usec 9\n")
@@ -1591,9 +1585,6 @@ mod tests {
             .expect("read memory fixture");
         assert_eq!(cpu_usecs(Some(cpu)), Some(410123));
         assert_eq!(memory_peak(Some(memory)), Some(85000));
-        fs::remove_dir_all(directory)
-            .await
-            .expect("remove fixture directory");
     }
 
     #[tokio::test]
