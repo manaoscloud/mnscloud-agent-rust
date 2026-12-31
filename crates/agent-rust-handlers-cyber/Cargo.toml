@@ -1,0 +1,17 @@
+[package]
+name = "agent-rust-handlers-cyber"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-rust-core = { path = "../agent-rust-core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { version = "1", features = ["fs", "io-util", "process", "sync", "time"] }
+
+[lints]
+workspace = true

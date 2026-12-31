@@ -110,6 +110,13 @@ impl ProtocolClient {
     ) -> Result<serde_json::Value, ClientError> {
         self.post("/agent/heartbeat", body, Some(identity)).await
     }
+    pub async fn inventory(
+        &self,
+        body: &serde_json::Value,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post("/agent/inventory", body, Some(identity)).await
+    }
     pub async fn lease(&self, identity: &StoredIdentity) -> Result<JobLeaseResponse, ClientError> {
         self.post(
             "/agent/jobs/lease",

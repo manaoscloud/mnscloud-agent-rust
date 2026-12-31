@@ -5,6 +5,7 @@ members = [
     "crates/agent-rust-host",
     "crates/agent-rust-helper",
     "crates/agent-rust-handlers-base",
+    "crates/agent-rust-handlers-cyber",
     "crates/mnscloud-agent-rust",
     "crates/agent-rust-contract-tests",
 ]
