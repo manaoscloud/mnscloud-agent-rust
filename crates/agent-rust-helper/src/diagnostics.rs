@@ -3,7 +3,10 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -11,6 +14,7 @@ use std::{
 };
 
 use nix::unistd::User;
+use sha2::{Digest, Sha256};
 
 const SHELL_PATH: &str = "/usr/local/sbin/mns-diagnostics";
 const COLLECTOR_PATH: &str = "/usr/local/lib/mns-diagnostics/collector.py";
@@ -19,6 +23,16 @@ const KEEP_BACKUPS: usize = 5;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_COMMAND_OUTPUT: usize = 256 * 1024;
 const PYTHON: &str = "python3";
+const EXPECTED_COLLECTOR_SHA256: &str =
+    "9a1befee6682774e37079f2fee29ead0b2e0edbf893411ddfade82a55cedcbc5";
+const EXPECTED_DISPATCHER_SHA256: &str =
+    "c791d3d26739f8049a060d3e5970df65d2639ff31ccc1578ba228619bd798d0e";
+const EXPECTED_MANAGE_SHA256: &str =
+    "8a6757e584a081f19bdfd53a148e1593662ee365a190ea9cc361da8b6506c389";
+const EXPECTED_DB_ACCOUNT_SHA256: &str =
+    "014ce0e9bf977a7fe61544fa1a56d4f2033664c1147e38305db9591d098714b8";
+const EXPECTED_DIAGNOSTIC_CLIENT_PUB_SHA256: &str =
+    "83e746bf9b02a3d8da2e9cf24e84c9f5bc3e942598c190ccea74079f0f9e25e4";
 
 const VENDORED: [(&str, &[u8], u32); 5] = [
     (
@@ -141,19 +155,57 @@ fn converge_from(temp: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn expected_sha256(name: &str) -> Option<&'static str> {
+    match name {
+        "collector.py" => Some(EXPECTED_COLLECTOR_SHA256),
+        "dispatcher.sh" => Some(EXPECTED_DISPATCHER_SHA256),
+        "manage.py" => Some(EXPECTED_MANAGE_SHA256),
+        "db_account.py" => Some(EXPECTED_DB_ACCOUNT_SHA256),
+        "diagnostic-client.pub" => Some(EXPECTED_DIAGNOSTIC_CLIENT_PUB_SHA256),
+        _ => None,
+    }
+}
+
+/// Refuses to converge if an embedded file does not match its pinned digest.
+fn verify_embedded() -> io::Result<()> {
+    for (name, bytes, _) in VENDORED {
+        let digest = Sha256::digest(bytes);
+        let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        if expected_sha256(name) != Some(actual.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("embedded diagnostics file {name} does not match its pinned digest"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn materialize() -> io::Result<PathBuf> {
+    verify_embedded()?;
+    let parent = ["/run", "/var/tmp", "/tmp"]
+        .iter()
+        .find_map(|candidate| trusted_temp_parent(Path::new(candidate)))
+        .ok_or_else(|| io::Error::other("no trusted temporary directory parent"))?;
     for _ in 0..8 {
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             ".mns-diagnostics-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
         match fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => {
-                let _directory = OpenOptions::new()
+                let directory = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                     .open(&path)?;
+                let stat = rustix::fs::fstat(&directory)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                if stat.st_uid != 0 || stat.st_mode & 0o7777 != 0o700 {
+                    return Err(io::Error::other(
+                        "diagnostics temporary directory failed ownership or mode check",
+                    ));
+                }
                 for (name, bytes, mode) in VENDORED {
                     let file = path.join(name);
                     let mut output = OpenOptions::new()
@@ -175,6 +227,19 @@ fn materialize() -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "could not create a unique diagnostics temporary directory",
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_temp_parent(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != 0
+        || (metadata.permissions().mode() & 0o022 != 0
+            && metadata.permissions().mode() & 0o1000 == 0)
+    {
+        return None;
+    }
+    Some(path.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]
@@ -233,27 +298,35 @@ struct CommandResult {
 
 #[cfg(target_os = "linux")]
 fn run_command(program: &str, args: &[&str]) -> io::Result<CommandResult> {
-    let mut child = Command::new(program)
+    run_command_until(program, args, Instant::now() + COMMAND_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_until(program: &str, args: &[&str], deadline: Instant) -> io::Result<CommandResult> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    let pid = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let out_thread = thread::spawn(|| read_bounded(stdout));
     let err_thread = thread::spawn(|| read_bounded(stderr));
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            super::terminate_process_group(&mut child, pid);
+            let _ = out_thread.join();
+            let _ = err_thread.join();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "diagnostics command timed out",
@@ -261,6 +334,7 @@ fn run_command(program: &str, args: &[&str]) -> io::Result<CommandResult> {
         }
         thread::sleep(Duration::from_millis(20));
     };
+    super::kill_process_group(pid);
     let stdout = out_thread
         .join()
         .map_err(|_| io::Error::other("stdout reader panicked"))?;
@@ -342,6 +416,50 @@ mod tests {
         assert!(!db_account_ready(false, true, true));
         assert!(!db_account_ready(true, false, true));
         assert!(!db_account_ready(true, true, false));
+    }
+
+    #[test]
+    fn embedded_diagnostics_match_expected_sha256_digests() {
+        let expected = [
+            ("collector.py", EXPECTED_COLLECTOR_SHA256),
+            ("dispatcher.sh", EXPECTED_DISPATCHER_SHA256),
+            ("manage.py", EXPECTED_MANAGE_SHA256),
+            ("db_account.py", EXPECTED_DB_ACCOUNT_SHA256),
+            (
+                "diagnostic-client.pub",
+                EXPECTED_DIAGNOSTIC_CLIENT_PUB_SHA256,
+            ),
+        ];
+        for ((name, bytes, _), (expected_name, expected_digest)) in VENDORED.iter().zip(expected) {
+            assert_eq!(*name, expected_name);
+            let digest = format!("{:x}", Sha256::digest(bytes));
+            assert_eq!(digest, expected_digest, "digest mismatch for {name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trusted_temp_parent_rejects_untrusted_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidate = temp.path().join("candidate");
+        fs::create_dir(&candidate).unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_temp_parent(&candidate).is_none());
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o1777)).unwrap();
+        if candidate.metadata().unwrap().uid() == 0 {
+            assert!(trusted_temp_parent(&candidate).is_some());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_timeout_kills_process_group_before_joining_readers() {
+        let result = run_command_until(
+            "sh",
+            &["-c", "sleep 30 & wait"],
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[cfg(target_os = "linux")]

@@ -6,6 +6,12 @@ vendor/mns-diagnostics/SOURCE records the source commit and SHA-256 for every fi
 are embedded in the signed Rust Agent binary, so an install and every successful self-update use
 the same reviewed bytes.
 
+Each digest is checked in three places: the vendored file's `SOURCE` manifest, the hard-coded
+expected constants beside the Rust `include_bytes!` declarations, and the embedded-bytes unit test.
+The local gate compares `SOURCE` with those constants as well. A re-sync must come from a
+`mnscloud-agent` commit named in `SOURCE`, and the resulting Rust constants and manifest must be
+updated together for the change to be review-visible.
+
 Do not edit the vendored files here. Change the canonical files in mnscloud-agent, then run:
 
     scripts/sync-diagnostics.sh /path/to/mnscloud-agent

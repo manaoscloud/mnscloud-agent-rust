@@ -33,7 +33,32 @@ cargo fmt --all
 cargo fmt --all --check
 printf 'GATE STEP OK: fmt\n'
 printf 'GATE STEP OK: fmt-check\n'
-(cd vendor/mns-diagnostics && sha256sum --check --strict SOURCE)
+(
+  cd vendor/mns-diagnostics
+  sha256sum --check --strict SOURCE
+  check_digest() {
+    local file=$1 constant=$2 expected actual
+    expected=$(awk -v constant="$constant" '
+      $0 ~ "^const " constant ":" { in_constant = 1 }
+      in_constant && /"[0-9a-f]+"/ {
+        match($0, /"[0-9a-f]+"/)
+        print substr($0, RSTART + 1, RLENGTH - 2)
+        exit
+      }
+      in_constant && /;/ { exit }
+    ' ../../crates/agent-rust-helper/src/diagnostics.rs)
+    actual=$(awk -v file="$file" '$2 == file { print $1; exit }' SOURCE)
+    [[ -n "$expected" && "$actual" == "$expected" ]] || {
+      echo "digest constant mismatch for $file" >&2
+      exit 1
+    }
+  }
+  check_digest collector.py EXPECTED_COLLECTOR_SHA256
+  check_digest dispatcher.sh EXPECTED_DISPATCHER_SHA256
+  check_digest manage.py EXPECTED_MANAGE_SHA256
+  check_digest db_account.py EXPECTED_DB_ACCOUNT_SHA256
+  check_digest diagnostic-client.pub EXPECTED_DIAGNOSTIC_CLIENT_PUB_SHA256
+)
 printf 'GATE STEP OK: diagnostics-vendor-hashes\n'
 if [[ -f Cargo.lock ]]; then cargo update --workspace; else cargo generate-lockfile; fi
 printf 'GATE STEP OK: lockfile\n'

@@ -17,3 +17,15 @@ done
   printf '# mnscloud-agent commit: %s\n' "$commit"
   (cd "$root/vendor/mns-diagnostics" && sha256sum "${files[@]}")
 } > "$root/vendor/mns-diagnostics/SOURCE"
+echo 'Update these checked-in Rust constants in crates/agent-rust-helper/src/diagnostics.rs:'
+for file in "${files[@]}"; do
+  digest=$(awk -v file="$file" '$2 == file { print $1; exit }' "$root/vendor/mns-diagnostics/SOURCE")
+  case "$file" in
+    collector.py) constant=COLLECTOR ;;
+    dispatcher.sh) constant=DISPATCHER ;;
+    manage.py) constant=MANAGE ;;
+    db_account.py) constant=DB_ACCOUNT ;;
+    diagnostic-client.pub) constant=DIAGNOSTIC_CLIENT_PUB ;;
+  esac
+  printf 'const EXPECTED_%s_SHA256: &str = "%s";\n' "$constant" "$digest"
+done
