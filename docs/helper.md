@@ -74,6 +74,16 @@ process group, and concurrent stdout/stderr drains. Each stream retains at most 
 512 KiB aggregate output budget below the 1 MiB response frame limit. Package children receive a
 minimal fixed environment with `DEBIAN_FRONTEND=noninteractive`.
 
+Cyber patch operations are represented by `CyberSecurity{action, backend, scope, packages,
+timeoutSeconds}`. The fixed action set is `upgrade`, `simulate`, `audit`, `configure_recover`,
+`versions`, `free_disk`, and `schedule_reboot`; there is no shell or caller-supplied executable.
+Package names are checked against the strict Linux package-name allowlist. Debian uses the fixed
+apt/dpkg vectors with noninteractive configuration and no binary cache for simulation; RPM uses
+dnf, falling back to yum for CentOS 7; Alpine uses apk. `schedule_reboot` is always the fixed
+`shutdown -r +2 MNSCloud: reboot after security updates` command. These operations use the same
+bounded runner, cleared environment, output tail cap, deadline, and process-group kill as the
+existing helper package lane.
+
 Filesystem lifecycle operations are confined to the `files` root in the helper itself, so direct
 socket requests cannot inspect or delete under the recording roots. Delete uses a same-parent hidden
 quarantine name: after hashing and checking the target, the helper atomically renames the entry,

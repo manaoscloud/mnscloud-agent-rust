@@ -13,7 +13,7 @@ use agent_rust_handlers_base::{
     LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
-use agent_rust_handlers_cyber::inventory;
+use agent_rust_handlers_cyber::{inventory, patch};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -537,6 +537,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     let Some(identity) = stored else {
         return Err("no identity and no enrollment token configured".into());
     };
+    let (inventory_refresh_tx, inventory_refresh_rx) = tokio::sync::mpsc::channel(2);
     let mut registry = HandlerRegistry::new();
     registry.register(Arc::new(LinuxStatusHandler::new(AGENT_VERSION)));
     registry.register(Arc::new(LinuxServiceManageHandler::new(
@@ -547,6 +548,21 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         agent_rust_helper::DEFAULT_SOCKET,
         Duration::from_secs(1800),
     )));
+    if cfg!(target_os = "linux") && !config.shadow_mode && patch::linux_package_manager().is_some()
+    {
+        registry.register(Arc::new(patch::CyberSecurityHandler::new(
+            agent_rust_helper::DEFAULT_SOCKET,
+            inventory_refresh_tx,
+        )));
+        registry.register(Arc::new(patch::CapabilityDeclaration {
+            id: "cyber.security.patch.simulate",
+            capability: patch::SIMULATE_CAPABILITY,
+        }));
+        registry.register(Arc::new(patch::CapabilityDeclaration {
+            id: "cyber.security.patch.reboot",
+            capability: patch::REBOOT_CAPABILITY,
+        }));
+    }
     if filesystem_transfer_runtime_available() {
         registry.register(Arc::new(FilesystemTransferHandler::new(
             &config,
@@ -599,6 +615,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             identity.clone(),
             inventory_cache.clone(),
             inventory_rx,
+            inventory_refresh_rx,
         ));
     }
     let mut last_journal_fetch = std::time::Instant::now() - Duration::from_secs(60);
@@ -1173,7 +1190,7 @@ async fn run_job(
         HandlerJob {
             job_uuid: job.job_uuid.clone(),
             lease_token: job.lease_token.clone(),
-            action: job.action.clone(),
+            action: job.action.clone().or(job.command.clone()),
             payload,
             product: job.product.clone(),
             target_ref: job.target_ref.clone(),
@@ -1208,6 +1225,8 @@ async fn run_job(
     }
     match outcome {
         Ok(value) => {
+            let reboot_scheduled = job.job_type == "cyber.security"
+                && value.get("rebootScheduled").and_then(Value::as_bool) == Some(true);
             if job.job_type == "linux.package.install" {
                 let _ = inventory_tx
                     .send(serde_json::json!({"__refreshNow": true}))
@@ -1234,6 +1253,21 @@ async fn run_job(
                     identity,
                 )
                 .await?;
+            if reboot_scheduled {
+                let helper = agent_rust_core::helper_client::HelperClient::new(
+                    agent_rust_helper::DEFAULT_SOCKET,
+                    Duration::from_secs(60),
+                );
+                let _ = helper
+                    .call(agent_rust_helper::Operation::CyberSecurity {
+                        action: agent_rust_helper::CyberSecurityAction::ScheduleReboot,
+                        backend: "dpkg".into(),
+                        scope: agent_rust_helper::CyberSecurityScope::All,
+                        packages: Vec::new(),
+                        timeout_seconds: 60,
+                    })
+                    .await;
+            }
         }
         Err(error) => {
             if job.job_type == "dns.probe" && error.to_string() == "invalid probe target" {
@@ -1260,6 +1294,7 @@ async fn run_job(
                 return Ok(stopping);
             }
             let filesystem_failure = job.job_type == "filesystem.transfer" && !stopping;
+            let cyber_failure = job.job_type == "cyber.security";
             client
                 .fail(
                     &FailRequest {
@@ -1271,6 +1306,12 @@ async fn run_job(
                                 SHUTDOWN_JOB_ERROR
                             } else if filesystem_failure {
                                 "FILESYSTEM_TRANSFER_FAILED"
+                            } else if cyber_failure
+                                && matches!(&error, HandlerError::InvalidRequest(_))
+                            {
+                                "CYBER_PATCH_INVALID_REQUEST"
+                            } else if cyber_failure {
+                                "CYBER_COMMAND_FAILED"
                             } else {
                                 JOB_FAILED_ERROR
                             }
@@ -1279,7 +1320,7 @@ async fn run_job(
                         message: Some(if filesystem_failure {
                             "The bounded filesystem transfer did not complete.".into()
                         } else {
-                            error.to_string()
+                            error.to_string().chars().take(500).collect()
                         }),
                         result: None,
                     },

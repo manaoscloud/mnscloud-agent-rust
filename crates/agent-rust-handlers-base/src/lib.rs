@@ -251,6 +251,8 @@ pub trait CapabilityHandler: Send + Sync {
 pub enum HandlerError {
     #[error("{0}")]
     Message(String),
+    #[error("{0}")]
+    InvalidRequest(String),
     #[error("handler interrupted")]
     Interrupted,
 }

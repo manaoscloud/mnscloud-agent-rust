@@ -291,6 +291,18 @@ mod tests {
                 ),
                 serde_json::json!({"jobType":"dns.monitor","leaseToken":"lease","results":[{"targetUUID":"target"}],"egress":{"ipv4":"198.51.100.1"}}),
             ),
+            (
+                "cyber.security patch",
+                body(
+                    "cyber.security",
+                    Some("lease"),
+                    Some(
+                        serde_json::json!({"patch":true,"runUUID":"0b6c2c8e-1d4e-4c8f-9a51-6f1a2b3c4d5e","outcome":"success"}),
+                    ),
+                    None,
+                ),
+                serde_json::json!({"jobType":"cyber.security","leaseToken":"lease","result":{"patch":true,"runUUID":"0b6c2c8e-1d4e-4c8f-9a51-6f1a2b3c4d5e","outcome":"success"}}),
+            ),
         ];
         for (name, actual, expected) in cases {
             assert_eq!(actual, expected, "{name}");

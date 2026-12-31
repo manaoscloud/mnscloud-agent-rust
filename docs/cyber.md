@@ -23,3 +23,23 @@ background task, initially after a random delay of up to ten minutes, then every
 one hour of jitter. Changes to the dpkg/rpm/apk database trigger a settled, minimum-spaced refresh.
 Uploads to `POST /api/v1/agent/inventory` are at least five minutes apart. Shadow mode omits the
 capability entirely and never collects or uploads inventory.
+
+## Patch apply, simulation and reboot
+
+On Linux, when `apt-get`/`dpkg-query`, `rpm` plus `dnf` or `yum`, or `apk` is present, and the
+Agent is not in shadow mode, the heartbeat advertises `cyber.security.patch.v1`,
+`cyber.security.patch.simulate.v1`, and `cyber.security.patch.reboot.v1`. The leased
+`cyber.security.patch.apply` and `cyber.security.patch.simulate` commands use the Deno payload
+contract: UUIDs, package names, KBs, scope, reboot policy, and bounded timeout are validated before
+any host command runs. KBs are ignored on Linux.
+
+Apply performs the fixed package-manager update, checks free KiB on `/var` and `/`, repairs a
+half-configured dpkg database when necessary, compares installed versions, refreshes the inventory,
+and returns the typed `PatchResult`. Simulation is read-only (`apt-get -s`, `dnf`/`yum --assumeno -C`,
+or `apk upgrade -s`) and returns parsed upgrade/install/remove plans. Output is tail-bounded. A
+reboot is scheduled with the fixed `shutdown -r +2` operation only for `never`, `if_required`, or
+`always` policy as appropriate; completion is sent before scheduling it.
+
+The unprivileged Agent never executes a package manager. Upgrade, audit/recovery, simulation, disk
+measurement, and delayed reboot requests cross the root helper as typed operations with fixed argv,
+cleared environments, deadlines, bounded output, and process-group termination on timeout.
