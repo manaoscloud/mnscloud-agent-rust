@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.status-result.schema.json",
+  "title": "linux.status result",
+  "$comment": "Read-only result from the Rust host snapshot/metrics collectors. Linux Deno heartbeat names are retained where they overlap.",
+  "type": "object",
+  "required": ["hostname", "os", "kernel", "libc", "uptimeSeconds", "load", "memoryTotalBytes", "memoryAvailableBytes", "filesystems", "version", "implementation"],
+  "properties": {
+    "hostname": {"type": "string"}, "os": {"const": "linux"},
+    "osId": {"type": ["string", "null"]}, "osVersionId": {"type": ["string", "null"]},
+    "kernel": {"type": ["string", "null"]}, "libc": {"type": "string", "enum": ["glibc", "musl", "unknown"]},
+    "libcVersion": {"type": ["string", "null"]}, "uptimeSeconds": {"type": "integer", "minimum": 0},
+    "load": {"type": "object", "required": ["one", "five", "fifteen"], "properties": {"one": {"type": "number", "minimum": 0}, "five": {"type": "number", "minimum": 0}, "fifteen": {"type": "number", "minimum": 0}}, "additionalProperties": false},
+    "memoryTotalBytes": {"type": "integer", "minimum": 0}, "memoryAvailableBytes": {"type": "integer", "minimum": 0},
+    "filesystems": {"type": "array", "maxItems": 64, "items": {"type": "object", "required": ["name", "totalBytes", "availableBytes", "usagePercent"], "properties": {"name": {"type": "string"}, "totalBytes": {"type": "integer", "minimum": 0}, "availableBytes": {"type": "integer", "minimum": 0}, "usagePercent": {"type": "number", "minimum": 0, "maximum": 100}}, "additionalProperties": false}},
+    "version": {"type": "string"}, "implementation": {"const": "rust"}
+  },
+  "additionalProperties": false
+}

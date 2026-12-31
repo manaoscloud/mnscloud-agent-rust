@@ -1,6 +1,83 @@
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+pub struct LinuxStatusHandler {
+    version: &'static str,
+}
+
+impl LinuxStatusHandler {
+    pub const fn new(version: &'static str) -> Self {
+        Self { version }
+    }
+}
+
+impl CapabilityHandler for LinuxStatusHandler {
+    fn id(&self) -> &'static str {
+        "linux.status"
+    }
+
+    fn execute(&self, job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
+        let version = self.version;
+        Box::pin(async move {
+            if !job.payload.is_object() {
+                return Err(HandlerError::Message(
+                    "linux.status payload must be an object".into(),
+                ));
+            }
+            linux_status_result(version)
+        })
+    }
+}
+
+fn linux_status_result(version: &str) -> Result<Value, HandlerError> {
+    let metrics = agent_rust_host::collect();
+    let uptime_seconds = metrics
+        .resources
+        .iter()
+        .find(|resource| resource.kind == "system" && resource.name == "host")
+        .and_then(|resource| resource.values.get("uptime_seconds"))
+        .copied()
+        .unwrap_or(0.0) as u64;
+    let filesystems = metrics
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == "filesystem")
+        .map(|resource| {
+            serde_json::json!({
+                "name": resource.name,
+                "totalBytes": resource.values.get("total_bytes").copied().unwrap_or(0.0) as u64,
+                "availableBytes": resource.values.get("available_bytes").copied().unwrap_or(0.0) as u64,
+                "usagePercent": resource.values.get("usage_percent").copied().unwrap_or(0.0),
+            })
+        })
+        .collect::<Vec<_>>();
+    let load = agent_rust_host::load_average();
+    let os = agent_rust_host::os_release().ok();
+    let (libc, libc_version) = agent_rust_host::detect_libc();
+    let libc = match libc {
+        agent_rust_host::LibcKind::Glibc => "glibc",
+        agent_rust_host::LibcKind::Musl => "musl",
+        agent_rust_host::LibcKind::Unknown => "unknown",
+    };
+
+    Ok(serde_json::json!({
+        "hostname": agent_rust_host::hostname(),
+        "os": "linux",
+        "osId": os.as_ref().and_then(|value| value.id.clone()),
+        "osVersionId": os.as_ref().and_then(|value| value.version_id.clone()),
+        "kernel": agent_rust_host::kernel_release().ok(),
+        "libc": libc,
+        "libcVersion": libc_version,
+        "uptimeSeconds": uptime_seconds,
+        "load": {"one": load[0], "five": load[1], "fifteen": load[2]},
+        "memoryTotalBytes": metrics.memory_total_bytes,
+        "memoryAvailableBytes": metrics.memory_available_bytes,
+        "filesystems": filesystems,
+        "version": version,
+        "implementation": "rust",
+    }))
+}
+
 /// Generic handler failure code of the Deno Agent (main.ts patch lane and job runner).
 pub const JOB_FAILED_ERROR: &str = "AGENT_JOB_FAILED";
 /// New in the Rust Agent: the Deno Agent has no graceful-stop failure; the API stores error codes as text.
@@ -68,6 +145,22 @@ pub fn full_jitter_backoff(attempt: u32, random_unit: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_status_result_has_the_typed_observation_shape() {
+        let result = linux_status_result("test-version").expect("status result");
+        assert_eq!(result["os"], "linux");
+        assert_eq!(result["implementation"], "rust");
+        assert_eq!(result["version"], "test-version");
+        assert!(result["filesystems"].is_array());
+        assert!(result["load"].is_object());
+    }
+
+    #[test]
+    fn linux_status_is_registered_by_job_type() {
+        assert_eq!(LinuxStatusHandler::new("v").id(), "linux.status");
+    }
+
     #[test]
     fn jitter_is_bounded_and_exponential() {
         assert_eq!(full_jitter_backoff(0, 0.999), Duration::from_secs(1));

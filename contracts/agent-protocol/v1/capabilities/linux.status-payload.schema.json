@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.status-payload.schema.json",
+  "title": "linux.status payload",
+  "$comment": "Read-only local host status. The payload is intentionally empty; collection uses fixed local sources only.",
+  "type": "object",
+  "additionalProperties": false
+}

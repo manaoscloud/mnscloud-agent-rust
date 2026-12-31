@@ -41,6 +41,7 @@ dependencies = [
 name = "agent-rust-handlers-base"
 version = "0.1.0"
 dependencies = [
+ "agent-rust-host",
  "serde_json",
  "thiserror",
 ]
