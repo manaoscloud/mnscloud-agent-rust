@@ -2,6 +2,9 @@ use agent_rust_helper::{Operation, PackageAction, ResultValue, ServiceAction};
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+pub mod filesystem_transfer;
+pub use filesystem_transfer::FilesystemTransferHandler;
+
 pub struct LinuxServiceManageHandler {
     helper: agent_rust_core::helper_client::HelperClient,
 }
@@ -205,6 +208,7 @@ pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>
 pub struct HandlerJob {
     pub job_uuid: String,
     pub lease_token: Option<String>,
+    pub action: Option<String>,
     pub payload: Value,
     pub product: Option<String>,
     pub target_ref: Option<String>,
