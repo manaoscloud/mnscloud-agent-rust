@@ -7,8 +7,9 @@ use agent_rust_core::{
 };
 use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
-    FilesystemTransferHandler, HandlerError, HandlerJob, HandlerRegistry,
-    LinuxPackageInstallHandler, LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter,
+    DnsMonitorHandler, DnsProbeHandler, DnsUpdateDeclaration, FilesystemTransferHandler,
+    HandlerError, HandlerJob, HandlerRegistry, LinuxPackageInstallHandler,
+    LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter, RealDnsNetwork,
     JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
@@ -27,6 +28,14 @@ const FILESYSTEM_ROOTS: [&str; 3] = [
     "/var/lib/freeswitch/recordings",
     "/var/spool/asterisk/monitor",
 ];
+const DNS_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-dns/scripts/update-dns.sh";
+
+fn dns_update_available() -> bool {
+    let Ok(metadata) = fs::symlink_metadata(DNS_UPDATE_SCRIPT) else {
+        return false;
+    };
+    metadata.file_type().is_file() && metadata.permissions().mode() & 0o111 != 0
+}
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -526,6 +535,12 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             agent_rust_helper::DEFAULT_SOCKET,
         )?));
     }
+    let dns_network = Arc::new(RealDnsNetwork::new()?);
+    registry.register(Arc::new(DnsProbeHandler::new(dns_network.clone())));
+    registry.register(Arc::new(DnsMonitorHandler::new(dns_network)));
+    if dns_update_available() {
+        registry.register(Arc::new(DnsUpdateDeclaration));
+    }
     registry.register(Arc::new(SelfUpdateHandler {
         state_dir: config.state_dir.clone(),
         releases_root: config.releases_root.clone(),
@@ -835,6 +850,60 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
         let identity = self.identity.clone();
         let helper = self.helper.clone();
         Box::pin(async move {
+            let product = job
+                .product
+                .clone()
+                .or_else(|| {
+                    job.payload
+                        .get("product")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "mnscloud-agent-rust".into());
+            if product == "mnscloud-dns" {
+                let target_ref = job
+                    .target_ref
+                    .clone()
+                    .or_else(|| {
+                        job.payload
+                            .get("targetRef")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let response = helper
+                    .call_with_timeout(
+                        agent_rust_helper::Operation::DnsProductUpdate { target_ref },
+                        agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(|error| HandlerError::Message(error.to_string()))?;
+                return match response.result {
+                    Some(agent_rust_helper::ResultValue::ProductUpdate(step)) if step.code == 0 => {
+                        Ok(serde_json::json!({
+                            "product": "mnscloud-dns",
+                            "targetRef": job.target_ref.clone().or_else(|| job.payload.get("targetRef").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default(),
+                            "targetVersion": job.target_version.clone().or_else(|| job.payload.get("targetVersion").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default(),
+                            "targetBuildRef": job.target_build_ref,
+                            "installedRuntime": null,
+                            "scheduled": false,
+                            "diskCheck": null,
+                            "housekeeping": null,
+                            "stdout": step.stdout,
+                            "stderr": step.stderr
+                        }))
+                    }
+                    Some(agent_rust_helper::ResultValue::ProductUpdate(step)) => {
+                        Err(HandlerError::Message(format!(
+                            "mnscloud-dns updater exited with code {}.\nstdout:\n{}\nstderr:\n{}",
+                            step.code, step.stdout, step.stderr
+                        )))
+                    }
+                    _ => Err(HandlerError::Message(
+                        "helper returned an unexpected DNS update result".to_string(),
+                    )),
+                };
+            }
             if state.join("pending-update.json").is_file() {
                 return Err(HandlerError::Message(
                     "runtime update already in progress; pending-update.json is retained".into(),
@@ -851,16 +920,6 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                     ));
                 }
             }
-            let product = job
-                .product
-                .clone()
-                .or_else(|| {
-                    job.payload
-                        .get("product")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "mnscloud-agent-rust".into());
             let target_ref = job
                 .target_ref
                 .clone()
@@ -1042,6 +1101,23 @@ async fn run_job(
                 .await?;
         }
         Err(error) => {
+            if job.job_type == "dns.probe" && error.to_string() == "invalid probe target" {
+                client
+                    .complete(
+                        &CompleteRequest {
+                            job_uuid: job.job_uuid,
+                            job_type: job.job_type,
+                            lease_token: job.lease_token,
+                            result: Some(
+                                serde_json::json!({"errorCode":"DNS_PROBE_INVALID_TARGET"}),
+                            ),
+                            message: None,
+                        },
+                        identity,
+                    )
+                    .await?;
+                return Ok(stopping);
+            }
             let filesystem_failure = job.job_type == "filesystem.transfer" && !stopping;
             client
                 .fail(

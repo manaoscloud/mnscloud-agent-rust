@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["product","targetRef"],"properties":{"product":{"const":"mnscloud-dns"},"targetRef":{"type":"string","pattern":"^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$","maxLength":128}},"additionalProperties":true}

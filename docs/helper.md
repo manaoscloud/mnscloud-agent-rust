@@ -85,6 +85,12 @@ against it at all.
 
 ## Residual risks
 
+The DNS product updater has a dedicated one-hour deadline to match the Deno runtime. Its script is
+opened with `O_NOFOLLOW`, validated by file descriptor, and executed through `/proc/self/fd/<n>`;
+all parent directories are opened without following symlinks and must be root-owned and not
+group/other-writable. If `/proc` is unavailable or has an unusual mount policy, execution fails
+closed rather than falling back to the pathname.
+
 Blocking reads on regular local files inside `spawn_blocking` cannot be cancelled. Inputs are
 opened with `O_NONBLOCK|O_NOFOLLOW`, checked as regular files, and size-capped; the remaining
 residual risk is a hung local filesystem.
