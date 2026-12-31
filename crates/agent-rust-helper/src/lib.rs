@@ -33,6 +33,8 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+pub mod diagnostics;
+
 pub const DEFAULT_SOCKET: &str = "/run/mnscloud-agent-rust/helper.sock";
 pub const DEFAULT_ROOT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-helper";
 pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
@@ -672,13 +674,16 @@ async fn execute(
             Operation::ActivateRelease { version } => {
                 let links = activation_links(&config);
                 match activate_release(&version, &config) {
-                    Ok(()) => match arm_watchdog(&config, &version) {
-                        Ok(()) => Response::ok(ResultValue::Activated(version)),
-                        Err((code, message)) => {
-                            let _ = restore_activation(&config, &links);
-                            Response::error(code, message)
+                    Ok(()) => {
+                        diagnostics::converge();
+                        match arm_watchdog(&config, &version) {
+                            Ok(()) => Response::ok(ResultValue::Activated(version)),
+                            Err((code, message)) => {
+                                let _ = restore_activation(&config, &links);
+                                Response::error(code, message)
+                            }
                         }
-                    },
+                    }
                     Err((c, m)) => Response::error(c, m),
                 }
             }
@@ -2294,11 +2299,9 @@ fn run_bounded_until(
             return Err((ErrorCode::Timeout, "command timed out".into()));
         }
         if status.is_none() {
-            match child.try_wait() {
+            match reap_leader_after_group_kill(&mut child, pid) {
                 Ok(Some(child_status)) => {
                     status = Some(child_status);
-                    // Descendants must not survive the leader, even when it exits normally.
-                    kill_process_group(pid);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -2420,6 +2423,26 @@ fn run_bounded_until(
 
 fn set_nonblocking(reader: &impl std::os::fd::AsFd) -> nix::Result<()> {
     fcntl(reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map(|_| ())
+}
+
+/// Checks whether the group leader exited without reaping it (`WNOWAIT`), so its PID, which is
+/// also the process group id, stays reserved while the whole group is killed. Only then is the
+/// leader reaped. Descendants must not survive the leader, even when it exits normally, and a
+/// reused PID can never be signalled by mistake.
+pub(crate) fn reap_leader_after_group_kill(
+    child: &mut std::process::Child,
+    pid: u32,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(Pid::from_raw(pid as i32)), flags) {
+        Ok(WaitStatus::StillAlive) => Ok(None),
+        Ok(_) => {
+            kill_process_group(pid);
+            child.wait().map(Some)
+        }
+        Err(error) => Err(io::Error::from(error)),
+    }
 }
 
 fn kill_process_group(pid: u32) {
