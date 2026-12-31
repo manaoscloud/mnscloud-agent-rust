@@ -25,6 +25,7 @@ R0 because the repository's required security workflow is the authoritative cros
 See [docs/release-verification.md](docs/release-verification.md) for host-side release verification.
 See [docs/configuration.md](docs/configuration.md) and [docs/protocol-client.md](docs/protocol-client.md)
 for the R1a configuration and protocol notes.
+See [docs/cyber.md](docs/cyber.md) for the Cyber Security inventory capability and its limits.
 
 ## Operator commands
 

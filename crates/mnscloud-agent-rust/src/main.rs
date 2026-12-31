@@ -13,6 +13,7 @@ use agent_rust_handlers_base::{
     LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
+use agent_rust_handlers_cyber::inventory;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -590,17 +591,36 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     } else {
         None
     };
+    let inventory_cache = config.state_dir.join("security-inventory.json");
+    let (inventory_tx, inventory_rx) = tokio::sync::mpsc::channel(4);
+    if !config.shadow_mode {
+        tokio::spawn(inventory::run_worker(
+            client.clone(),
+            identity.clone(),
+            inventory_cache.clone(),
+            inventory_rx,
+        ));
+    }
     let mut last_journal_fetch = std::time::Instant::now() - Duration::from_secs(60);
     // API failures never stop the process: they are retried with full-jitter backoff (1 s to 60 s).
     let mut failures = 0;
     let heartbeat_path = config.state_dir.join("last-heartbeat");
     loop {
-        let request = heartbeat_request(&registry);
-        if let Err(e) = client.heartbeat(&request, &identity).await {
-            if backoff_or_shutdown(&mut failures, "heartbeat", &e).await {
-                return Ok(());
+        let security_inventory = (!config.shadow_mode)
+            .then(|| serde_json::to_value(inventory::heartbeat_field(&inventory_cache)).ok())
+            .flatten();
+        let request = heartbeat_request(&registry, security_inventory);
+        let heartbeat_response = match client.heartbeat(&request, &identity).await {
+            Ok(response) => response,
+            Err(e) => {
+                if backoff_or_shutdown(&mut failures, "heartbeat", &e).await {
+                    return Ok(());
+                }
+                continue;
             }
-            continue;
+        };
+        if !config.shadow_mode {
+            let _ = inventory_tx.send(heartbeat_response).await;
         }
         if fs::write(&heartbeat_path, format!("{}\n", unix_timestamp())).is_ok() {
             let _ = fs::set_permissions(&heartbeat_path, fs::Permissions::from_mode(0o600));
@@ -652,7 +672,20 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                             );
                         }
                         let api_acknowledged = if !marker.job_uuid.is_empty() {
-                            let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
+                            let result = serde_json::json!({
+                                "product": "mnscloud-agent-rust",
+                                "targetRef": marker
+                                    .target_ref
+                                    .unwrap_or_else(|| format!("v{}", marker.version)),
+                                "targetVersion": marker.version,
+                                "targetBuildRef": marker.target_build_ref,
+                                "installedRuntime": null,
+                                "scheduled": true,
+                                "diskCheck": null,
+                                "housekeeping": null,
+                                "stdout": "",
+                                "stderr": "",
+                            });
                             client
                                 .complete(
                                     &CompleteRequest {
@@ -780,7 +813,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         };
         failures = 0;
         for job in lease.data.jobs {
-            match run_job(&client, &identity, &registry, job).await {
+            match run_job(&client, &identity, &registry, job, &inventory_tx).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(e) => eprintln!("job handling failed: {e}"),
@@ -1030,9 +1063,18 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
             )
             .await
             .map_err(HandlerError::Message)?;
-            Ok(
-                serde_json::json!({"product":"mnscloud-agent-rust","targetRef":target_ref,"targetVersion":version,"targetBuildRef":job.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""}),
-            )
+            Ok(serde_json::json!({
+                "product": "mnscloud-agent-rust",
+                "targetRef": target_ref,
+                "targetVersion": version,
+                "targetBuildRef": job.target_build_ref,
+                "installedRuntime": null,
+                "scheduled": true,
+                "diskCheck": null,
+                "housekeeping": null,
+                "stdout": "",
+                "stderr": "",
+            }))
         })
     }
 }
@@ -1087,6 +1129,7 @@ async fn run_job(
     identity: &StoredIdentity,
     registry: &HandlerRegistry,
     job: agent_rust_core::LeasedJob,
+    inventory_tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let Some(handler) = registry.find(&job.job_type) else {
         client
@@ -1165,6 +1208,11 @@ async fn run_job(
     }
     match outcome {
         Ok(value) => {
+            if job.job_type == "linux.package.install" {
+                let _ = inventory_tx
+                    .send(serde_json::json!({"__refreshNow": true}))
+                    .await;
+            }
             let (result, extra) = if job.job_type == "dns.monitor" {
                 match value {
                     Value::Object(object) => (None, Some(object)),
@@ -1242,7 +1290,10 @@ async fn run_job(
     }
     Ok(stopping)
 }
-fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
+fn heartbeat_request(
+    registry: &HandlerRegistry,
+    security_inventory: Option<Value>,
+) -> HeartbeatRequest {
     let host = agent_rust_host::collect();
     let snapshot = serde_json::to_value(&host.host_snapshot).ok();
     HeartbeatRequest {
@@ -1289,6 +1340,7 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
             }),
         host_metrics: serde_json::to_value(host).ok(),
         host_snapshot: snapshot,
+        security_inventory,
         ..Default::default()
     }
 }
