@@ -19,7 +19,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::{AsFd, OwnedFd},
     os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -50,6 +50,7 @@ pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
     "crowdsec.service",
     "crowdsec-firewall-bouncer.service",
 ];
+pub const DNS_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-dns/scripts/update-dns.sh";
 
 const AGENT_STATUS_UNITS: &[&str] = &[
     "mnscloud-agent-rust.service",
@@ -108,6 +109,9 @@ pub enum Operation {
         offset: u64,
         length: u64,
         expected_sha256: Option<String>,
+    },
+    DnsProductUpdate {
+        target_ref: String,
     },
 }
 
@@ -212,6 +216,7 @@ pub enum ResultValue {
     Service(ServiceResult),
     Packages(PackageResult),
     Filesystem(FilesystemResult),
+    ProductUpdate(CommandStep),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -367,6 +372,11 @@ fn bounded_response(response: &Response) -> Response {
                 if let Some(hash) = &mut result.sha256 {
                     truncate_json_string(hash);
                 }
+            }
+            ResultValue::ProductUpdate(step) => {
+                truncate_json_string(&mut step.label);
+                truncate_json_string(&mut step.stdout);
+                truncate_json_string(&mut step.stderr);
             }
         }
     }
@@ -635,6 +645,7 @@ async fn execute(
             action: FilesystemAction::Delete,
             ..
         } => Some(service_lock.clone()),
+        Operation::DnsProductUpdate { .. } => Some(service_lock.clone()),
         _ => None,
     };
     let guard = if let Some(lock) = operation_lock {
@@ -738,6 +749,12 @@ async fn execute(
                 Ok(v) => Response::ok(ResultValue::Filesystem(v)),
                 Err((c, m)) => Response::error(c, m),
             },
+            Operation::DnsProductUpdate { target_ref } => {
+                match dns_product_update(&config, &target_ref, operation_deadline) {
+                    Ok(v) => Response::ok(ResultValue::ProductUpdate(v)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
         }
     })
     .await
@@ -1814,6 +1831,44 @@ fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String
         .success()
         .then_some(())
         .ok_or_else(|| format!("systemctl exited {}", output.status))
+}
+
+fn dns_product_update(
+    config: &HelperConfig,
+    target_ref: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if target_ref.len() > 128
+        || !target_ref.starts_with('v')
+        || semver::Version::parse(&target_ref[1..]).is_err()
+    {
+        return Err((ErrorCode::InvalidRequest, "invalid DNS update ref".into()));
+    }
+    let path = Path::new(DNS_UPDATE_SCRIPT);
+    let metadata = fs::symlink_metadata(path).map_err(|_| {
+        (
+            ErrorCode::NotFound,
+            "DNS update script is unavailable".into(),
+        )
+    })?;
+    let mode = metadata.permissions().mode();
+    if !metadata.file_type().is_file()
+        || metadata.uid() != 0
+        || mode & 0o022 != 0
+        || mode & 0o111 == 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "DNS update script has unsafe ownership or mode".into(),
+        ));
+    }
+    let output = run_bounded_until(config, path, &["--ref", target_ref], deadline, false)?;
+    Ok(CommandStep {
+        label: "dns update".into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
 }
 fn unit_status(config: &HelperConfig, unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
     if !AGENT_STATUS_UNITS.contains(&unit) {

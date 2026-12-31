@@ -46,6 +46,7 @@ dependencies = [
  "agent-rust-helper",
  "agent-rust-host",
  "futures-util",
+ "reqwest",
  "serde_json",
  "thiserror",
  "tokio",

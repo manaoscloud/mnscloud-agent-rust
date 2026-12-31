@@ -4,6 +4,22 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 pub mod filesystem_transfer;
 pub use filesystem_transfer::FilesystemTransferHandler;
+pub mod dns;
+pub use dns::{DnsMonitorHandler, DnsProbeHandler, RealDnsNetwork};
+
+pub struct DnsUpdateDeclaration;
+impl CapabilityHandler for DnsUpdateDeclaration {
+    fn id(&self) -> &'static str {
+        "mnscloud.dns.update"
+    }
+    fn execute(&self, _job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
+        Box::pin(async {
+            Err(HandlerError::Message(
+                "mnscloud.dns.update is dispatched through runtime.update".to_string(),
+            ))
+        })
+    }
+}
 
 pub struct LinuxServiceManageHandler {
     helper: agent_rust_core::helper_client::HelperClient,

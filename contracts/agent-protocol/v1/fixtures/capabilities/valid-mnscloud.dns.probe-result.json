@@ -1,0 +1,1 @@
+{"version":1,"target":{"kind":"name","host":"example.com","port":443,"url":"https://example.com/"},"egress":{"address":null,"ipv4":null,"ipv6":null,"status":"error"},"resolution":[],"connect":[],"http":null,"durationMs":0}
