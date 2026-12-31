@@ -125,16 +125,44 @@ pub fn require_shadow_marker(path: impl AsRef<Path>) -> io::Result<()> {
 
 pub fn validate_shadow_state_path(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let normalized = fs::canonicalize(&absolute).unwrap_or(absolute);
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shadow state path must be absolute",
+        ));
+    }
+    let mut existing = PathBuf::new();
+    for component in path.components() {
+        existing.push(component);
+        match fs::symlink_metadata(&existing) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "shadow state path must not contain symlinks",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    let mut normalized = path.to_owned();
+    let mut missing = Vec::new();
+    while !normalized.exists() {
+        let Some(name) = normalized.file_name() else {
+            break;
+        };
+        missing.push(name.to_owned());
+        normalized.pop();
+    }
+    normalized = fs::canonicalize(&normalized)?;
+    for name in missing.iter().rev() {
+        normalized.push(name);
+    }
     for reserved in [crate::config::DEFAULT_STATE_DIR, DENO_STATE_DIR] {
         let reserved = Path::new(reserved);
         let reserved = fs::canonicalize(reserved).unwrap_or_else(|_| reserved.to_owned());
-        if normalized == reserved {
+        if normalized.starts_with(&reserved) || reserved.starts_with(&normalized) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "shadow state path overlaps a production state directory",
@@ -209,5 +237,27 @@ mod tests {
     fn shadow_state_rejects_rust_and_deno_defaults() {
         assert!(validate_shadow_state_path(crate::config::DEFAULT_STATE_DIR).is_err());
         assert!(validate_shadow_state_path(DENO_STATE_DIR).is_err());
+    }
+
+    #[test]
+    fn shadow_state_rejects_relative_symlink_and_overlapping_paths() {
+        assert!(validate_shadow_state_path("relative-shadow-state").is_err());
+        assert!(validate_shadow_state_path(crate::config::DEFAULT_SHADOW_STATE_DIR).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(validate_shadow_state_path(link.join("state")).is_err());
+
+        assert!(validate_shadow_state_path(
+            Path::new(crate::config::DEFAULT_STATE_DIR).join("shadow")
+        )
+        .is_err());
+        assert!(validate_shadow_state_path(
+            Path::new(crate::config::DEFAULT_STATE_DIR)
+                .parent()
+                .unwrap()
+        )
+        .is_err());
     }
 }

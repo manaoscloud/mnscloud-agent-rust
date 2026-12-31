@@ -683,7 +683,7 @@ pub fn cursor_path(state_dir: &Path, source_uuid: &str) -> PathBuf {
 }
 
 pub struct JournalShipManager {
-    revision: String,
+    revision: Option<String>,
     stop: watch::Sender<bool>,
     tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     state_dir: PathBuf,
@@ -694,7 +694,7 @@ impl JournalShipManager {
     pub fn new(state_dir: impl Into<PathBuf>, agent_token: String) -> Self {
         let (stop, _) = watch::channel(false);
         Self {
-            revision: String::new(),
+            revision: None,
             stop,
             tasks: HashMap::new(),
             state_dir: state_dir.into(),
@@ -704,14 +704,14 @@ impl JournalShipManager {
     }
     pub async fn apply(&mut self, config: JournalConfig) -> io::Result<bool> {
         if config.unavailable {
-            self.revision = config.revision;
+            self.revision = None;
             self.stop_tasks().await;
             return Ok(true);
         }
-        if config.revision == self.revision {
+        if self.revision.as_deref() == Some(config.revision.as_str()) {
             return Ok(false);
         }
-        self.revision = config.revision;
+        self.revision = Some(config.revision);
         self.stop_tasks().await;
         let dir = self.state_dir.join("journal-cursors");
         ensure_directory(&self.state_dir)?;
@@ -922,6 +922,27 @@ mod tests {
             .await
             .unwrap());
         assert!(manager.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn valid_empty_revision_restarts_after_unavailable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = JournalShipManager::new(dir.path(), "token".into());
+        manager
+            .apply(JournalConfig {
+                unavailable: true,
+                ..JournalConfig::default()
+            })
+            .await
+            .unwrap();
+        assert!(manager
+            .apply(JournalConfig {
+                sources: vec![source()],
+                ..JournalConfig::default()
+            })
+            .await
+            .unwrap());
+        assert_eq!(manager.tasks.len(), 1);
     }
     #[test]
     fn fingerprint_is_checked_before_tls() {

@@ -2218,6 +2218,8 @@ fn run_package_bounded(
     )
 }
 
+const ETXTBSY: i32 = 26;
+
 fn run_bounded_until(
     _config: &HelperConfig,
     program: &Path,
@@ -2242,9 +2244,24 @@ fn run_bounded_until(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    // ETXTBSY ("Text file busy") is transient: another thread may have forked
+    // while the executable was still open for writing (e.g. a package manager
+    // replacing it). Retry a few times within the operation deadline.
+    let mut attempts = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if error.raw_os_error() == Some(ETXTBSY)
+                    && attempts < 5
+                    && Instant::now() + Duration::from_millis(20) < deadline =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+        }
+    };
     let pid = child.id();
     let Some(stdout) = child.stdout.take() else {
         terminate_process_group(&mut child, pid);
