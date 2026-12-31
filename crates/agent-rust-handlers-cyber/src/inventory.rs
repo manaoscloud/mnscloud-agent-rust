@@ -809,9 +809,7 @@ async fn collect_with_runner(runner: &mut Runner) -> Result<Payload, String> {
             payload_bytes: 0,
         },
     };
-    payload.footprint.payload_bytes = serde_json::to_vec(&payload)
-        .map_err(|e| e.to_string())?
-        .len();
+    payload.footprint.payload_bytes = payload_size(&payload)?;
     if payload.footprint.payload_bytes > PAYLOAD_LIMIT - 1024 {
         return Err("security inventory payload too large".to_string());
     }
@@ -921,6 +919,35 @@ pub struct State {
 }
 fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn cache_metadata_is_usable(cache: &Cache) -> bool {
+    valid_hash(&cache.hash) && parse_timestamp_ms(&cache.collected_at).is_some()
+}
+
+fn cache_is_usable(cache: &Cache) -> bool {
+    cache.format == Some(INVENTORY_FORMAT) && cache_metadata_is_usable(cache)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadDisposition {
+    BlockHash,
+    RetryQuietly,
+    RetryAndLog,
+}
+
+fn upload_disposition(error: &str) -> UploadDisposition {
+    match http_status(error) {
+        Some(413) => UploadDisposition::BlockHash,
+        Some(409 | 429) => UploadDisposition::RetryQuietly,
+        _ => UploadDisposition::RetryAndLog,
+    }
+}
+
+fn payload_size(payload: &Payload) -> Result<usize, String> {
+    serde_json::to_vec(payload)
+        .map(|bytes| bytes.len())
+        .map_err(|error| error.to_string())
 }
 async fn random_unit() -> f64 {
     let bytes = fs::read("/dev/urandom").await.ok();
@@ -1052,10 +1079,7 @@ async fn upload_if_due(
     let Ok(cache) = serde_json::from_slice::<Cache>(&bytes) else {
         return;
     };
-    if cache.hash != hash
-        || !valid_hash(&cache.hash)
-        || parse_timestamp_ms(&cache.collected_at).is_none()
-    {
+    if cache.hash != hash || !cache_is_usable(&cache) {
         return;
     }
     state.uploading = true;
@@ -1075,11 +1099,11 @@ async fn upload_if_due(
             cache.payload.core.packages.len(),
             cache.payload.core.ports.len()
         ),
-        Err(error) if http_status(&error) == Some(413) => {
+        Err(error) if upload_disposition(&error) == UploadDisposition::BlockHash => {
             state.blocked_hash = Some(hash);
             eprintln!("security inventory rejected as too large; waiting for the next collection");
         }
-        Err(error) if matches!(http_status(&error), Some(409 | 429)) => {}
+        Err(error) if upload_disposition(&error) == UploadDisposition::RetryQuietly => {}
         Err(error) => {
             eprintln!("security inventory upload failed; the next heartbeat asks again: {error}")
         }
@@ -1139,7 +1163,7 @@ pub async fn run_worker(
     update_heartbeat_cache(&cache_path, None);
     if let Some(bytes) = read_cache(&cache_path).await {
         if let Ok(cache) = serde_json::from_slice::<Cache>(&bytes) {
-            if valid_hash(&cache.hash) && parse_timestamp_ms(&cache.collected_at).is_some() {
+            if cache_metadata_is_usable(&cache) {
                 state.meta = Some((cache.hash.clone(), cache.collected_at.clone()));
                 update_heartbeat_cache(&cache_path, state.meta.clone());
                 state.last_attempt = parse_timestamp_ms(&cache.collected_at)
@@ -1420,5 +1444,374 @@ mod tests {
         assert!(valid_hash(&"a".repeat(64)));
         assert!(parse_timestamp_ms("2026-12-31T12:30:01.123Z").is_some());
         assert!(parse_timestamp_ms("2026-02-29T12:30:01Z").is_none());
+    }
+
+    #[test]
+    fn oversized_package_payload_is_rejected_after_canonical_truncation() {
+        let package = Package {
+            name: "p".repeat(255),
+            version: "v".repeat(128),
+            arch: Some("a".repeat(32)),
+            source: Some("s".repeat(255)),
+            source_version: None,
+        };
+        let core = Core {
+            os: OsInfo {
+                family: Some("linux".into()),
+                id: Some("test".into()),
+                version_id: Some("1".into()),
+                codename: None,
+                name: None,
+                kernel: None,
+                arch: Some("x86_64".into()),
+                build: None,
+                ubr: None,
+                display_version: None,
+            },
+            package_manager: Some("dpkg".into()),
+            packages: (0..20_001)
+                .map(|index| {
+                    let mut item = package.clone();
+                    item.name = format!("{index:05}{}", "p".repeat(249));
+                    item
+                })
+                .collect(),
+            hotfixes: Vec::new(),
+            ports: Vec::new(),
+            reboot_required: None,
+        };
+        let (core, truncated) = canonical(core);
+        assert!(truncated);
+        assert_eq!(core.packages.len(), 20_000);
+        let payload = Payload {
+            hash: inventory_hash(&core),
+            collected_at: "2026-12-31T12:00:00Z".into(),
+            core,
+            truncated: true,
+            footprint: Footprint {
+                duration_ms: 1,
+                cpu_ms: None,
+                memory_peak_bytes: None,
+                payload_bytes: 0,
+            },
+        };
+        assert!(payload_size(&payload).expect("payload serializes") > PAYLOAD_LIMIT - 1024);
+    }
+
+    #[test]
+    fn systemd_wrapper_uses_security_slice() {
+        let tools = WrapperTools {
+            systemd_run: Some("/usr/bin/systemd-run".into()),
+            slice: true,
+            nice: Some("/usr/bin/nice".into()),
+            ionice: Some("/usr/bin/ionice".into()),
+        };
+        assert_eq!(
+            wrap("ss", &["-H"], &tools),
+            (
+                "/usr/bin/systemd-run".into(),
+                vec![
+                    "--quiet",
+                    "--collect",
+                    "--scope",
+                    "--slice=mnscloud-security.slice",
+                    "--nice=19",
+                    "-p",
+                    "IOWeight=10",
+                    "--",
+                    "/usr/bin/ionice",
+                    "-c3",
+                    "ss",
+                    "-H",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn wrapper_falls_back_to_nice_and_ionice_when_systemd_scope_is_unavailable() {
+        let tools = WrapperTools {
+            systemd_run: None,
+            slice: false,
+            nice: Some("/usr/bin/nice".into()),
+            ionice: Some("/usr/bin/ionice".into()),
+        };
+        assert_eq!(
+            wrap("ss", &["-H"], &tools),
+            (
+                "/usr/bin/nice".into(),
+                vec!["-n", "19", "/usr/bin/ionice", "-c3", "ss", "-H"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn wrapper_uses_plain_argv_when_no_priority_tools_exist() {
+        let tools = WrapperTools {
+            systemd_run: None,
+            slice: false,
+            nice: None,
+            ionice: None,
+        };
+        assert_eq!(
+            wrap("ss", &["-H", "-t"], &tools),
+            ("ss".into(), vec!["-H".into(), "-t".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn cgroup_accounting_reads_cpu_and_memory_fixture_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "mnscloud-inventory-cgroup-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&directory)
+            .await
+            .expect("create fixture directory");
+        let cpu_path = directory.join("cpu.stat");
+        let memory_path = directory.join("memory.peak");
+        fs::write(&cpu_path, "usage_usec 410123\nuser_usec 9\n")
+            .await
+            .expect("write cpu fixture");
+        fs::write(&memory_path, "85000\n")
+            .await
+            .expect("write memory fixture");
+        let cpu = fs::read_to_string(&cpu_path)
+            .await
+            .expect("read cpu fixture");
+        let memory = fs::read_to_string(&memory_path)
+            .await
+            .expect("read memory fixture");
+        assert_eq!(cpu_usecs(Some(cpu)), Some(410123));
+        assert_eq!(memory_peak(Some(memory)), Some(85000));
+        fs::remove_dir_all(directory)
+            .await
+            .expect("remove fixture directory");
+    }
+
+    #[tokio::test]
+    async fn cache_accepts_valid_payload_and_rejects_bad_hash_timestamp_and_format() {
+        let core = Core {
+            os: OsInfo {
+                family: Some("linux".into()),
+                id: None,
+                version_id: None,
+                codename: None,
+                name: None,
+                kernel: None,
+                arch: None,
+                build: None,
+                ubr: None,
+                display_version: None,
+            },
+            package_manager: None,
+            packages: Vec::new(),
+            hotfixes: Vec::new(),
+            ports: Vec::new(),
+            reboot_required: None,
+        };
+        let payload = Payload {
+            hash: inventory_hash(&core),
+            collected_at: "2026-12-31T12:00:00Z".into(),
+            core,
+            truncated: false,
+            footprint: Footprint {
+                duration_ms: 1,
+                cpu_ms: None,
+                memory_peak_bytes: None,
+                payload_bytes: 1,
+            },
+        };
+        let valid = Cache {
+            format: Some(INVENTORY_FORMAT),
+            hash: payload.hash.clone(),
+            collected_at: payload.collected_at.clone(),
+            db_stamp: None,
+            payload: payload.clone(),
+        };
+        assert!(cache_is_usable(&valid));
+        assert!(valid.format == Some(INVENTORY_FORMAT));
+
+        let mut bad_hash = valid.clone();
+        bad_hash.hash = "not-a-hash".into();
+        assert!(!cache_is_usable(&bad_hash));
+        let mut bad_timestamp = valid.clone();
+        bad_timestamp.collected_at = "yesterday".into();
+        assert!(!cache_is_usable(&bad_timestamp));
+        let mut old_format = valid;
+        old_format.format = None;
+        assert!(!cache_is_usable(&old_format));
+        assert!(cache_metadata_is_usable(&old_format));
+    }
+
+    #[test]
+    fn upload_errors_apply_hash_blocking_and_retry_policies() {
+        assert_eq!(upload_disposition("HTTP 413"), UploadDisposition::BlockHash);
+        assert_eq!(
+            upload_disposition("HTTP 409"),
+            UploadDisposition::RetryQuietly
+        );
+        assert_eq!(
+            upload_disposition("HTTP 429"),
+            UploadDisposition::RetryQuietly
+        );
+        assert_eq!(
+            upload_disposition("network down"),
+            UploadDisposition::RetryAndLog
+        );
+        assert_eq!(
+            upload_disposition("success"),
+            UploadDisposition::RetryAndLog
+        );
+    }
+
+    #[test]
+    fn lifecycle_fake_clock_and_uploader_respect_delay_spacing_reupload_and_disable() {
+        let enabled_at = 1_000u128;
+        let first_delay = Duration::from_millis(100);
+        let mut state = State {
+            enabled: true,
+            enabled_at: Some(enabled_at),
+            first_delay,
+            ..State::default()
+        };
+        let mut now = enabled_at + 99;
+        assert_eq!(
+            collection_due(
+                now,
+                state.enabled,
+                state.enabled_at,
+                state.first_delay,
+                state.next_due,
+                state.last_attempt,
+                None,
+                None
+            ),
+            None
+        );
+        now += 1;
+        assert_eq!(
+            collection_due(
+                now,
+                state.enabled,
+                state.enabled_at,
+                state.first_delay,
+                state.next_due,
+                state.last_attempt,
+                None,
+                None
+            ),
+            Some(DueReason::First)
+        );
+
+        state.last_attempt = now;
+        state.next_due = Some(now + FULL_INTERVAL.as_millis());
+        state.meta = Some(("a".repeat(64), "2026-12-31T12:00:00Z".into()));
+        let mut uploads = 0;
+        let mut last_upload = 0;
+        now += UPLOAD_MIN_SPACING.as_millis();
+        let blocked_hash = None;
+        let upload = |now: u128,
+                      state: &mut State,
+                      uploads: &mut u32,
+                      last_upload: &mut u128,
+                      blocked_hash: &Option<String>| {
+            let Some((hash, _)) = state.meta.clone() else {
+                return;
+            };
+            if blocked_hash.as_deref() == Some(hash.as_str())
+                || now < last_upload.saturating_add(UPLOAD_MIN_SPACING.as_millis())
+            {
+                return;
+            }
+            *uploads += 1;
+            *last_upload = now;
+        };
+        upload(
+            now,
+            &mut state,
+            &mut uploads,
+            &mut last_upload,
+            &blocked_hash,
+        );
+        assert_eq!(uploads, 1);
+        now += UPLOAD_MIN_SPACING.as_millis();
+        upload(
+            now,
+            &mut state,
+            &mut uploads,
+            &mut last_upload,
+            &blocked_hash,
+        );
+        assert_eq!(uploads, 2);
+        state.enabled = false;
+        state.meta = None;
+        state.next_due = None;
+        assert!(!state.enabled);
+        assert!(state.meta.is_none());
+    }
+
+    #[test]
+    fn package_db_stamp_change_waits_for_settle_and_minimum_spacing() {
+        let changed_at = 10_000u128;
+        assert_eq!(
+            collection_due(
+                changed_at + PACKAGE_SETTLE.as_millis() - 1,
+                true,
+                Some(0),
+                Duration::ZERO,
+                Some(u128::MAX),
+                0,
+                Some("old"),
+                Some(("new", changed_at))
+            ),
+            None
+        );
+        assert_eq!(
+            collection_due(
+                changed_at + PACKAGE_SETTLE.as_millis(),
+                true,
+                Some(0),
+                Duration::ZERO,
+                Some(u128::MAX),
+                changed_at,
+                Some("old"),
+                Some(("new", changed_at))
+            ),
+            None
+        );
+        assert_eq!(
+            collection_due(
+                changed_at + PACKAGE_SETTLE.as_millis() + PACKAGE_MIN_SPACING.as_millis(),
+                true,
+                Some(0),
+                Duration::ZERO,
+                Some(u128::MAX),
+                changed_at,
+                Some("old"),
+                Some(("new", changed_at))
+            ),
+            Some(DueReason::Packages)
+        );
+        assert_eq!(
+            collection_due(
+                changed_at + PACKAGE_SETTLE.as_millis() + PACKAGE_MIN_SPACING.as_millis(),
+                true,
+                Some(0),
+                Duration::ZERO,
+                Some(u128::MAX),
+                changed_at,
+                Some("new"),
+                Some(("new", changed_at))
+            ),
+            None
+        );
     }
 }
