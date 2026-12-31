@@ -13,3 +13,6 @@ agent-rust-helper = { path = "../agent-rust-helper" }
 tokio = { version = "1", features = ["time"] }
 futures-util.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"

@@ -35,15 +35,22 @@ impl HelperClient {
         }
     }
     pub async fn call(&self, operation: Operation) -> Result<Response, HelperClientError> {
-        let mut stream = tokio::time::timeout(self.timeout, UnixStream::connect(&self.socket))
+        self.call_with_timeout(operation, self.timeout).await
+    }
+    pub async fn call_with_timeout(
+        &self,
+        operation: Operation,
+        timeout: Duration,
+    ) -> Result<Response, HelperClientError> {
+        let mut stream = tokio::time::timeout(timeout, UnixStream::connect(&self.socket))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper connect timed out"))??;
         let request = encode_request(&Request { operation })?;
-        tokio::time::timeout(self.timeout, stream.write_all(&request))
+        tokio::time::timeout(timeout, stream.write_all(&request))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper request timed out"))??;
         let mut prefix = [0; 4];
-        tokio::time::timeout(self.timeout, stream.read_exact(&mut prefix))
+        tokio::time::timeout(timeout, stream.read_exact(&mut prefix))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper response timed out"))??;
         let length = u32::from_be_bytes(prefix) as usize;
@@ -55,7 +62,7 @@ impl HelperClient {
             .into());
         }
         let mut body = vec![0; length];
-        tokio::time::timeout(self.timeout, stream.read_exact(&mut body))
+        tokio::time::timeout(timeout, stream.read_exact(&mut body))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "helper response timed out"))??;
         let response: Response = decode_frame(

@@ -17,9 +17,9 @@ use std::{
     fs::{self, File},
     io::Cursor,
     io::{self, Read, Write},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -38,6 +38,7 @@ pub const DEFAULT_ROOT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-helper";
 pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const DNS_UPDATE_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
 pub const FILESYSTEM_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -590,7 +591,7 @@ async fn handle_connection(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request deadline exceeded"))??;
     let response = match tokio::time::timeout(
-        config.operation_timeout,
+        operation_timeout(&request.operation, config.operation_timeout),
         execute(
             &request.operation,
             &config,
@@ -632,7 +633,8 @@ async fn execute(
     service_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     package_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> Response {
-    let operation_deadline = Instant::now() + config.operation_timeout;
+    let operation_deadline =
+        Instant::now() + operation_timeout(operation, config.operation_timeout);
     let operation_lock = match operation {
         Operation::ActivateRelease { .. }
         | Operation::RollbackRelease
@@ -767,6 +769,14 @@ async fn execute(
         }
     }
     response
+}
+
+fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
+    if matches!(operation, Operation::DnsProductUpdate { .. }) {
+        DNS_UPDATE_TIMEOUT.max(default)
+    } else {
+        default
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1844,31 +1854,84 @@ fn dns_product_update(
     {
         return Err((ErrorCode::InvalidRequest, "invalid DNS update ref".into()));
     }
-    let path = Path::new(DNS_UPDATE_SCRIPT);
-    let metadata = fs::symlink_metadata(path).map_err(|_| {
-        (
-            ErrorCode::NotFound,
-            "DNS update script is unavailable".into(),
-        )
-    })?;
-    let mode = metadata.permissions().mode();
-    if !metadata.file_type().is_file()
-        || metadata.uid() != 0
-        || mode & 0o022 != 0
-        || mode & 0o111 == 0
-    {
-        return Err((
-            ErrorCode::OperationFailed,
-            "DNS update script has unsafe ownership or mode".into(),
-        ));
-    }
-    let output = run_bounded_until(config, path, &["--ref", target_ref], deadline, false)?;
+    let (script, proc_path) = open_verified_dns_script()?;
+    let output = run_bounded_until(config, &proc_path, &["--ref", target_ref], deadline, false)?;
+    drop(script);
     Ok(CommandStep {
         label: "dns update".into(),
         code: output.status.code().unwrap_or(-1),
         stdout: truncate_output(&output.stdout),
         stderr: truncate_output(&output.stderr),
     })
+}
+
+fn open_verified_dns_script() -> Result<(OwnedFd, PathBuf), (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    validate_root_directory(&parent)?;
+    let components: Vec<_> = Path::new(DNS_UPDATE_SCRIPT).components().collect();
+    let file_name = components.last().ok_or_else(|| {
+        (
+            ErrorCode::NotFound,
+            "DNS update script is unavailable".into(),
+        )
+    })?;
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child = openat(
+            &parent,
+            *name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        validate_root_directory(&child)?;
+        parent = child;
+    }
+    let Component::Normal(name) = file_name else {
+        return Err((ErrorCode::NotFound, "invalid DNS update script path".into()));
+    };
+    let script = openat(
+        &parent,
+        *name,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let stat = fstat(&script).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+        || stat.st_mode & 0o111 == 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "DNS update script has unsafe ownership or mode".into(),
+        ));
+    }
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
+    Ok((script, proc_path))
+}
+
+fn validate_root_directory(fd: &OwnedFd) -> Result<(), (ErrorCode, String)> {
+    let stat = fstat(fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "DNS update script parent has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(())
 }
 fn unit_status(config: &HelperConfig, unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
     if !AGENT_STATUS_UNITS.contains(&unit) {

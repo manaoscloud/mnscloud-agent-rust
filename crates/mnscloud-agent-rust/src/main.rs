@@ -872,7 +872,10 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                     })
                     .unwrap_or_default();
                 let response = helper
-                    .call(agent_rust_helper::Operation::DnsProductUpdate { target_ref })
+                    .call_with_timeout(
+                        agent_rust_helper::Operation::DnsProductUpdate { target_ref },
+                        agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                    )
                     .await
                     .map_err(|error| HandlerError::Message(error.to_string()))?;
                 return match response.result {
