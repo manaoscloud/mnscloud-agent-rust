@@ -25,6 +25,7 @@ fn config(temp: &TempDir) -> HelperConfig {
         version: "socket-test".into(),
         watchdog_deadline_secs: 180,
         systemctl_path: "systemctl".into(),
+        ..Default::default()
     }
 }
 

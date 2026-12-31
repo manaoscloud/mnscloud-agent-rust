@@ -7,8 +7,9 @@ use agent_rust_core::{
 };
 use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
-    HandlerError, HandlerJob, HandlerRegistry, LinuxStatusHandler, ProgressReporter,
-    JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
+    HandlerError, HandlerJob, HandlerRegistry, LinuxPackageInstallHandler,
+    LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter, JOB_FAILED_ERROR,
+    SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -505,6 +506,14 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     };
     let mut registry = HandlerRegistry::new();
     registry.register(Arc::new(LinuxStatusHandler::new(AGENT_VERSION)));
+    registry.register(Arc::new(LinuxServiceManageHandler::new(
+        agent_rust_helper::DEFAULT_SOCKET,
+        Duration::from_secs(120),
+    )));
+    registry.register(Arc::new(LinuxPackageInstallHandler::new(
+        agent_rust_helper::DEFAULT_SOCKET,
+        Duration::from_secs(1800),
+    )));
     registry.register(Arc::new(SelfUpdateHandler {
         state_dir: config.state_dir.clone(),
         releases_root: config.releases_root.clone(),

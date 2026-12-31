@@ -32,6 +32,7 @@ impl Fixture {
             version: "test".into(),
             watchdog_deadline_secs: 180,
             systemctl_path: "systemctl".into(),
+            ..Default::default()
         };
         Self {
             _temp: temp,
