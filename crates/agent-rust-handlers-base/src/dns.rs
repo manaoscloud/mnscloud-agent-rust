@@ -26,7 +26,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ANSWERS: usize = 8;
 const PROBE_DEADLINE: Duration = Duration::from_secs(30);
-const MONITOR_DEADLINE: Duration = Duration::from_secs(60);
 const EGRESS_NAME: &str = "o-o.myaddr.l.google.com";
 const EGRESS_IPV4_SERVER: &str = "216.239.32.10";
 const EGRESS_IPV6_SERVER: &str = "2001:4860:4802:32::a";
@@ -158,6 +157,7 @@ impl DnsNetwork for RealDnsNetwork {
                 .ok_or_else(|| DnsError::Other("HTTP URL has no host".into()))?;
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
                 .resolve_to_addrs(host, &addresses)
                 .build()
                 .map_err(|e: reqwest::Error| DnsError::Other(e.to_string()))?;
@@ -484,14 +484,9 @@ impl CapabilityHandler for DnsMonitorHandler {
     fn execute(&self, job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
         let net = self.net.clone();
         Box::pin(async move {
-            Ok(
-                match time::timeout(MONITOR_DEADLINE, run_monitor(&job.payload, net)).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        json!({"egress":{"ipv4":null,"ipv6":null},"results":[],"status":"timeout"})
-                    }
-                },
-            )
+            // Like the Deno reference there is no cycle-wide cutoff: every
+            // target is bounded by its own deadline, so completed work is kept.
+            Ok(run_monitor(&job.payload, net).await)
         })
     }
 }
