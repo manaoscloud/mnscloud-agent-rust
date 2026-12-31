@@ -33,6 +33,8 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+pub mod diagnostics;
+
 pub const DEFAULT_SOCKET: &str = "/run/mnscloud-agent-rust/helper.sock";
 pub const DEFAULT_ROOT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-helper";
 pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
@@ -672,13 +674,16 @@ async fn execute(
             Operation::ActivateRelease { version } => {
                 let links = activation_links(&config);
                 match activate_release(&version, &config) {
-                    Ok(()) => match arm_watchdog(&config, &version) {
-                        Ok(()) => Response::ok(ResultValue::Activated(version)),
-                        Err((code, message)) => {
-                            let _ = restore_activation(&config, &links);
-                            Response::error(code, message)
+                    Ok(()) => {
+                        diagnostics::converge();
+                        match arm_watchdog(&config, &version) {
+                            Ok(()) => Response::ok(ResultValue::Activated(version)),
+                            Err((code, message)) => {
+                                let _ = restore_activation(&config, &links);
+                                Response::error(code, message)
+                            }
                         }
-                    },
+                    }
                     Err((c, m)) => Response::error(c, m),
                 }
             }

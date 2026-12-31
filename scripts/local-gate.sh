@@ -33,6 +33,8 @@ cargo fmt --all
 cargo fmt --all --check
 printf 'GATE STEP OK: fmt\n'
 printf 'GATE STEP OK: fmt-check\n'
+(cd vendor/mns-diagnostics && sha256sum --check --strict SOURCE)
+printf 'GATE STEP OK: diagnostics-vendor-hashes\n'
 if [[ -f Cargo.lock ]]; then cargo update --workspace; else cargo generate-lockfile; fi
 printf 'GATE STEP OK: lockfile\n'
 rustup target add x86_64-unknown-linux-musl

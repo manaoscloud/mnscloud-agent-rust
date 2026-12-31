@@ -46,3 +46,24 @@ The R1 lab found six defects that unit tests had missed; each fix ships with a r
 
 Lessons for later phases: run the lab on real signed releases before promotion, check the agent's
 journal for silent retries, and test every path that root and the agent user both touch.
+
+## R3 lab
+
+Use a disposable DEV host and a real signed Rust Agent release. Record the run as
+TESTE DEV agent-rust-base-caps and clean up the host, release artifacts, and DEV agent records
+afterward.
+
+1. Install the release and collect evidence that mns-diagnostics is converged. Run install again
+   and perform a self-update to a second signed release; in both cases verify the account is
+   preserved (same keys, UID and GID) and that the installed dispatcher allowlist is current.
+   Capture [mns-diagnostics] journal lines and the five-backup retention state.
+2. Exercise the restricted command allowlist through scripts/ops/diag.sh. Preserve the command
+   output and the rejection evidence for an unapproved command.
+3. Verify the R3 capability heartbeat: the declared capabilities include the R3 capability set.
+   Verify shadow mode has its own identity, takes no leases, and the platform record marks
+   shadowOf.
+4. Verify filesystem transfer, DNS probe/monitor, journal shipping, and the DNS update helper
+   operation from DEV. Capture the corresponding job results, heartbeat fields and helper journal
+   evidence.
+5. Remove the DEV records and disposable host, then confirm no lab account, key, temporary
+   diagnostics directory or test artifact remains.

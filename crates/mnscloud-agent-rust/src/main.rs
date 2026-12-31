@@ -348,6 +348,7 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
     }
     agent_rust_helper::activate_release(version, &helper_config)
         .map_err(|(_, message)| std::io::Error::other(message))?;
+    agent_rust_helper::diagnostics::converge();
     agent_rust_helper::write_initial_floor(&helper_config, version)
         .map_err(|(_, message)| std::io::Error::other(message))?;
     let level = installer::rendered_units(&String::from_utf8_lossy(&systemd_version.stdout))
