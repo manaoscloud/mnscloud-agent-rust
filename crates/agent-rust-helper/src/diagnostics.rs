@@ -320,7 +320,7 @@ fn run_command_until(program: &str, args: &[&str], deadline: Instant) -> io::Res
     let out_thread = thread::spawn(|| read_bounded(stdout));
     let err_thread = thread::spawn(|| read_bounded(stderr));
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = super::reap_leader_after_group_kill(&mut child, pid)? {
             break status;
         }
         if Instant::now() >= deadline {
@@ -334,7 +334,6 @@ fn run_command_until(program: &str, args: &[&str], deadline: Instant) -> io::Res
         }
         thread::sleep(Duration::from_millis(20));
     };
-    super::kill_process_group(pid);
     let stdout = out_thread
         .join()
         .map_err(|_| io::Error::other("stdout reader panicked"))?;
