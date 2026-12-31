@@ -1,3 +1,4 @@
+use crate::crypto::ring_crypto_provider;
 use crate::{CapabilityHandler, HandlerError, HandlerFuture, HandlerJob, ProgressReporter};
 use serde_json::{json, Value};
 use std::{
@@ -77,13 +78,6 @@ pub trait DnsNetwork: Send + Sync {
 }
 
 pub struct RealDnsNetwork;
-
-// ring does not provide post-quantum key exchange support; aws-lc-rs is not
-// used here so the agent remains straightforward to build for musl/CentOS 7.
-#[allow(deprecated)]
-fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
 
 impl RealDnsNetwork {
     pub fn new() -> Result<Self, HandlerError> {

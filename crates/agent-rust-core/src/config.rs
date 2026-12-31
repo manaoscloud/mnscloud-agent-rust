@@ -7,6 +7,8 @@ use std::{
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
 pub const DEFAULT_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust/identity.json";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust";
+pub const DEFAULT_SHADOW_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust-shadow/identity.json";
+pub const DEFAULT_SHADOW_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-shadow";
 pub const DEFAULT_RELEASES_ROOT: &str = "/opt/mnscloud/agent-rust/releases";
 pub const DEFAULT_ENROLLMENT_TOKEN_FILE: &str = "/var/lib/mnscloud/agent-rust/enrollment-token";
 
@@ -25,6 +27,8 @@ pub struct AgentConfig {
     pub state_dir: PathBuf,
     pub releases_root: PathBuf,
     pub update_source: String,
+    pub environment: String,
+    pub shadow_mode: bool,
 }
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -42,6 +46,8 @@ impl Default for AgentConfig {
             state_dir: DEFAULT_STATE_DIR.into(),
             releases_root: DEFAULT_RELEASES_ROOT.into(),
             update_source: "api".into(),
+            environment: "prod".into(),
+            shadow_mode: false,
         }
     }
 }
@@ -78,8 +84,32 @@ impl AgentConfig {
             .get("update_source")
             .cloned()
             .unwrap_or_else(|| "api".into());
+        config.environment = values
+            .get("environment")
+            .cloned()
+            .unwrap_or_else(|| "prod".into());
+        if let Some(value) = values.get("shadow_mode") {
+            config.shadow_mode = match value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => true,
+                "false" | "no" | "0" => false,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "shadow_mode must be true or false",
+                    ))
+                }
+            };
+        }
         if let Some(value) = values.get("state_dir") {
             config.state_dir = value.into();
+        } else if config.shadow_mode {
+            config.state_dir = DEFAULT_SHADOW_STATE_DIR.into();
+        }
+        if let Some(value) = values.get("identity_path") {
+            config.identity_path = value.into();
+        }
+        if config.shadow_mode && !values.contains_key("identity_path") {
+            config.identity_path = DEFAULT_SHADOW_IDENTITY_PATH.into();
         }
         if let Some(value) = values.get("releases_root") {
             config.releases_root = value.into();
@@ -110,6 +140,41 @@ impl AgentConfig {
         }
         Ok(config)
     }
+
+    pub fn validate_shadow_mode(&self) -> io::Result<()> {
+        if !self.shadow_mode {
+            return Ok(());
+        }
+        if !self.environment.eq_ignore_ascii_case("dev") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shadow_mode requires environment=dev",
+            ));
+        }
+        let url = reqwest::Url::parse(&self.api_base).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shadow_mode requires a valid API URL",
+            )
+        })?;
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        const DEV_SHADOW_API_HOSTS: [&str; 5] = [
+            "dev1.publichost.cloud",
+            "dev.publichost.cloud",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        ];
+        if !DEV_SHADOW_API_HOSTS.contains(&host.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shadow_mode is refused for this API base URL",
+            ));
+        }
+        crate::identity::validate_shadow_identity_path(&self.identity_path)?;
+        crate::identity::validate_shadow_state_path(&self.state_dir)?;
+        Ok(())
+    }
     pub fn with_paths(
         mut self,
         config_path: impl Into<PathBuf>,
@@ -138,5 +203,34 @@ mod tests {
         let config = AgentConfig::from_file(&path).unwrap();
         assert_eq!(config.heartbeat_interval_ms, 1234);
         assert_eq!(config.enrollment_token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn shadow_mode_requires_dev_and_explicit_non_production_allowlist() {
+        let mut config = AgentConfig {
+            shadow_mode: true,
+            identity_path: DEFAULT_SHADOW_IDENTITY_PATH.into(),
+            state_dir: DEFAULT_SHADOW_STATE_DIR.into(),
+            ..AgentConfig::default()
+        };
+        assert!(config.validate_shadow_mode().is_err());
+        config.environment = "dev".into();
+        assert!(config.validate_shadow_mode().is_ok());
+        config.api_base = "https://api.publichost.cloud".into();
+        assert!(config.validate_shadow_mode().is_err());
+    }
+
+    #[test]
+    fn shadow_mode_defaults_to_dedicated_identity_and_state() {
+        let mut config = AgentConfig {
+            shadow_mode: true,
+            ..AgentConfig::default()
+        };
+        config.environment = "dev".into();
+        config.identity_path = DEFAULT_SHADOW_IDENTITY_PATH.into();
+        config.state_dir = DEFAULT_SHADOW_STATE_DIR.into();
+        assert!(config.validate_shadow_mode().is_ok());
+        config.identity_path = DEFAULT_IDENTITY_PATH.into();
+        assert!(config.validate_shadow_mode().is_err());
     }
 }

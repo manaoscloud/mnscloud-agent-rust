@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["sent","dropped","errors"],"properties":{"sent":{"type":"integer","minimum":0},"dropped":{"type":"integer","minimum":0},"errors":{"type":"integer","minimum":0}},"additionalProperties":true}

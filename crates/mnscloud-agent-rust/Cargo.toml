@@ -13,7 +13,7 @@ agent-rust-core = { path = "../agent-rust-core" }
 agent-rust-helper = { path = "../agent-rust-helper" }
 agent-rust-host = { path = "../agent-rust-host" }
 agent-rust-handlers-base = { path = "../agent-rust-handlers-base" }
-tokio = { version = "1", features = ["macros", "rt", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "signal", "sync", "process"] }
 uuid = { version = "1", features = ["v4"] }
 nix = { version = "0.30", features = ["fs", "user", "signal"] }
 libc = "0.2"

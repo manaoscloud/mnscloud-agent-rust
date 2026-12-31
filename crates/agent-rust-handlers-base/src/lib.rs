@@ -6,6 +6,11 @@ pub mod filesystem_transfer;
 pub use filesystem_transfer::FilesystemTransferHandler;
 pub mod dns;
 pub use dns::{DnsMonitorHandler, DnsProbeHandler, RealDnsNetwork};
+pub mod journal_ship;
+pub use journal_ship::{
+    fetch_journal_config, JournalShipDeclaration, JournalShipManager, LogsConfigRefreshHandler,
+};
+pub mod crypto;
 
 pub struct DnsUpdateDeclaration;
 impl CapabilityHandler for DnsUpdateDeclaration {
