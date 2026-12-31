@@ -2317,7 +2317,10 @@ fn cyber_security_upgrade(
     } else if backend == "apk" {
         let mut args: Vec<String> = vec!["upgrade".into(), "-q".into(), "--".into()];
         args.extend(packages.iter().cloned());
-        (PathBuf::from("apk"), args)
+        (
+            fixed_executable_path("apk").unwrap_or_else(|| PathBuf::from("apk")),
+            args,
+        )
     } else {
         return Err((
             ErrorCode::InvalidRequest,
@@ -2330,7 +2333,7 @@ fn cyber_security_upgrade(
         let refresh_program = if backend == "dpkg" {
             config.apt_get_path.clone()
         } else {
-            PathBuf::from("apk")
+            fixed_executable_path("apk").unwrap_or_else(|| PathBuf::from("apk"))
         };
         let refresh_args: Vec<String> = if backend == "dpkg" {
             vec![
@@ -2373,19 +2376,23 @@ fn cyber_security_upgrade(
 }
 
 fn low_priority_command(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
-    if !fixed_executable_available("nice") {
+    let Some(nice) = fixed_executable_path("nice") else {
         return (program, args);
-    }
+    };
     let mut wrapped = vec!["-n".into(), "10".into()];
-    if fixed_executable_available("ionice") {
-        wrapped.extend(["ionice".into(), "-c2".into(), "-n7".into()]);
+    if let Some(ionice) = fixed_executable_path("ionice") {
+        wrapped.extend([
+            ionice.to_string_lossy().into_owned(),
+            "-c2".into(),
+            "-n7".into(),
+        ]);
     }
     wrapped.push(program.to_string_lossy().into_owned());
     wrapped.extend(args);
-    (PathBuf::from("nice"), wrapped)
+    (nice, wrapped)
 }
 
-fn fixed_executable_available(name: &str) -> bool {
+fn fixed_executable_path(name: &str) -> Option<PathBuf> {
     [
         "/usr/local/sbin",
         "/usr/local/bin",
@@ -2396,7 +2403,7 @@ fn fixed_executable_available(name: &str) -> bool {
     ]
     .iter()
     .map(|directory| Path::new(directory).join(name))
-    .any(|path| {
+    .find(|path| {
         path.metadata().ok().is_some_and(|metadata| {
             metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         })
@@ -2414,9 +2421,11 @@ fn cyber_security_argv(
     let program = match action {
         CyberSecurityAction::FreeDisk => {
             args = vec!["-Pk".into(), "--".into(), "/var".into(), "/".into()];
-            PathBuf::from("df")
+            fixed_executable_path("df").unwrap_or_else(|| PathBuf::from("df"))
         }
-        CyberSecurityAction::Audit => PathBuf::from("dpkg"),
+        CyberSecurityAction::Audit => {
+            fixed_executable_path("dpkg").unwrap_or_else(|| PathBuf::from("dpkg"))
+        }
         CyberSecurityAction::ConfigureRecover => {
             args = vec![
                 "--force-confdef".into(),
@@ -2424,7 +2433,7 @@ fn cyber_security_argv(
                 "--configure".into(),
                 "-a".into(),
             ];
-            PathBuf::from("dpkg")
+            fixed_executable_path("dpkg").unwrap_or_else(|| PathBuf::from("dpkg"))
         }
         CyberSecurityAction::ScheduleReboot => {
             args = vec![
@@ -2432,7 +2441,7 @@ fn cyber_security_argv(
                 "+2".into(),
                 "MNSCloud: reboot after security updates".into(),
             ];
-            PathBuf::from("shutdown")
+            fixed_executable_path("shutdown").unwrap_or_else(|| PathBuf::from("shutdown"))
         }
         CyberSecurityAction::Versions => {
             if backend == "dpkg" {
@@ -2455,7 +2464,7 @@ fn cyber_security_argv(
             } else {
                 args = vec!["info".into(), "-v".into(), "--".into()];
                 args.extend(packages.iter().cloned());
-                PathBuf::from("apk")
+                fixed_executable_path("apk").unwrap_or_else(|| PathBuf::from("apk"))
             }
         }
         CyberSecurityAction::Simulate => {
@@ -2495,7 +2504,7 @@ fn cyber_security_argv(
             } else {
                 args = vec!["upgrade".into(), "-s".into(), "--".into()];
                 args.extend(packages.iter().cloned());
-                PathBuf::from("apk")
+                fixed_executable_path("apk").unwrap_or_else(|| PathBuf::from("apk"))
             }
         }
         CyberSecurityAction::Upgrade => {
@@ -2592,7 +2601,10 @@ fn run_bounded_until(
     command
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("NEEDRESTART_MODE", "a")
@@ -2984,7 +2996,7 @@ mod tests {
             run_package_bounded(&test_config(temp.path()), &script, &[] as &[&str]).unwrap();
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "noninteractive\n/usr/sbin:/usr/bin:/sbin:/bin\nC\n"
+            "noninteractive\n/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nC\n"
         );
     }
 
@@ -3501,7 +3513,12 @@ mod framing_tests {
             &[],
         )
         .expect("reboot argv");
-        assert_eq!(program, PathBuf::from("shutdown"));
+        assert_eq!(
+            std::path::Path::new(&program)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("shutdown")
+        );
         assert_eq!(
             args.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["-r", "+2", "MNSCloud: reboot after security updates"]

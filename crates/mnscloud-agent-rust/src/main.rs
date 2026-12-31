@@ -552,9 +552,6 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     {
         registry.register(Arc::new(patch::CyberSecurityHandler::new(
             agent_rust_helper::DEFAULT_SOCKET,
-            client.clone(),
-            identity.clone(),
-            config.state_dir.join("security-inventory.json"),
             inventory_refresh_tx,
         )));
         registry.register(Arc::new(patch::CapabilityDeclaration {
@@ -1309,7 +1306,9 @@ async fn run_job(
                                 SHUTDOWN_JOB_ERROR
                             } else if filesystem_failure {
                                 "FILESYSTEM_TRANSFER_FAILED"
-                            } else if cyber_failure && error.to_string().starts_with("Invalid") {
+                            } else if cyber_failure
+                                && matches!(&error, HandlerError::InvalidRequest(_))
+                            {
                                 "CYBER_PATCH_INVALID_REQUEST"
                             } else if cyber_failure {
                                 "CYBER_COMMAND_FAILED"

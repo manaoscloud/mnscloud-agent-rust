@@ -2,9 +2,7 @@
 //! Deno security-patch lane; package mutations are restricted to typed helper operations.
 
 use crate::inventory;
-use agent_rust_core::{
-    client::ProtocolClient, helper_client::HelperClient, identity::StoredIdentity,
-};
+use agent_rust_core::helper_client::HelperClient;
 use agent_rust_handlers_base::{
     CapabilityHandler, HandlerError, HandlerFuture, HandlerJob, ProgressReporter,
 };
@@ -12,16 +10,9 @@ use agent_rust_helper::{CyberSecurityAction, CyberSecurityScope, Operation, Resu
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+    collections::HashSet, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 pub const PATCH_COMMAND: &str = "cyber.security.patch.apply";
 pub const SIMULATE_COMMAND: &str = "cyber.security.patch.simulate";
@@ -36,8 +27,6 @@ const OUTPUT_TAIL: usize = 1_800;
 const RUN_UUID_LEN: std::ops::RangeInclusive<usize> = 32..=36;
 const MAX_TIMEOUT_MINUTES: u64 = 150;
 const MAX_SIMULATE_MINUTES: u64 = 15;
-static PATCH_RUNNING: AtomicBool = AtomicBool::new(false);
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RebootPolicy {
@@ -458,39 +447,45 @@ async fn helper_step(
     }
 }
 
-async fn refresh_inventory(sender: &mpsc::Sender<inventory::RefreshRequest>) -> bool {
+async fn refresh_inventory(
+    progress: &Arc<dyn ProgressReporter>,
+    sender: &mpsc::Sender<inventory::RefreshRequest>,
+) -> Result<bool, HandlerError> {
+    progress
+        .report("inventory", 90, Some("Refreshing the software inventory"))
+        .await?;
     let (response, receiver) = oneshot::channel();
     if sender
         .send(inventory::RefreshRequest { response })
         .await
         .is_err()
     {
-        return false;
+        return Ok(false);
     }
-    receiver.await.unwrap_or(false)
+    Ok(receiver.await.unwrap_or(false))
+}
+
+struct ApplyContext {
+    helper: HelperClient,
+    progress: Arc<dyn ProgressReporter>,
+    inventory_refresh: mpsc::Sender<inventory::RefreshRequest>,
+    patch_lane: Arc<Mutex<()>>,
 }
 
 pub struct CyberSecurityHandler {
     helper: HelperClient,
-    client: ProtocolClient,
-    identity: StoredIdentity,
-    inventory_path: std::path::PathBuf,
     inventory_refresh: mpsc::Sender<inventory::RefreshRequest>,
+    patch_lane: Arc<Mutex<()>>,
 }
 impl CyberSecurityHandler {
     pub fn new(
         socket: impl AsRef<Path>,
-        client: ProtocolClient,
-        identity: StoredIdentity,
-        inventory_path: impl Into<std::path::PathBuf>,
         inventory_refresh: mpsc::Sender<inventory::RefreshRequest>,
     ) -> Self {
         Self {
             helper: HelperClient::new(socket, Duration::from_secs(10)),
-            client,
-            identity,
-            inventory_path: inventory_path.into(),
             inventory_refresh,
+            patch_lane: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -503,26 +498,23 @@ impl CapabilityHandler for CyberSecurityHandler {
     }
     fn execute(&self, job: HandlerJob, progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
         let helper = self.helper.clone();
-        let client = self.client.clone();
-        let identity = self.identity.clone();
-        let path = self.inventory_path.clone();
         let inventory_refresh = self.inventory_refresh.clone();
+        let patch_lane = self.patch_lane.clone();
         Box::pin(async move {
             match job.action.as_deref().unwrap_or_default() {
                 PATCH_COMMAND => {
                     apply(
                         job.payload,
-                        job.job_uuid,
-                        helper,
-                        client,
-                        identity,
-                        path,
-                        progress,
-                        inventory_refresh,
+                        ApplyContext {
+                            helper,
+                            progress,
+                            inventory_refresh,
+                            patch_lane,
+                        },
                     )
                     .await
                 }
-                SIMULATE_COMMAND => simulate(job.payload, helper).await,
+                SIMULATE_COMMAND => simulate(job.payload, helper, patch_lane).await,
                 _ => Err(HandlerError::Message(
                     "unsupported cyber security command".into(),
                 )),
@@ -531,35 +523,11 @@ impl CapabilityHandler for CyberSecurityHandler {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Mirrors the job context passed by the handler.
-async fn apply(
-    raw: Value,
-    _job_uuid: String,
-    helper: HelperClient,
-    _client: ProtocolClient,
-    _identity: StoredIdentity,
-    _path: std::path::PathBuf,
-    progress: Arc<dyn ProgressReporter>,
-    inventory_refresh: mpsc::Sender<inventory::RefreshRequest>,
-) -> Result<Value, HandlerError> {
-    let request =
-        parse_patch_request(&raw).map_err(|error| HandlerError::Message(error.to_string()))?;
-    if PATCH_RUNNING.swap(true, Ordering::AcqRel) {
-        return Err(HandlerError::Message(
-            "A security patch is already running on this server".into(),
-        ));
-    }
-    let result = apply_inner(
-        &request,
-        helper,
-        _client,
-        _identity,
-        _path,
-        progress,
-        inventory_refresh,
-    )
-    .await;
-    PATCH_RUNNING.store(false, Ordering::Release);
+async fn apply(raw: Value, context: ApplyContext) -> Result<Value, HandlerError> {
+    let request = parse_patch_request(&raw)
+        .map_err(|error| HandlerError::InvalidRequest(error.to_string()))?;
+    let _lane = context.patch_lane.lock().await;
+    let result = apply_inner(&request, &context).await;
     result.and_then(|value| {
         serde_json::to_value(value).map_err(|error| HandlerError::Message(error.to_string()))
     })
@@ -567,12 +535,7 @@ async fn apply(
 
 async fn apply_inner(
     request: &PatchRequest,
-    helper: HelperClient,
-    _client: ProtocolClient,
-    _identity: StoredIdentity,
-    _path: std::path::PathBuf,
-    progress: Arc<dyn ProgressReporter>,
-    inventory_refresh: mpsc::Sender<inventory::RefreshRequest>,
+    context: &ApplyContext,
 ) -> Result<PatchResult, HandlerError> {
     let detected_backend = linux_package_manager();
     let backend = detected_backend.unwrap_or("dpkg");
@@ -580,7 +543,10 @@ async fn apply_inner(
     let mut output = String::new();
     let mut recovery = None;
     let scope = helper_scope(&request.scope);
-    progress.report("start", 5, Some("Patch started")).await?;
+    context
+        .progress
+        .report("start", 5, Some("Patch started"))
+        .await?;
     let started = std::time::Instant::now();
     let mut result = PatchResult {
         patch: true,
@@ -601,25 +567,45 @@ async fn apply_inner(
         inventory_refreshed: false,
     };
     if matches!(request.scope, PatchScope::Reboot) {
+        context
+            .progress
+            .report("reboot", 20, Some("Reboot campaign: no update step"))
+            .await?;
         result.reboot_required = inventory::reboot_required().await;
+        result.reboot_scheduled = should_reboot(
+            &request.reboot_policy,
+            result.reboot_required,
+            false,
+            &request.scope,
+        );
         result.duration_ms = started.elapsed().as_millis() as u64;
-        result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+        result.inventory_refreshed =
+            refresh_inventory(&context.progress, &context.inventory_refresh).await?;
         return Ok(result);
     }
     if detected_backend.is_none() {
         result.outcome = "failed".into();
         result.error = Some("No supported package manager on this host".into());
         result.duration_ms = started.elapsed().as_millis() as u64;
-        result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+        result.inventory_refreshed =
+            refresh_inventory(&context.progress, &context.inventory_refresh).await?;
         return Ok(result);
     }
     if request.packages.is_empty() {
         result.reboot_required = inventory::reboot_required().await;
+        result.reboot_scheduled = should_reboot(
+            &request.reboot_policy,
+            result.reboot_required,
+            false,
+            &request.scope,
+        );
         result.duration_ms = started.elapsed().as_millis() as u64;
-        result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+        result.inventory_refreshed =
+            refresh_inventory(&context.progress, &context.inventory_refresh).await?;
         return Ok(result);
     }
-    progress
+    context
+        .progress
         .report(
             "precheck",
             10,
@@ -627,7 +613,7 @@ async fn apply_inner(
         )
         .await?;
     let disk = helper_step(
-        &helper,
+        &context.helper,
         CyberSecurityAction::FreeDisk,
         backend,
         scope,
@@ -644,7 +630,8 @@ async fn apply_inner(
         result.reboot_required = false;
         result.duration_ms = started.elapsed().as_millis() as u64;
         result.output = tail(&output);
-        result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+        result.inventory_refreshed =
+            refresh_inventory(&context.progress, &context.inventory_refresh).await?;
         return Ok(result);
     }
     if disk.code != 0 {
@@ -652,15 +639,17 @@ async fn apply_inner(
         result.error = Some(format!("Disk check failed: {}", step_output(&disk)));
         result.duration_ms = started.elapsed().as_millis() as u64;
         result.output = tail(&output);
-        result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+        result.inventory_refreshed =
+            refresh_inventory(&context.progress, &context.inventory_refresh).await?;
         return Ok(result);
     }
     if backend == "dpkg" {
-        progress
+        context
+            .progress
             .report("audit", 15, Some("Checking the package database"))
             .await?;
         let audit = helper_step(
-            &helper,
+            &context.helper,
             CyberSecurityAction::Audit,
             backend,
             scope,
@@ -670,7 +659,7 @@ async fn apply_inner(
         .await;
         if !audit.stdout.trim().is_empty() || audit.code != 0 {
             let recover = helper_step(
-                &helper,
+                &context.helper,
                 CyberSecurityAction::ConfigureRecover,
                 backend,
                 scope,
@@ -679,7 +668,7 @@ async fn apply_inner(
             )
             .await;
             let again = helper_step(
-                &helper,
+                &context.helper,
                 CyberSecurityAction::Audit,
                 backend,
                 scope,
@@ -698,15 +687,23 @@ async fn apply_inner(
                 result.error = Some("The package database has half-configured packages that dpkg --configure -a could not repair".into());
                 result.recovery = recovery;
                 result.reboot_required = inventory::reboot_required().await;
+                result.reboot_scheduled = result.outcome != "failed"
+                    && should_reboot(
+                        &request.reboot_policy,
+                        result.reboot_required,
+                        false,
+                        &request.scope,
+                    );
                 result.duration_ms = started.elapsed().as_millis() as u64;
-                result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+                result.inventory_refreshed =
+                    refresh_inventory(&context.progress, &context.inventory_refresh).await?;
                 result.output = tail(&output);
                 return Ok(result);
             }
         }
     }
     let before_step = helper_step(
-        &helper,
+        &context.helper,
         CyberSecurityAction::Versions,
         backend,
         scope,
@@ -714,15 +711,17 @@ async fn apply_inner(
         Duration::from_secs(60),
     )
     .await;
-    progress
+    context
+        .progress
         .report("versions", 20, Some("Reading installed package versions"))
         .await?;
     let before = parse_versions(backend, &before_step.stdout, &request.packages);
-    progress
+    context
+        .progress
         .report("upgrade", 50, Some("Applying security updates"))
         .await?;
     let upgrade = helper_step(
-        &helper,
+        &context.helper,
         CyberSecurityAction::Upgrade,
         backend,
         scope,
@@ -733,7 +732,7 @@ async fn apply_inner(
     output.push_str(&step_output(&upgrade));
     if upgrade.code != 0 && backend == "dpkg" {
         let recover = helper_step(
-            &helper,
+            &context.helper,
             CyberSecurityAction::ConfigureRecover,
             backend,
             scope,
@@ -742,7 +741,7 @@ async fn apply_inner(
         )
         .await;
         let audit = helper_step(
-            &helper,
+            &context.helper,
             CyberSecurityAction::Audit,
             backend,
             scope,
@@ -759,7 +758,7 @@ async fn apply_inner(
         output.push_str(&step_output(&audit));
     }
     let after_step = helper_step(
-        &helper,
+        &context.helper,
         CyberSecurityAction::Versions,
         backend,
         scope,
@@ -767,7 +766,8 @@ async fn apply_inner(
         Duration::from_secs(60),
     )
     .await;
-    progress
+    context
+        .progress
         .report("verify", 85, Some("Checking the installed versions"))
         .await?;
     let after = parse_versions(backend, &after_step.stdout, &request.packages);
@@ -803,7 +803,8 @@ async fn apply_inner(
             !result.updated.is_empty(),
             &request.scope,
         );
-    result.inventory_refreshed = refresh_inventory(&inventory_refresh).await;
+    result.inventory_refreshed =
+        refresh_inventory(&context.progress, &context.inventory_refresh).await?;
     result.duration_ms = started.elapsed().as_millis() as u64;
     result.output = tail(&output);
     Ok(result)
@@ -820,11 +821,15 @@ fn should_reboot(policy: &RebootPolicy, required: bool, changed: bool, scope: &P
     }
 }
 
-async fn simulate(raw: Value, helper: HelperClient) -> Result<Value, HandlerError> {
-    let request =
-        parse_simulate_request(&raw).map_err(|error| HandlerError::Message(error.to_string()))?;
-    let started = std::time::Instant::now();
-    if PATCH_RUNNING.load(Ordering::Acquire) {
+async fn simulate(
+    raw: Value,
+    helper: HelperClient,
+    patch_lane: Arc<Mutex<()>>,
+) -> Result<Value, HandlerError> {
+    let request = parse_simulate_request(&raw)
+        .map_err(|error| HandlerError::InvalidRequest(error.to_string()))?;
+    let _lane = patch_lane.try_lock().ok();
+    if _lane.is_none() {
         return serde_json::to_value(SimulateResult {
             simulate: true,
             simulation_uuid: request.simulation_uuid,
@@ -833,7 +838,7 @@ async fn simulate(raw: Value, helper: HelperClient) -> Result<Value, HandlerErro
             plan: SimulationPlan::default(),
             updates: Vec::new(),
             reboot_likely: false,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: 0,
             output: String::new(),
             error: Some(
                 "A security patch is running on this server; simulate again when it ends".into(),
@@ -841,6 +846,7 @@ async fn simulate(raw: Value, helper: HelperClient) -> Result<Value, HandlerErro
         })
         .map_err(|error| HandlerError::Message(error.to_string()));
     }
+    let started = std::time::Instant::now();
     let backend = linux_package_manager();
     let Some(backend) = backend else {
         return serde_json::to_value(SimulateResult {
@@ -1164,6 +1170,16 @@ mod tests {
         value["scope"] = serde_json::json!("reboot");
         value["kbs"] = serde_json::json!(["KB1234"]);
         assert!(parse_patch_request(&value).is_err());
+    }
+
+    #[test]
+    fn invalid_patch_payload_uses_typed_handler_error() {
+        let mut value = valid_patch("findings");
+        value["packages"] = serde_json::json!("openssl");
+        let error = parse_patch_request(&value)
+            .map_err(|error| HandlerError::InvalidRequest(error.to_string()))
+            .expect_err("invalid package list");
+        assert!(matches!(error, HandlerError::InvalidRequest(_)));
     }
 
     #[test]
