@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -26,6 +28,7 @@ pub const PACKAGE_MIN_SPACING: Duration = Duration::from_secs(600);
 pub const UPLOAD_MIN_SPACING: Duration = Duration::from_secs(300);
 pub const PAYLOAD_LIMIT: usize = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const CACHE_LIMIT: usize = PAYLOAD_LIMIT + 64 * 1024;
 const SECURITY_SLICE: &str = "mnscloud-security.slice";
 const PACKAGE_DB_PATHS: [&str; 5] = [
     "/var/lib/dpkg/status",
@@ -106,6 +109,58 @@ pub enum DueReason {
     First,
     Schedule,
     Packages,
+}
+
+#[allow(clippy::too_many_arguments)] // Pure decision over the scheduler state, tested directly.
+pub fn collection_due(
+    now: u128,
+    enabled: bool,
+    enabled_at: Option<u128>,
+    first_delay: Duration,
+    next_due: Option<u128>,
+    last_attempt: u128,
+    attempt_stamp: Option<&str>,
+    current_stamp: Option<(&str, u128)>,
+) -> Option<DueReason> {
+    if !enabled {
+        return None;
+    }
+    if next_due.is_none()
+        && now
+            >= enabled_at
+                .unwrap_or(now)
+                .saturating_add(first_delay.as_millis())
+    {
+        return Some(DueReason::First);
+    }
+    if next_due.is_some_and(|value| now >= value) {
+        return Some(DueReason::Schedule);
+    }
+    let (current, changed_at) = current_stamp?;
+    if attempt_stamp != Some(current)
+        && now >= last_attempt.saturating_add(PACKAGE_MIN_SPACING.as_millis())
+        && now >= changed_at.saturating_add(PACKAGE_SETTLE.as_millis())
+    {
+        return Some(DueReason::Packages);
+    }
+    None
+}
+
+static HEARTBEAT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (String, String)>>> = OnceLock::new();
+
+fn heartbeat_cache() -> &'static Mutex<HashMap<PathBuf, (String, String)>> {
+    HEARTBEAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn update_heartbeat_cache(path: &Path, value: Option<(String, String)>) {
+    let Ok(mut cache) = heartbeat_cache().lock() else {
+        return;
+    };
+    if let Some(value) = value {
+        cache.insert(path.to_path_buf(), value);
+    } else {
+        cache.remove(path);
+    }
 }
 
 fn clean(value: &str, limit: usize) -> Option<String> {
@@ -308,19 +363,10 @@ pub fn canonical(mut core: Core) -> (Core, bool) {
     let mut seen = HashSet::new();
     core.packages
         .retain(|p| seen.insert((p.name.clone(), p.version.clone(), p.arch.clone())));
-    core.packages.sort_by(|a, b| {
-        (&a.name, &a.version, &a.arch, &a.source).cmp(&(&b.name, &b.version, &b.arch, &b.source))
-    });
-    core.hotfixes.sort();
+    core.packages.sort_by(compare_packages);
+    core.hotfixes.sort_by(|a, b| compare_text(Some(a), Some(b)));
     core.hotfixes.dedup();
-    core.ports.sort_by(|a, b| {
-        (&a.protocol, &a.address, a.port, &a.process).cmp(&(
-            &b.protocol,
-            &b.address,
-            b.port,
-            &b.process,
-        ))
-    });
+    core.ports.sort_by(compare_ports);
     core.ports.dedup_by(|a, b| {
         a.protocol == b.protocol
             && a.address == b.address
@@ -333,6 +379,26 @@ pub fn canonical(mut core: Core) -> (Core, bool) {
     core.hotfixes.truncate(2_000);
     core.ports.truncate(2_000);
     (core, truncated)
+}
+
+fn compare_text(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+    let left = left.unwrap_or_default().encode_utf16();
+    let right = right.unwrap_or_default().encode_utf16();
+    left.cmp(right)
+}
+
+fn compare_packages(left: &Package, right: &Package) -> std::cmp::Ordering {
+    compare_text(Some(&left.name), Some(&right.name))
+        .then_with(|| compare_text(Some(&left.version), Some(&right.version)))
+        .then_with(|| compare_text(left.arch.as_deref(), right.arch.as_deref()))
+        .then_with(|| compare_text(left.source.as_deref(), right.source.as_deref()))
+}
+
+fn compare_ports(left: &Port, right: &Port) -> std::cmp::Ordering {
+    compare_text(Some(&left.protocol), Some(&right.protocol))
+        .then_with(|| compare_text(Some(&left.address), Some(&right.address)))
+        .then_with(|| left.port.cmp(&right.port))
+        .then_with(|| compare_text(left.process.as_deref(), right.process.as_deref()))
 }
 pub fn inventory_hash(core: &Core) -> String {
     let bytes = match serde_json::to_vec(core) {
@@ -362,7 +428,9 @@ async fn executable(name: &str) -> Option<String> {
         "/bin",
     ] {
         let path = format!("{dir}/{name}");
-        if fs::metadata(&path).await.ok().is_some_and(|m| m.is_file()) {
+        if fs::metadata(&path).await.ok().is_some_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        }) {
             return Some(path);
         }
     }
@@ -574,6 +642,16 @@ async fn read_limited(path: &str) -> Option<String> {
         .ok()
         .map(|v| String::from_utf8_lossy(&v).to_string())
 }
+
+async fn read_cache(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take((CACHE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    (bytes.len() <= CACHE_LIMIT).then_some(bytes)
+}
 async fn exists(path: &str) -> bool {
     fs::metadata(path).await.ok().is_some_and(|m| m.is_file())
 }
@@ -621,8 +699,12 @@ pub fn memory_peak(value: Option<String>) -> Option<u64> {
     value?.trim().parse().ok()
 }
 pub async fn collect() -> Result<Payload, String> {
-    let started = std::time::Instant::now();
     let mut runner = Runner::new().await;
+    collect_with_runner(&mut runner).await
+}
+
+async fn collect_with_runner(runner: &mut Runner) -> Result<Payload, String> {
+    let started = std::time::Instant::now();
     let release = read_limited("/etc/os-release")
         .await
         .or(read_limited("/usr/lib/os-release").await)
@@ -638,7 +720,8 @@ pub async fn collect() -> Result<Payload, String> {
         .and_then(|r| (r.0 == 0).then(|| clean(&r.1, 32)).flatten());
     let (package_manager, packages, reboot_required) = if exists("/var/lib/dpkg/status").await {
         if let Some(dpkg) = executable("dpkg-query").await {
-            let r = runner.run(&dpkg, &["-W", "--showformat=${db:Status-Abbrev}\t${Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n"]).await?;
+            let format = "--showformat=${db:Status-Abbrev}\t${Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n";
+            let r = runner.run(&dpkg, &["-W", format]).await?;
             if r.0 != 0 {
                 return Err(format!("dpkg-query exited with {}", r.0));
             }
@@ -750,7 +833,7 @@ pub async fn collect_accounted() -> Result<Payload, String> {
         None
     };
     let (before, _) = accounting(&mut runner, group.as_deref()).await;
-    let mut payload = collect().await?;
+    let mut payload = collect_with_runner(&mut runner).await?;
     let (after, memory) = accounting(&mut runner, group.as_deref()).await;
     payload.footprint.cpu_ms = before
         .zip(after)
@@ -802,32 +885,15 @@ pub async fn package_stamp() -> Option<(String, u128)> {
     }
     (!parts.is_empty()).then(|| (parts.join("|"), latest))
 }
-pub fn heartbeat_field(cache: &Path) -> HeartbeatField {
-    let Ok(bytes) = std::fs::read(cache) else {
-        return HeartbeatField {
-            supported: true,
-            hash: None,
-            collected_at: None,
-        };
-    };
-    let Ok(cache) = serde_json::from_slice::<Cache>(&bytes) else {
-        return HeartbeatField {
-            supported: true,
-            hash: None,
-            collected_at: None,
-        };
-    };
-    if !valid_hash(&cache.hash) || parse_timestamp_ms(&cache.collected_at).is_none() {
-        return HeartbeatField {
-            supported: true,
-            hash: None,
-            collected_at: None,
-        };
-    }
+pub fn heartbeat_field(path: &Path) -> HeartbeatField {
+    let value = heartbeat_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(path).cloned());
     HeartbeatField {
         supported: true,
-        hash: Some(cache.hash),
-        collected_at: Some(cache.collected_at),
+        hash: value.as_ref().map(|value| value.0.clone()),
+        collected_at: value.map(|value| value.1),
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -980,7 +1046,7 @@ async fn upload_if_due(
     {
         return;
     }
-    let Ok(bytes) = fs::read(path).await else {
+    let Some(bytes) = read_cache(path).await else {
         return;
     };
     let Ok(cache) = serde_json::from_slice::<Cache>(&bytes) else {
@@ -1031,7 +1097,7 @@ pub async fn refresh_now(
     state.collecting = true;
     let now = now_ms();
     let stamp = package_stamp().await;
-    let result = collect().await;
+    let result = collect_accounted().await;
     state.collecting = false;
     let Ok(payload) = result else {
         eprintln!("security inventory refresh after a change failed");
@@ -1057,6 +1123,7 @@ pub async fn refresh_now(
         return false;
     }
     state.meta = Some((cache.hash, cache.collected_at));
+    update_heartbeat_cache(path, state.meta.clone());
     state.blocked_hash = None;
     state.last_upload = 0;
     upload_if_due(client, identity, path, state).await;
@@ -1069,10 +1136,12 @@ pub async fn run_worker(
     mut answers: mpsc::Receiver<serde_json::Value>,
 ) {
     let mut state = State::default();
-    if let Ok(bytes) = fs::read(&cache_path).await {
+    update_heartbeat_cache(&cache_path, None);
+    if let Some(bytes) = read_cache(&cache_path).await {
         if let Ok(cache) = serde_json::from_slice::<Cache>(&bytes) {
             if valid_hash(&cache.hash) && parse_timestamp_ms(&cache.collected_at).is_some() {
                 state.meta = Some((cache.hash.clone(), cache.collected_at.clone()));
+                update_heartbeat_cache(&cache_path, state.meta.clone());
                 state.last_attempt = parse_timestamp_ms(&cache.collected_at)
                     .unwrap_or(0)
                     .min(now_ms());
@@ -1093,9 +1162,95 @@ pub async fn run_worker(
     let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.tick().await;
     loop {
-        tokio::select! { answer = answers.recv() => { let Some(answer) = answer else { return }; if answer.get("__refreshNow").and_then(serde_json::Value::as_bool) == Some(true) { let _ = refresh_now(&client, &identity, &cache_path, &mut state).await; continue; } let field = answer.get("data").and_then(|v| v.get("securityInventory")); if field.and_then(|v| v.get("enabled")).and_then(serde_json::Value::as_bool) != Some(true) { state.enabled = false; state.meta = None; state.next_due = None; state.attempt_stamp = None; let _ = fs::remove_file(&cache_path).await; continue; }
-        if !state.enabled { state.enabled = true; state.enabled_at = Some(now_ms()); state.first_delay = Duration::from_millis((random_unit().await * FIRST_DELAY.as_millis() as f64) as u64); }
-        if field.and_then(|v| v.get("needsFull")).and_then(serde_json::Value::as_bool) == Some(true) { upload_if_due(&client, &identity, &cache_path, &mut state).await; } }, _ = interval.tick() => { if !state.enabled || state.collecting { continue; } let now = now_ms(); let current = package_stamp().await; let due = (state.next_due.is_none() && now >= state.enabled_at.unwrap_or(now).saturating_add(state.first_delay.as_millis())) || state.next_due.is_some_and(|v| now >= v) || current.as_ref().zip(state.attempt_stamp.as_ref()).is_some_and(|(new, old)| new.0 != *old && now >= state.last_attempt.saturating_add(PACKAGE_MIN_SPACING.as_millis()) && now >= new.1.saturating_add(PACKAGE_SETTLE.as_millis())); if due { state.last_attempt = now; state.attempt_stamp = current.map(|v| v.0); state.next_due = Some(now.saturating_add(FULL_INTERVAL.as_millis()).saturating_add((random_unit().await * JITTER.as_millis() as f64) as u128)); state.collecting = true; if let Ok(payload) = collect().await { let cache = Cache { format: Some(INVENTORY_FORMAT), hash: payload.hash.clone(), collected_at: payload.collected_at.clone(), db_stamp: state.attempt_stamp.clone(), payload }; if write_cache(&cache_path, &cache).await.is_ok() { state.meta = Some((cache.hash, cache.collected_at)); state.blocked_hash = None; } } state.collecting = false; } } }
+        tokio::select! {
+            answer = answers.recv() => {
+                let Some(answer) = answer else {
+                    return;
+                };
+                if answer
+                    .get("__refreshNow")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    let _ = refresh_now(&client, &identity, &cache_path, &mut state).await;
+                    continue;
+                }
+                let field = answer.get("data").and_then(|value| value.get("securityInventory"));
+                let enabled = field
+                    .and_then(|value| value.get("enabled"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if !enabled {
+                    state.enabled = false;
+                    state.meta = None;
+                    state.next_due = None;
+                    state.attempt_stamp = None;
+                    update_heartbeat_cache(&cache_path, None);
+                    let _ = fs::remove_file(&cache_path).await;
+                    continue;
+                }
+                if !state.enabled {
+                    state.enabled = true;
+                    state.enabled_at = Some(now_ms());
+                    state.first_delay = Duration::from_millis(
+                        (random_unit().await * FIRST_DELAY.as_millis() as f64) as u64,
+                    );
+                }
+                let needs_full = field
+                    .and_then(|value| value.get("needsFull"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if needs_full {
+                    upload_if_due(&client, &identity, &cache_path, &mut state).await;
+                }
+            }
+            _ = interval.tick() => {
+                if !state.enabled || state.collecting {
+                    continue;
+                }
+                let now = now_ms();
+                let current = package_stamp().await;
+                let current_ref = current
+                    .as_ref()
+                    .map(|value| (value.0.as_str(), value.1));
+                let due = collection_due(
+                    now,
+                    state.enabled,
+                    state.enabled_at,
+                    state.first_delay,
+                    state.next_due,
+                    state.last_attempt,
+                    state.attempt_stamp.as_deref(),
+                    current_ref,
+                );
+                if due.is_none() {
+                    continue;
+                }
+                state.last_attempt = now;
+                state.attempt_stamp = current.map(|value| value.0);
+                state.next_due = Some(
+                    now.saturating_add(FULL_INTERVAL.as_millis()).saturating_add(
+                        (random_unit().await * JITTER.as_millis() as f64) as u128,
+                    ),
+                );
+                state.collecting = true;
+                if let Ok(payload) = collect_accounted().await {
+                    let cache = Cache {
+                        format: Some(INVENTORY_FORMAT),
+                        hash: payload.hash.clone(),
+                        collected_at: payload.collected_at.clone(),
+                        db_stamp: state.attempt_stamp.clone(),
+                        payload,
+                    };
+                    if write_cache(&cache_path, &cache).await.is_ok() {
+                        state.meta = Some((cache.hash, cache.collected_at));
+                        state.blocked_hash = None;
+                        update_heartbeat_cache(&cache_path, state.meta.clone());
+                    }
+                }
+                state.collecting = false;
+            }
+        }
     }
 }
 
@@ -1112,6 +1267,125 @@ mod tests {
         assert_eq!(packages[0].source_version.as_deref(), Some("3.0.1"));
         let ports = parse_ss("tcp LISTEN 0 10 0.0.0.0:22 *:* users:((\"sshd\\\"name\",pid=1))\n");
         assert_eq!(ports[0].port, 22);
+    }
+
+    #[test]
+    fn rpm_apk_and_ss_linux_vectors() {
+        let rpm = parse_rpm(
+            "openssl-libs\t1:3.0.7-27.el9\tx86_64\topenssl.src.rpm\n\
+             gpg-pubkey\t0:ignored\t(none)\t(none)\n\
+             bash\t0:5.1.8-9.el9\tx86_64\tbash.src.rpm\n",
+        );
+        assert_eq!(rpm.len(), 2);
+        assert_eq!(rpm[0].version, "1:3.0.7-27.el9");
+
+        let apk = parse_apk(
+            "P:musl\nV:1.2.5-r0\nA:x86_64\no:musl\n\n\
+             P:busybox\nV:1.36.1-r29\nA:x86_64\no:busybox\n\n\
+             P:incomplete\n",
+        );
+        assert_eq!(apk.len(), 2);
+        assert_eq!(apk[1].name, "busybox");
+
+        let ports = parse_ss(
+            "udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* \
+             users:((\"systemd-resolve\",pid=1))\n\
+             tcp LISTEN 0 10 [fe80::1%eth0]:8080 [::]:*\n\
+             tcp LISTEN 0 10 *:443 *:* users:((\"nginx\",pid=1))\n",
+        );
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].address, "127.0.0.53");
+        assert_eq!(ports[1].address, "fe80::1");
+        assert_eq!(ports[2].process.as_deref(), Some("nginx"));
+    }
+
+    #[test]
+    fn canonical_hash_is_stable_and_uses_utf16_order() {
+        let make_package = |name: &str| Package {
+            name: name.to_string(),
+            version: "1".to_string(),
+            arch: None,
+            source: None,
+            source_version: None,
+        };
+        let mut core = Core {
+            os: OsInfo {
+                family: Some("linux".to_string()),
+                id: Some("debian".to_string()),
+                version_id: Some("12".to_string()),
+                codename: None,
+                name: None,
+                kernel: None,
+                arch: None,
+                build: None,
+                ubr: None,
+                display_version: None,
+            },
+            package_manager: Some("dpkg".to_string()),
+            packages: vec![make_package("\u{e000}"), make_package("\u{10000}")],
+            hotfixes: Vec::new(),
+            ports: Vec::new(),
+            reboot_required: Some(false),
+        };
+        let (sorted, truncated) = canonical(core.clone());
+        assert!(!truncated);
+        assert_eq!(sorted.packages[0].name, "\u{10000}");
+        let first_hash = inventory_hash(&sorted);
+        core.packages.reverse();
+        let (reversed, _) = canonical(core);
+        assert_eq!(first_hash, inventory_hash(&reversed));
+        assert_eq!(first_hash.len(), 64);
+    }
+
+    #[test]
+    fn scheduler_and_helpers_match_reference_behavior() {
+        let now = 2_000_000_000u128;
+        assert_eq!(
+            collection_due(now, false, Some(now), Duration::ZERO, None, 0, None, None,),
+            None,
+        );
+        assert_eq!(
+            collection_due(
+                now + FIRST_DELAY.as_millis(),
+                true,
+                Some(now),
+                FIRST_DELAY,
+                None,
+                0,
+                None,
+                None,
+            ),
+            Some(DueReason::First),
+        );
+        assert_eq!(
+            collection_due(
+                now,
+                true,
+                Some(now),
+                Duration::ZERO,
+                Some(now),
+                0,
+                Some("old"),
+                Some(("new", now - PACKAGE_SETTLE.as_millis())),
+            ),
+            Some(DueReason::Schedule),
+        );
+        assert_eq!(
+            http_status("/agent/inventory returned HTTP 429: too often"),
+            Some(429)
+        );
+        assert_eq!(http_status("network down"), None);
+        assert_eq!(parse_control_group("/a/../etc"), None);
+        assert_eq!(
+            parse_control_group("/system.slice/job/mnscloud.slice/mnscloud-security.slice"),
+            Some("/sys/fs/cgroup/system.slice/job/mnscloud.slice/mnscloud-security.slice".into()),
+        );
+        assert_eq!(
+            cpu_usecs(Some("usage_usec 410123\nuser_usec 1".into())),
+            Some(410123)
+        );
+        assert_eq!(memory_peak(Some("85000\n".into())), Some(85000));
+        assert_eq!(PAYLOAD_LIMIT, 4 * 1024 * 1024);
     }
     #[test]
     fn canonical_first_occurrence_and_timestamp_validation() {

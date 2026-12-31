@@ -672,7 +672,20 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                             );
                         }
                         let api_acknowledged = if !marker.job_uuid.is_empty() {
-                            let result = serde_json::json!({"product":"mnscloud-agent-rust","targetRef":marker.target_ref.unwrap_or_else(|| format!("v{}", marker.version)),"targetVersion":marker.version,"targetBuildRef":marker.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""});
+                            let result = serde_json::json!({
+                                "product": "mnscloud-agent-rust",
+                                "targetRef": marker
+                                    .target_ref
+                                    .unwrap_or_else(|| format!("v{}", marker.version)),
+                                "targetVersion": marker.version,
+                                "targetBuildRef": marker.target_build_ref,
+                                "installedRuntime": null,
+                                "scheduled": true,
+                                "diskCheck": null,
+                                "housekeeping": null,
+                                "stdout": "",
+                                "stderr": "",
+                            });
                             client
                                 .complete(
                                     &CompleteRequest {
@@ -1050,9 +1063,18 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
             )
             .await
             .map_err(HandlerError::Message)?;
-            Ok(
-                serde_json::json!({"product":"mnscloud-agent-rust","targetRef":target_ref,"targetVersion":version,"targetBuildRef":job.target_build_ref,"installedRuntime":null,"scheduled":true,"diskCheck":null,"housekeeping":null,"stdout":"","stderr":""}),
-            )
+            Ok(serde_json::json!({
+                "product": "mnscloud-agent-rust",
+                "targetRef": target_ref,
+                "targetVersion": version,
+                "targetBuildRef": job.target_build_ref,
+                "installedRuntime": null,
+                "scheduled": true,
+                "diskCheck": null,
+                "housekeeping": null,
+                "stdout": "",
+                "stderr": "",
+            }))
         })
     }
 }
