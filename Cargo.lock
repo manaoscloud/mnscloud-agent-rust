@@ -45,10 +45,14 @@ dependencies = [
  "agent-rust-core",
  "agent-rust-helper",
  "agent-rust-host",
+ "base64 0.22.1",
  "futures-util",
+ "regex",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1335,6 +1339,18 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "serde_json",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

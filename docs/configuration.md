@@ -21,3 +21,16 @@ intentionally not accepted yet; they will not silently change Rust behavior.
 creates it mode 0600 for the agent user and the agent removes it after successful enrollment.
 The legacy inline `enrollment_token` key remains accepted for compatibility but installers never write it.
 The `run` command accepts `--config` and `--identity` overrides for tests. Tokens are never logged.
+
+For development labs only, `environment=dev` and `shadow_mode=true` enable a shadow Agent. Shadow mode
+still enrolls, heartbeats, reports host data and declares non-shipping capabilities, but it never calls
+the lease endpoint and never starts the journal shipper. It is refused unless the API hostname is on the
+compiled-in development allowlist (`dev1.publichost.cloud`, `dev.publichost.cloud`, or a local test host);
+the setting is never silently treated as normal mode.
+
+On Linux, when `journalctl` is installed, the Agent dynamically declares
+`mnscloud.logs.journal.ship.v1` and fetches its revisioned source configuration from the API. The
+shipper runs unprivileged, validates and fingerprints the configured CA before TLS, persists cursors
+under the state directory, and masks common credentials best-effort. A host user must be able to read
+the journal; installers add `mnscloud-agent` to `systemd-journal` when that group exists (some
+distributions use `adm` instead and require an operator-managed group adjustment).

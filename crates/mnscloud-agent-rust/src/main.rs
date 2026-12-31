@@ -7,10 +7,11 @@ use agent_rust_core::{
 };
 use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
-    DnsMonitorHandler, DnsProbeHandler, DnsUpdateDeclaration, FilesystemTransferHandler,
-    HandlerError, HandlerJob, HandlerRegistry, LinuxPackageInstallHandler,
-    LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter, RealDnsNetwork,
-    JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
+    fetch_journal_config, DnsMonitorHandler, DnsProbeHandler, DnsUpdateDeclaration,
+    FilesystemTransferHandler, HandlerError, HandlerJob, HandlerRegistry, JournalShipDeclaration,
+    JournalShipManager, LinuxPackageInstallHandler, LinuxServiceManageHandler, LinuxStatusHandler,
+    LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
+    SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -277,6 +278,14 @@ fn install(args: installer::InstallArgs) -> Result<(), InstallError> {
         .ok_or("mnscloud-agent user was not created")?;
     let agent_group = nix::unistd::Group::from_name("mnscloud-agent")?
         .ok_or("mnscloud-agent group was not created")?;
+    if nix::unistd::Group::from_name("systemd-journal")?.is_some() {
+        let status = std::process::Command::new("usermod")
+            .args(["-a", "-G", "systemd-journal", "mnscloud-agent"])
+            .status()?;
+        if !status.success() {
+            return Err("could not add mnscloud-agent to systemd-journal".into());
+        }
+    }
     let helper_config = agent_rust_helper::HelperConfig {
         agent_uid: agent_user.uid.as_raw(),
         root_state_dir: agent_rust_helper::DEFAULT_ROOT_STATE_DIR.into(),
@@ -466,11 +475,13 @@ fn run(config_path: &str, identity_path: Option<&str>) -> ! {
 }
 
 async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
+    config.validate_shadow_mode()?;
     eprintln!(
-        "agent started: version={} implementation=rust target={} update_source={}",
+        "agent started: version={} implementation=rust target={} update_source={} shadow_mode={}",
         AGENT_VERSION,
         agent_rust_helper::BUILD_TARGET,
-        &config.update_source
+        &config.update_source,
+        config.shadow_mode
     );
     let client = ProtocolClient::new(&config)?;
     let mut stored = identity::load(&config.identity_path)?;
@@ -552,6 +563,27 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             Duration::from_secs(10),
         ),
     }));
+    registry.register(Arc::new(LogsConfigRefreshHandler));
+    let journal_available = cfg!(target_os = "linux")
+        && !config.shadow_mode
+        && tokio::process::Command::new("journalctl")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false);
+    let mut journal_manager = if journal_available {
+        registry.register(Arc::new(JournalShipDeclaration));
+        Some(JournalShipManager::new(
+            config.state_dir.clone(),
+            identity.agent_token.clone(),
+        ))
+    } else {
+        None
+    };
+    let mut last_journal_fetch = std::time::Instant::now() - Duration::from_secs(60);
     // API failures never stop the process: they are retried with full-jitter backoff (1 s to 60 s).
     let mut failures = 0;
     let heartbeat_path = config.state_dir.join("last-heartbeat");
@@ -565,6 +597,26 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         }
         if fs::write(&heartbeat_path, format!("{}\n", unix_timestamp())).is_ok() {
             let _ = fs::set_permissions(&heartbeat_path, fs::Permissions::from_mode(0o600));
+        }
+        if let Some(manager) = journal_manager.as_mut() {
+            if last_journal_fetch.elapsed() >= Duration::from_secs(60) {
+                last_journal_fetch = std::time::Instant::now();
+                match fetch_journal_config(
+                    &config.api_base,
+                    &identity.agent_token,
+                    &identity.agent_uuid,
+                    config.request_timeout_ms,
+                )
+                .await
+                {
+                    Ok(journal_config) => {
+                        if let Err(error) = manager.apply(journal_config).await {
+                            eprintln!("journal shipping configuration failed: {error}");
+                        }
+                    }
+                    Err(error) => eprintln!("journal shipping configuration fetch failed: {error}"),
+                }
+            }
         }
         if let Ok(bytes) = fs::read(config.state_dir.join("pending-update.json")) {
             if let Ok(marker) = serde_json::from_slice::<update::PendingUpdate>(&bytes) {
@@ -703,6 +755,10 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     }
                 }
             }
+        }
+        if config.shadow_mode {
+            tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
+            continue;
         }
         let lease = tokio::select! { result = client.lease(&identity) => result, _ = shutdown_signal() => return Ok(()) };
         let lease = match lease {
