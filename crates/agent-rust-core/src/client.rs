@@ -331,6 +331,7 @@ mod tests {
                     job_type: "x".into(),
                     lease_token: None,
                     result: None,
+                    extra: None,
                     message: None,
                 },
                 &id,

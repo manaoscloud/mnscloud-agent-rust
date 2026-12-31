@@ -9,6 +9,7 @@ pub use dns::{DnsMonitorHandler, DnsProbeHandler, RealDnsNetwork};
 pub mod journal_ship;
 pub use journal_ship::{
     fetch_journal_config, JournalShipDeclaration, JournalShipManager, LogsConfigRefreshHandler,
+    LOGS_REFRESH_JOB_TYPE,
 };
 pub mod crypto;
 
