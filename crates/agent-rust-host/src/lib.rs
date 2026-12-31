@@ -12,6 +12,14 @@ use std::{
 pub const OS_RELEASE_PATH: &str = "/etc/os-release";
 pub const KERNEL_RELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
 
+pub fn hostname() -> String {
+    fs::read_to_string("/etc/hostname")
+        .map(|value| value.trim().to_owned())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "mnscloud-agent-rust".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsRelease {
     pub id: Option<String>,
@@ -40,6 +48,24 @@ pub fn kernel_release_from(path: impl AsRef<Path>) -> io::Result<String> {
 }
 pub fn kernel_release() -> io::Result<String> {
     kernel_release_from(KERNEL_RELEASE_PATH)
+}
+
+pub fn load_average() -> [f64; 3] {
+    let values = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|value| {
+            value
+                .split_whitespace()
+                .take(3)
+                .filter_map(|part| part.parse::<f64>().ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    [
+        values.first().copied().unwrap_or(0.0),
+        values.get(1).copied().unwrap_or(0.0),
+        values.get(2).copied().unwrap_or(0.0),
+    ]
 }
 pub fn os_release() -> io::Result<OsRelease> {
     fs::read_to_string(OS_RELEASE_PATH).map(|v| parse_os_release(&v))

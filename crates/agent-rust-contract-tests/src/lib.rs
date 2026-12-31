@@ -65,9 +65,12 @@ mod tests {
     fn every_golden_fixture_has_expected_result() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/agent-protocol/v1/fixtures");
-        for area in ["protocol"] {
+        for area in ["protocol", "capabilities"] {
             for fixture in files(&root.join(area)) {
                 let name = fixture.file_name().unwrap().to_string_lossy();
+                if !name.starts_with("valid-") && !name.starts_with("schema-invalid-") {
+                    continue;
+                }
                 assert_eq!(
                     validate(&fixture),
                     name.starts_with("valid-"),

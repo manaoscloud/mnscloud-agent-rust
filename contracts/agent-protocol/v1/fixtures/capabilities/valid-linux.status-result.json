@@ -1,0 +1,8 @@
+{
+  "hostname": "agent-01.example.invalid", "os": "linux", "osId": "debian", "osVersionId": "13",
+  "kernel": "6.12.0-example", "libc": "glibc", "libcVersion": null, "uptimeSeconds": 42,
+  "load": {"one": 0.25, "five": 0.5, "fifteen": 0.75},
+  "memoryTotalBytes": 1073741824, "memoryAvailableBytes": 536870912,
+  "filesystems": [{"name": "/", "totalBytes": 10737418240, "availableBytes": 5368709120, "usagePercent": 50.0}],
+  "version": "0.1.0", "implementation": "rust"
+}

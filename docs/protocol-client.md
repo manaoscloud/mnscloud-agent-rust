@@ -22,8 +22,8 @@ set, including `mnscloud.agent.update`.
 Leases send `limit: 1` and `waitSeconds: 20`; R1 has one in-flight lane and settles that job before
 leasing again. Progress, complete, and fail preserve `jobType` and the lease token at the request-envelope level.
 
-`linux.status` verdict: not registered in R1a. The Deno reference has no `linux.status` handler, and
-the shared capability index explicitly records it as a feature gate with `denoHandler: null` and
-`portedIn: "R3"` (`contracts/agent-protocol/v1/capabilities.json`). Consequently heartbeat
-capabilities include the R1c update handler; `linux.status` remains absent until a later phase adds
-that real handler.
+`linux.status` is a Rust-only R3 read-only job. Its payload is an empty object and its result is
+collected from the existing host metrics/snapshot sources: hostname, Linux OS identity, kernel/libc,
+uptime, load, memory, bounded filesystems, and the Rust Agent version/implementation. It performs no
+privileged operations. The Deno reference has no job handler, so `denoHandler` remains null in the
+shared capability index.
