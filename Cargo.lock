@@ -65,6 +65,8 @@ name = "agent-rust-handlers-cyber"
 version = "0.1.0"
 dependencies = [
  "agent-rust-core",
+ "agent-rust-handlers-base",
+ "agent-rust-helper",
  "reqwest",
  "serde",
  "serde_json",

@@ -14,7 +14,7 @@ use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 pub const INVENTORY_FORMAT: u32 = 2;
@@ -37,6 +37,10 @@ const PACKAGE_DB_PATHS: [&str; 5] = [
     "/usr/lib/sysimage/rpm/rpmdb.sqlite",
     "/lib/apk/db/installed",
 ];
+
+pub struct RefreshRequest {
+    pub response: oneshot::Sender<bool>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -703,6 +707,22 @@ pub async fn collect() -> Result<Payload, String> {
     collect_with_runner(&mut runner).await
 }
 
+/// Reuses the inventory reboot markers without collecting the full inventory.
+pub async fn reboot_required() -> bool {
+    if exists("/var/run/reboot-required").await {
+        return true;
+    }
+    let Some(checker) = executable("needs-restarting").await else {
+        return false;
+    };
+    Runner::new()
+        .await
+        .run(&checker, &["-r"])
+        .await
+        .map(|(code, _, _)| code == 1)
+        .unwrap_or(false)
+}
+
 async fn collect_with_runner(runner: &mut Runner) -> Result<Payload, String> {
     let started = std::time::Instant::now();
     let release = read_limited("/etc/os-release")
@@ -1158,6 +1178,7 @@ pub async fn run_worker(
     identity: StoredIdentity,
     cache_path: PathBuf,
     mut answers: mpsc::Receiver<serde_json::Value>,
+    mut refreshes: mpsc::Receiver<RefreshRequest>,
 ) {
     let mut state = State::default();
     update_heartbeat_cache(&cache_path, None);
@@ -1187,6 +1208,13 @@ pub async fn run_worker(
     interval.tick().await;
     loop {
         tokio::select! {
+            request = refreshes.recv() => {
+                let Some(request) = request else {
+                    continue;
+                };
+                let refreshed = refresh_now(&client, &identity, &cache_path, &mut state).await;
+                let _ = request.response.send(refreshed);
+            }
             answer = answers.recv() => {
                 let Some(answer) = answer else {
                     return;

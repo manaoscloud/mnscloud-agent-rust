@@ -116,6 +116,33 @@ pub enum Operation {
     DnsProductUpdate {
         target_ref: String,
     },
+    CyberSecurity {
+        action: CyberSecurityAction,
+        backend: String,
+        scope: CyberSecurityScope,
+        packages: Vec<String>,
+        timeout_seconds: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CyberSecurityAction {
+    Upgrade,
+    Simulate,
+    Audit,
+    ConfigureRecover,
+    Versions,
+    FreeDisk,
+    ScheduleReboot,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CyberSecurityScope {
+    All,
+    Security,
+    Packages,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,6 +247,7 @@ pub enum ResultValue {
     Packages(PackageResult),
     Filesystem(FilesystemResult),
     ProductUpdate(CommandStep),
+    CyberSecurity(CommandStep),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -377,6 +405,11 @@ fn bounded_response(response: &Response) -> Response {
                 }
             }
             ResultValue::ProductUpdate(step) => {
+                truncate_json_string(&mut step.label);
+                truncate_json_string(&mut step.stdout);
+                truncate_json_string(&mut step.stderr);
+            }
+            ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
                 truncate_json_string(&mut step.stdout);
                 truncate_json_string(&mut step.stderr);
@@ -650,6 +683,7 @@ async fn execute(
             ..
         } => Some(service_lock.clone()),
         Operation::DnsProductUpdate { .. } => Some(service_lock.clone()),
+        Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         _ => None,
     };
     let guard = if let Some(lock) = operation_lock {
@@ -762,6 +796,23 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::CyberSecurity {
+                action,
+                backend,
+                scope,
+                packages,
+                timeout_seconds,
+            } => match cyber_security_operation(
+                &config,
+                action,
+                &backend,
+                scope,
+                &packages,
+                operation_deadline.min(Instant::now() + Duration::from_secs(timeout_seconds)),
+            ) {
+                Ok(step) => Response::ok(ResultValue::CyberSecurity(step)),
+                Err((c, m)) => Response::error(c, m),
+            },
         }
     })
     .await
@@ -779,6 +830,11 @@ async fn execute(
 fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
     if matches!(operation, Operation::DnsProductUpdate { .. }) {
         DNS_UPDATE_TIMEOUT.max(default)
+    } else if let Operation::CyberSecurity {
+        timeout_seconds, ..
+    } = operation
+    {
+        default.max(Duration::from_secs((*timeout_seconds).min(9_000)))
     } else {
         default
     }
@@ -1997,7 +2053,7 @@ pub fn validate_package_name(package: &str) -> bool {
         && !package.starts_with('-')
         && package
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+._:-".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "+._:~-".contains(c))
 }
 
 fn validate_packages(packages: &[String]) -> Result<(), (ErrorCode, String)> {
@@ -2181,6 +2237,306 @@ fn package_operation(
     })
 }
 
+fn cyber_security_operation(
+    config: &HelperConfig,
+    action: CyberSecurityAction,
+    backend: &str,
+    scope: CyberSecurityScope,
+    packages: &[String],
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !matches!(backend, "dpkg" | "rpm" | "apk") {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "unsupported package manager".into(),
+        ));
+    }
+    if packages
+        .iter()
+        .any(|package| !validate_package_name(package))
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "package names are not allowlisted".into(),
+        ));
+    }
+    if action == CyberSecurityAction::Upgrade {
+        return cyber_security_upgrade(config, backend, scope, packages, deadline);
+    }
+    let (program, args) = cyber_security_argv(config, action, backend, scope, packages)?;
+    let output = run_bounded_until(config, &program, &args, deadline, true)?;
+    Ok(CommandStep {
+        label: format!("cyber-{action:?}").to_ascii_lowercase(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: tail_output(&output.stdout),
+        stderr: tail_output(&output.stderr),
+    })
+}
+
+fn cyber_security_upgrade(
+    config: &HelperConfig,
+    backend: &str,
+    scope: CyberSecurityScope,
+    packages: &[String],
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if packages.is_empty() {
+        return Err((ErrorCode::InvalidRequest, "no packages to update".into()));
+    }
+    let (program, args): (PathBuf, Vec<String>) = if backend == "dpkg" {
+        let mut args: Vec<String> = vec![
+            "-o".into(),
+            "DPkg::Lock::Timeout=300".into(),
+            "-q".into(),
+            "-y".into(),
+            "-o".into(),
+            "Dpkg::Options::=--force-confdef".into(),
+            "-o".into(),
+            "Dpkg::Options::=--force-confold".into(),
+            "install".into(),
+            "--only-upgrade".into(),
+            "--".into(),
+        ];
+        args.extend(packages.iter().cloned());
+        (config.apt_get_path.clone(), args)
+    } else if backend == "rpm" {
+        let program = if config.dnf_path.is_file() {
+            config.dnf_path.clone()
+        } else {
+            config.yum_path.clone()
+        };
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-q".into(),
+            "--refresh".into(),
+            "upgrade".into(),
+            "--".into(),
+        ];
+        args.extend(packages.iter().cloned());
+        (program, args)
+    } else if backend == "apk" {
+        let mut args: Vec<String> = vec!["upgrade".into(), "-q".into(), "--".into()];
+        args.extend(packages.iter().cloned());
+        (PathBuf::from("apk"), args)
+    } else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "unsupported package manager".into(),
+        ));
+    };
+    let mut prefix_stdout = Vec::new();
+    let mut prefix_stderr = Vec::new();
+    if backend == "dpkg" || backend == "apk" {
+        let refresh_program = if backend == "dpkg" {
+            config.apt_get_path.clone()
+        } else {
+            PathBuf::from("apk")
+        };
+        let refresh_args: Vec<String> = if backend == "dpkg" {
+            vec![
+                "-o".into(),
+                "DPkg::Lock::Timeout=300".into(),
+                "-q".into(),
+                "update".into(),
+            ]
+        } else {
+            vec!["update".into(), "-q".into()]
+        };
+        let (refresh_program, refresh_args) = low_priority_command(refresh_program, refresh_args);
+        let prefix = run_bounded_until(config, &refresh_program, &refresh_args, deadline, true)?;
+        let prefix_code = prefix.status.code().unwrap_or(-1);
+        let prefix_success = prefix.status.success();
+        prefix_stdout = prefix.stdout;
+        prefix_stderr = prefix.stderr;
+        if !prefix_success {
+            return Ok(CommandStep {
+                label: "cyber-refresh".into(),
+                code: prefix_code,
+                stdout: tail_output(&prefix_stdout),
+                stderr: tail_output(&prefix_stderr),
+            });
+        }
+    }
+    let (program, args) = low_priority_command(program, args);
+    let output = run_bounded_until(config, &program, &args, deadline, true)?;
+    let _ = scope;
+    let mut stdout = prefix_stdout;
+    stdout.extend(output.stdout);
+    let mut stderr = prefix_stderr;
+    stderr.extend(output.stderr);
+    Ok(CommandStep {
+        label: "cyber-upgrade".into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: tail_output(&stdout),
+        stderr: tail_output(&stderr),
+    })
+}
+
+fn low_priority_command(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
+    if !fixed_executable_available("nice") {
+        return (program, args);
+    }
+    let mut wrapped = vec!["-n".into(), "10".into()];
+    if fixed_executable_available("ionice") {
+        wrapped.extend(["ionice".into(), "-c2".into(), "-n7".into()]);
+    }
+    wrapped.push(program.to_string_lossy().into_owned());
+    wrapped.extend(args);
+    (PathBuf::from("nice"), wrapped)
+}
+
+fn fixed_executable_available(name: &str) -> bool {
+    [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    .iter()
+    .map(|directory| Path::new(directory).join(name))
+    .any(|path| {
+        path.metadata().ok().is_some_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        })
+    })
+}
+
+fn cyber_security_argv(
+    config: &HelperConfig,
+    action: CyberSecurityAction,
+    backend: &str,
+    scope: CyberSecurityScope,
+    packages: &[String],
+) -> Result<(PathBuf, Vec<String>), (ErrorCode, String)> {
+    let mut args = Vec::new();
+    let program = match action {
+        CyberSecurityAction::FreeDisk => {
+            args = vec!["-Pk".into(), "--".into(), "/var".into(), "/".into()];
+            PathBuf::from("df")
+        }
+        CyberSecurityAction::Audit => PathBuf::from("dpkg"),
+        CyberSecurityAction::ConfigureRecover => {
+            args = vec![
+                "--force-confdef".into(),
+                "--force-confold".into(),
+                "--configure".into(),
+                "-a".into(),
+            ];
+            PathBuf::from("dpkg")
+        }
+        CyberSecurityAction::ScheduleReboot => {
+            args = vec![
+                "-r".into(),
+                "+2".into(),
+                "MNSCloud: reboot after security updates".into(),
+            ];
+            PathBuf::from("shutdown")
+        }
+        CyberSecurityAction::Versions => {
+            if backend == "dpkg" {
+                args = vec![
+                    "-W".into(),
+                    "-f=${Package}\\t${Version}\\n".into(),
+                    "--".into(),
+                ];
+                args.extend(packages.iter().cloned());
+                config.dpkg_query_path.clone()
+            } else if backend == "rpm" {
+                args = vec![
+                    "-q".into(),
+                    "--qf".into(),
+                    "%{NAME}\\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\\n".into(),
+                    "--".into(),
+                ];
+                args.extend(packages.iter().cloned());
+                config.rpm_path.clone()
+            } else {
+                args = vec!["info".into(), "-v".into(), "--".into()];
+                args.extend(packages.iter().cloned());
+                PathBuf::from("apk")
+            }
+        }
+        CyberSecurityAction::Simulate => {
+            if packages.is_empty() {
+                return Err((ErrorCode::InvalidRequest, "no packages to simulate".into()));
+            }
+            if backend == "dpkg" {
+                args = vec![
+                    "-s".into(),
+                    "-q".into(),
+                    "-o".into(),
+                    "Debug::NoLocking=1".into(),
+                    "-o".into(),
+                    "Dir::Cache::pkgcache=".into(),
+                    "-o".into(),
+                    "Dir::Cache::srcpkgcache=".into(),
+                    "install".into(),
+                    "--only-upgrade".into(),
+                    "--".into(),
+                ];
+                args.extend(packages.iter().cloned());
+                config.apt_get_path.clone()
+            } else if backend == "rpm" {
+                args = vec![
+                    "--assumeno".into(),
+                    "-C".into(),
+                    "--setopt=color=never".into(),
+                    "upgrade".into(),
+                    "--".into(),
+                ];
+                args.extend(packages.iter().cloned());
+                if config.dnf_path.is_file() {
+                    config.dnf_path.clone()
+                } else {
+                    config.yum_path.clone()
+                }
+            } else {
+                args = vec!["upgrade".into(), "-s".into(), "--".into()];
+                args.extend(packages.iter().cloned());
+                PathBuf::from("apk")
+            }
+        }
+        CyberSecurityAction::Upgrade => {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "upgrade uses the package operation".into(),
+            ));
+        }
+    };
+    if matches!(
+        action,
+        CyberSecurityAction::Audit | CyberSecurityAction::ConfigureRecover
+    ) && backend != "dpkg"
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "dpkg recovery is only valid for dpkg".into(),
+        ));
+    }
+    if matches!(action, CyberSecurityAction::Upgrade) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid upgrade arguments".into(),
+        ));
+    }
+    let _ = scope;
+    Ok((program, args))
+}
+
+fn tail_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes).replace('\r', "");
+    let text = text.trim();
+    text.chars()
+        .rev()
+        .take(1_800)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
 fn truncate_output(bytes: &[u8]) -> String {
     let mut output =
         String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_OUTPUT_BYTES)]).into_owned();
@@ -2238,6 +2594,8 @@ fn run_bounded_until(
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("NEEDRESTART_MODE", "a")
         .env(
             "DEBIAN_FRONTEND",
             if package_environment {
@@ -3114,5 +3472,39 @@ mod framing_tests {
     #[test]
     fn response_limit_is_one_mib() {
         assert_eq!(MAX_RESPONSE_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn cyber_simulation_argv_is_fixed_and_read_only() {
+        let config = HelperConfig::default();
+        let (program, args) = cyber_security_argv(
+            &config,
+            CyberSecurityAction::Simulate,
+            "dpkg",
+            CyberSecurityScope::Packages,
+            &["openssl".into()],
+        )
+        .expect("simulation argv");
+        assert_eq!(program, config.apt_get_path);
+        assert_eq!(args.last().map(String::as_str), Some("openssl"));
+        assert!(args.iter().any(|arg| arg == "Debug::NoLocking=1"));
+        assert!(args.iter().any(|arg| arg == "--only-upgrade"));
+    }
+
+    #[test]
+    fn cyber_reboot_argv_is_fixed() {
+        let (program, args) = cyber_security_argv(
+            &HelperConfig::default(),
+            CyberSecurityAction::ScheduleReboot,
+            "dpkg",
+            CyberSecurityScope::All,
+            &[],
+        )
+        .expect("reboot argv");
+        assert_eq!(program, PathBuf::from("shutdown"));
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["-r", "+2", "MNSCloud: reboot after security updates"]
+        );
     }
 }
