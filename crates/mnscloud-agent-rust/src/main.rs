@@ -485,6 +485,9 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     );
     let client = ProtocolClient::new(&config)?;
     let mut stored = identity::load(&config.identity_path)?;
+    if config.shadow_mode && stored.is_some() {
+        identity::require_shadow_marker(&config.identity_path)?;
+    }
     if stored.is_none() {
         let enrollment_token = config.enrollment_token.clone().or_else(|| {
             fs::read_to_string(&config.enrollment_token_file)
@@ -520,6 +523,9 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     agent_token: agent_token.into(),
                 };
                 identity::store(&config.identity_path, &value)?;
+                if config.shadow_mode {
+                    identity::mark_shadow_identity(&config.identity_path)?;
+                }
                 clear_enrollment_uuid(&config.state_dir)?;
                 let _ = fs::remove_file(&config.enrollment_token_file);
                 stored = Some(value);

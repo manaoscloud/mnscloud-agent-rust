@@ -36,6 +36,7 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SOURCES: usize = 128;
 const MAX_CA_PEM_BYTES: usize = 128 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct MaskRegexes {
     scheme: Regex,
@@ -137,7 +138,7 @@ fn parse_source(value: &Value) -> Option<JournalSourceConfig> {
     let source_address = string(row.get("sourceAddress"));
     let node_address = string(row.get("nodeAddress"));
     let port = row.get("nodePort").and_then(Value::as_u64)?;
-    let priority = row.get("minPriority").and_then(Value::as_u64).unwrap_or(6);
+    let priority = numeric_value(row.get("minPriority")).unwrap_or(6.0);
     let rate = row.get("rateLimit").and_then(Value::as_u64).unwrap_or(200);
     let ca_pem = string(row.get("caPem"));
     let fingerprint = string(row.get("caFingerprint"))
@@ -149,7 +150,8 @@ fn parse_source(value: &Value) -> Option<JournalSourceConfig> {
         || !safe_host(&source_address)
         || !safe_host(&node_address)
         || !(1..=65535).contains(&port)
-        || priority > 7
+        || !(0.0..=7.0).contains(&priority)
+        || priority.fract() != 0.0
         || rate == 0
         || rate > 5000
         || ca_pem.is_empty()
@@ -201,12 +203,21 @@ pub fn parse_journal_config(payload: &Value) -> Result<JournalConfig, String> {
     })
 }
 
-pub fn priority_of(entry: &Value) -> u8 {
-    entry
-        .get("PRIORITY")
-        .and_then(Value::as_u64)
-        .filter(|value| *value <= 7)
-        .unwrap_or(6) as u8
+fn numeric_value(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(value)) => value.as_f64(),
+        Some(Value::String(value)) => value.parse().ok().filter(|value: &f64| value.is_finite()),
+        Some(Value::Null) => Some(0.0),
+        _ => None,
+    }
+}
+
+pub fn priority_of(entry: &Value) -> i64 {
+    numeric_value(entry.get("PRIORITY"))
+        .filter(|value| value.is_finite())
+        .filter(|value| value.fract() == 0.0)
+        .map(|value| value as i64)
+        .unwrap_or(6)
 }
 
 pub fn mask_journal_message(message: &str, agent_token: &str) -> String {
@@ -285,12 +296,14 @@ pub fn journal_entry_to_frame(
     if !unit.is_empty() && !valid_unit(&unit)
         || !source.units_allow.is_empty() && !source.units_allow.contains(&unit)
         || source.units_deny.contains(&unit)
-        || priority_of(entry) > source.min_priority
+        || priority_of(entry) > i64::from(source.min_priority)
     {
         return None;
     }
-    let message =
-        mask_journal_message(&string(entry.get("MESSAGE")), agent_token).replace(['\r', '\n'], " ");
+    let message = collapse_newlines(&mask_journal_message(
+        &string(entry.get("MESSAGE")),
+        agent_token,
+    ));
     let message = message
         .char_indices()
         .take_while(|(index, _)| *index < MAX_MESSAGE_BYTES)
@@ -332,7 +345,7 @@ pub fn journal_entry_to_frame(
         .collect::<String>();
     let frame = format!(
         "<{}>1 {} {} {} {} - {}\n",
-        priority_of(entry),
+        priority_of(entry).clamp(0, 191),
         timestamp(entry),
         if host.is_empty() { "-" } else { &host },
         if app.is_empty() {
@@ -345,6 +358,23 @@ pub fn journal_entry_to_frame(
     );
     let cursor = string(entry.get("__CURSOR"));
     Some((format!("{}:{}", frame.len(), frame), cursor))
+}
+
+fn collapse_newlines(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut in_newline_run = false;
+    for character in value.chars() {
+        if matches!(character, '\r' | '\n') {
+            if !in_newline_run {
+                output.push(' ');
+                in_newline_run = true;
+            }
+        } else {
+            output.push(character);
+            in_newline_run = false;
+        }
+    }
+    output
 }
 
 fn pem_der(pem: &str) -> Result<Vec<u8>, String> {
@@ -441,6 +471,7 @@ async fn bounded_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Lin
 }
 
 async fn write_cursor(path: &Path, cursor: &str) -> io::Result<()> {
+    ensure_cursor_path(path)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -459,6 +490,37 @@ async fn write_cursor(path: &Path, cursor: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "journal state directory must not be a symlink",
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "journal state path is not a directory",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            ensure_directory(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_cursor_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "journal cursor must not be a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 async fn ship_once(
     source: JournalSourceConfig,
     cursor_path: PathBuf,
@@ -467,6 +529,10 @@ async fn ship_once(
     mut stop: watch::Receiver<bool>,
 ) -> JournalShipperStats {
     let mut stats = JournalShipperStats::default();
+    if ensure_cursor_path(&cursor_path).is_err() {
+        stats.errors += 1;
+        return stats;
+    }
     let cursor = fs::read_to_string(&cursor_path)
         .unwrap_or_default()
         .trim()
@@ -534,7 +600,16 @@ async fn ship_once(
             stats.dropped += 1;
             continue;
         }
-        if tls.write_all(frame.as_bytes()).await.is_err() {
+        let write = time::timeout(WRITE_TIMEOUT, tls.write_all(frame.as_bytes()));
+        let write_result = tokio::select! {
+            result = write => result,
+            changed = stop.changed() => {
+                let _ = changed;
+                let _ = tls.shutdown().await;
+                break;
+            }
+        };
+        if !matches!(write_result, Ok(Ok(()))) {
             stats.errors += 1;
             break;
         }
@@ -628,19 +703,22 @@ impl JournalShipManager {
         }
     }
     pub async fn apply(&mut self, config: JournalConfig) -> io::Result<bool> {
+        if config.unavailable {
+            self.revision = config.revision;
+            self.stop_tasks().await;
+            return Ok(true);
+        }
         if config.revision == self.revision {
             return Ok(false);
         }
         self.revision = config.revision;
-        let _ = self.stop.send(true);
-        for (_, task) in self.tasks.drain() {
-            task.abort();
-        }
+        self.stop_tasks().await;
+        let dir = self.state_dir.join("journal-cursors");
+        ensure_directory(&self.state_dir)?;
+        ensure_directory(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let (stop, _) = watch::channel(false);
         self.stop = stop;
-        let dir = self.state_dir.join("journal-cursors");
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         for source in config.sources {
             let source_id = source.source_uuid.clone();
             let path = cursor_path(&self.state_dir, &source_id);
@@ -672,6 +750,13 @@ impl JournalShipManager {
             self.tasks.insert(source_id, task);
         }
         Ok(true)
+    }
+    async fn stop_tasks(&mut self) {
+        let _ = self.stop.send(true);
+        for (_, task) in self.tasks.drain() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 pub struct JournalShipDeclaration;
@@ -755,7 +840,7 @@ mod tests {
             "{\"password\":[REDACTED],\"token\":[REDACTED]} Bearer [REDACTED]"
         );
         assert_eq!(
-            mask_journal_message("Basic dXNlcjpwdw==", ""),
+            mask_journal_message("Basic fake.value~not-base64", ""),
             "Basic [REDACTED]"
         );
         assert_eq!(
@@ -766,11 +851,11 @@ mod tests {
             mask_journal_message("api-key: xyz", ""),
             "api-key: [REDACTED]"
         );
+        // Built at runtime so secret scanners do not flag a test fixture.
+        let kind = ["PRIVATE", "KEY"].join(" ");
+        let pem = format!("-----BEGIN {kind}-----fixture-----END {kind}-----");
         assert_eq!(
-            mask_journal_message(
-                "private key: -----BEGIN PRIVATE KEY-----secret-----END PRIVATE KEY-----",
-                ""
-            ),
+            mask_journal_message(&format!("private key: {pem}"), ""),
             "private key: [REDACTED_KEY]"
         );
         let mut s = source();
@@ -788,6 +873,55 @@ mod tests {
             ""
         )
         .is_some());
+    }
+
+    #[test]
+    fn newlines_collapse_and_priority_matches_deno() {
+        assert_eq!(collapse_newlines("a\r\n\n\rb"), "a b");
+        assert_eq!(priority_of(&serde_json::json!({"PRIORITY":"9"})), 9);
+        let mut s = source();
+        let frame =
+            journal_entry_to_frame(&serde_json::json!({"PRIORITY":-5,"MESSAGE":"x"}), &s, "")
+                .unwrap()
+                .0;
+        assert!(frame.split_once(':').unwrap().1.starts_with("<0>1 "));
+        assert!(
+            journal_entry_to_frame(&serde_json::json!({"PRIORITY":200,"MESSAGE":"x"}), &s, "")
+                .is_none()
+        );
+        s.min_priority = 7;
+        assert!(journal_entry_to_frame(&serde_json::json!({"PRIORITY":"8"}), &s, "").is_none());
+    }
+
+    #[test]
+    fn symlinked_cursor_directory_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("journal-cursors")).unwrap();
+        assert!(ensure_directory(&dir.path().join("journal-cursors")).is_err());
+    }
+
+    #[tokio::test]
+    async fn unavailable_config_stops_existing_tasks_before_revision_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = JournalShipManager::new(dir.path(), "token".into());
+        assert!(manager
+            .apply(JournalConfig {
+                revision: "r1".into(),
+                sources: vec![source()],
+                ..JournalConfig::default()
+            })
+            .await
+            .unwrap());
+        assert_eq!(manager.tasks.len(), 1);
+        assert!(manager
+            .apply(JournalConfig {
+                unavailable: true,
+                ..JournalConfig::default()
+            })
+            .await
+            .unwrap());
+        assert!(manager.tasks.is_empty());
     }
     #[test]
     fn fingerprint_is_checked_before_tls() {

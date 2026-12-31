@@ -7,6 +7,8 @@ use std::{
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
 pub const DEFAULT_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust/identity.json";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust";
+pub const DEFAULT_SHADOW_IDENTITY_PATH: &str = "/var/lib/mnscloud/agent-rust-shadow/identity.json";
+pub const DEFAULT_SHADOW_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-shadow";
 pub const DEFAULT_RELEASES_ROOT: &str = "/opt/mnscloud/agent-rust/releases";
 pub const DEFAULT_ENROLLMENT_TOKEN_FILE: &str = "/var/lib/mnscloud/agent-rust/enrollment-token";
 
@@ -100,6 +102,14 @@ impl AgentConfig {
         }
         if let Some(value) = values.get("state_dir") {
             config.state_dir = value.into();
+        } else if config.shadow_mode {
+            config.state_dir = DEFAULT_SHADOW_STATE_DIR.into();
+        }
+        if let Some(value) = values.get("identity_path") {
+            config.identity_path = value.into();
+        }
+        if config.shadow_mode && !values.contains_key("identity_path") {
+            config.identity_path = DEFAULT_SHADOW_IDENTITY_PATH.into();
         }
         if let Some(value) = values.get("releases_root") {
             config.releases_root = value.into();
@@ -161,6 +171,8 @@ impl AgentConfig {
                 "shadow_mode is refused for this API base URL",
             ));
         }
+        crate::identity::validate_shadow_identity_path(&self.identity_path)?;
+        crate::identity::validate_shadow_state_path(&self.state_dir)?;
         Ok(())
     }
     pub fn with_paths(
@@ -197,12 +209,28 @@ mod tests {
     fn shadow_mode_requires_dev_and_explicit_non_production_allowlist() {
         let mut config = AgentConfig {
             shadow_mode: true,
+            identity_path: DEFAULT_SHADOW_IDENTITY_PATH.into(),
+            state_dir: DEFAULT_SHADOW_STATE_DIR.into(),
             ..AgentConfig::default()
         };
         assert!(config.validate_shadow_mode().is_err());
         config.environment = "dev".into();
         assert!(config.validate_shadow_mode().is_ok());
         config.api_base = "https://api.publichost.cloud".into();
+        assert!(config.validate_shadow_mode().is_err());
+    }
+
+    #[test]
+    fn shadow_mode_defaults_to_dedicated_identity_and_state() {
+        let mut config = AgentConfig {
+            shadow_mode: true,
+            ..AgentConfig::default()
+        };
+        config.environment = "dev".into();
+        config.identity_path = DEFAULT_SHADOW_IDENTITY_PATH.into();
+        config.state_dir = DEFAULT_SHADOW_STATE_DIR.into();
+        assert!(config.validate_shadow_mode().is_ok());
+        config.identity_path = DEFAULT_IDENTITY_PATH.into();
         assert!(config.validate_shadow_mode().is_err());
     }
 }

@@ -2565,7 +2565,7 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = test_config(temp.path());
         config.operation_timeout = Duration::from_secs(10);
-        let output = run_bounded(&config, &script, &[] as &[&str]).unwrap();
+        let output = run_bounded(&config, Path::new("/bin/sh"), &[script.as_os_str()]).unwrap();
         assert_eq!(output.stdout.len(), MAX_OUTPUT_BYTES);
         assert_eq!(output.stderr.len(), MAX_OUTPUT_BYTES);
         assert!(output.stdout.iter().all(|byte| *byte == b'x'));
@@ -2599,7 +2599,9 @@ mod tests {
         let mut config = test_config(temp.path());
         config.operation_timeout = Duration::from_millis(50);
         assert_eq!(
-            run_bounded(&config, &script, &[] as &[&str]).unwrap_err().0,
+            run_bounded(&config, Path::new("/bin/sh"), &[script.as_os_str()])
+                .unwrap_err()
+                .0,
             ErrorCode::Timeout
         );
     }
@@ -2613,7 +2615,7 @@ mod tests {
         let mut config = test_config(temp.path());
         config.operation_timeout = Duration::from_millis(100);
         let started = Instant::now();
-        run_bounded(&config, &script, &[] as &[&str]).unwrap();
+        run_bounded(&config, Path::new("/bin/sh"), &[script.as_os_str()]).unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
