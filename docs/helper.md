@@ -62,7 +62,17 @@ operation exceeded its execution timeout.
 
 Operations are `Ping` (with `updateInProgress`), signed `ActivateRelease`, `RollbackRelease`,
 fixed-argv `RestartAgent`, `ConfirmUpdate`, `PeekUpdateOutcome`, `AckUpdateOutcome`, and
-allowlisted `UnitStatus`.
+allowlisted `UnitStatus`, typed `Service` actions (`enable`, `enable_now`, `start`, `stop`,
+`restart`, `reload`, `status`), and typed `Package` install/check actions. The standalone service
+operation accepts only `nftables.service`, `crowdsec.service`, and
+`crowdsec-firewall-bouncer.service`, the fixed set managed by the Deno `cyber.security` flow;
+legacy `UnitStatus` accepts only the Rust agent and helper units used by self-update. Service units
+and package names are validated before fixed argv vectors are executed. Package family detection
+accepts Debian/Ubuntu and RHEL/Rocky/Alma/CentOS/Fedora; CentOS 7 uses `yum` when `dnf` is
+unavailable. Service and package subprocesses use the configured operation timeout, their own
+process group, and concurrent stdout/stderr drains. Each stream retains at most 256 KiB, for a
+512 KiB aggregate output budget below the 1 MiB response frame limit. Package children receive a
+minimal fixed environment with `DEBIAN_FRONTEND=noninteractive`.
 
 ## Residual risks
 
@@ -70,3 +80,13 @@ Blocking reads on regular local files inside `spawn_blocking` cannot be cancelle
 opened with `O_NONBLOCK|O_NOFOLLOW`, checked as regular files, and size-capped; the remaining
 residual risk is a hung local filesystem.
 Four connections are admitted; state-changing operations are serialized.
+
+### Residual risk: descendants that leave the process group
+
+Service and package commands run in their own process group, and the helper kills that group when the
+leader exits or the request deadline passes. A descendant that calls `setsid()` or double-forks leaves
+the group and is not killed. This is accepted: the commands are fixed (`systemctl`, `apt-get`, `dnf`,
+`yum`, `dpkg-query`, `rpm`) and act only on allowlisted units and validated package names, and package
+maintainer scripts already run as root by design, so group containment is not a security boundary.
+Services a package starts are created by systemd, not as children of the command. Per-request cgroup
+containment (for example a transient systemd scope per command) is a possible later hardening.

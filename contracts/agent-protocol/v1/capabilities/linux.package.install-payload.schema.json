@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.package.install-payload.schema.json",
+  "title": "linux.package.install payload",
+  "$comment": "Standalone typed package operation corresponding to the Deno cyber.security package gate.",
+  "type": "object", "additionalProperties": false, "required": ["packages"],
+  "properties": {
+    "action": {"type": "string", "enum": ["install", "check"], "default": "install"},
+    "packages": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "string", "pattern": "^[A-Za-z0-9+._:-]+$", "maxLength": 128}}
+  }
+}

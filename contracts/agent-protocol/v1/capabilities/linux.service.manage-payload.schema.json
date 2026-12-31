@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.service.manage-payload.schema.json",
+  "title": "linux.service.manage payload",
+  "$comment": "Standalone typed service operation corresponding to the Deno cyber.security service gate.",
+  "type": "object", "additionalProperties": false,
+  "required": ["unit", "action"],
+  "properties": {
+    "unit": {"type": "string", "pattern": "^[A-Za-z0-9@._-]+\\.service$", "maxLength": 128},
+    "action": {"type": "string", "enum": ["enable", "enable_now", "start", "stop", "restart", "reload", "status"]}
+  }
+}

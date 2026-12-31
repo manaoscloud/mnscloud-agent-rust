@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.mnscloud.invalid/agent-protocol/v1/linux.service.manage-result.schema.json",
+  "title": "linux.service.manage result",
+  "type": "object", "additionalProperties": false,
+  "required": ["unit", "action", "status"],
+  "properties": {
+    "unit": {"type": "string"}, "action": {"type": "string"},
+    "status": {"type": "object", "additionalProperties": false, "required": ["activeState", "subState", "mainPID"], "properties": {
+      "activeState": {"type": "string"}, "subState": {"type": "string"}, "mainPID": {"type": "integer", "minimum": 0}
+    }}
+  }
+}

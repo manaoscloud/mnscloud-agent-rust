@@ -43,6 +43,13 @@ are deliberately invalid under the contract and describe values the Rust Agent m
 They do not necessarily predict HTTP rejection: the API clamps, trims, or normalizes some input.
 Capability fixtures were removed because capability payloads/results are phase-owned.
 
+R3 service and package handlers expose the two Deno capability gates as standalone typed jobs for
+the Rust Agent. `linux.service.manage` accepts `{unit, action}` and returns the unit's
+`activeState`, `subState`, and `mainPID`; `linux.package.install` accepts `{packages, action}`
+(`install` by default, or `check`) and returns the detected Debian/RHEL family, package state, and
+bounded command steps. These shapes are intentionally narrow representations of the Deno helper
+operations; they do not accept shell commands or arbitrary executable paths.
+
 Source references are embedded in each schema. Protocol routes are in
 `mnscloud-api/routes/agentRoute.ts`, controller/service behavior in
 `controllers/agentController.ts` and `services/agentRuntimeService.ts`, and Agent builders and

@@ -8,3 +8,6 @@ license.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 agent-rust-host = { path = "../agent-rust-host" }
+agent-rust-core = { path = "../agent-rust-core" }
+agent-rust-helper = { path = "../agent-rust-helper" }
+tokio = { version = "1", features = ["time"] }

@@ -1,5 +1,123 @@
+use agent_rust_helper::{Operation, PackageAction, ResultValue, ServiceAction};
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+pub struct LinuxServiceManageHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+
+impl LinuxServiceManageHandler {
+    pub fn new(socket: impl AsRef<std::path::Path>, timeout: Duration) -> Self {
+        Self {
+            helper: agent_rust_core::helper_client::HelperClient::new(socket, timeout),
+        }
+    }
+}
+
+impl CapabilityHandler for LinuxServiceManageHandler {
+    fn id(&self) -> &'static str {
+        "linux.service.manage"
+    }
+    fn execute(&self, job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let object = job.payload.as_object().ok_or_else(|| {
+                HandlerError::Message("linux.service.manage payload must be an object".into())
+            })?;
+            let unit = object
+                .get("unit")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HandlerError::Message("unit is required".into()))?;
+            let action = match object
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+            {
+                "enable" => ServiceAction::Enable,
+                "enable_now" => ServiceAction::EnableNow,
+                "start" => ServiceAction::Start,
+                "stop" => ServiceAction::Stop,
+                "restart" => ServiceAction::Restart,
+                "reload" => ServiceAction::Reload,
+                "status" => ServiceAction::Status,
+                _ => return Err(HandlerError::Message("unsupported service action".into())),
+            };
+            let response = helper
+                .call(Operation::Service {
+                    action,
+                    unit: unit.into(),
+                })
+                .await
+                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            match response.result {
+                Some(ResultValue::Service(result)) => {
+                    serde_json::to_value(result).map_err(|e| HandlerError::Message(e.to_string()))
+                }
+                _ => Err(HandlerError::Message(
+                    "helper returned an unexpected service result".into(),
+                )),
+            }
+        })
+    }
+}
+
+pub struct LinuxPackageInstallHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+
+impl LinuxPackageInstallHandler {
+    pub fn new(socket: impl AsRef<std::path::Path>, timeout: Duration) -> Self {
+        Self {
+            helper: agent_rust_core::helper_client::HelperClient::new(socket, timeout),
+        }
+    }
+}
+
+impl CapabilityHandler for LinuxPackageInstallHandler {
+    fn id(&self) -> &'static str {
+        "linux.package.install"
+    }
+    fn execute(&self, job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let object = job.payload.as_object().ok_or_else(|| {
+                HandlerError::Message("linux.package.install payload must be an object".into())
+            })?;
+            let packages = object
+                .get("packages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| HandlerError::Message("packages is required".into()))?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        HandlerError::Message("packages must contain strings".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let action = match object
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("install")
+            {
+                "install" => PackageAction::Install,
+                "check" => PackageAction::Check,
+                _ => return Err(HandlerError::Message("unsupported package action".into())),
+            };
+            let response = helper
+                .call(Operation::Package { action, packages })
+                .await
+                .map_err(|e| HandlerError::Message(e.to_string()))?;
+            match response.result {
+                Some(ResultValue::Packages(result)) => {
+                    serde_json::to_value(result).map_err(|e| HandlerError::Message(e.to_string()))
+                }
+                _ => Err(HandlerError::Message(
+                    "helper returned an unexpected package result".into(),
+                )),
+            }
+        })
+    }
+}
 
 pub struct LinuxStatusHandler {
     version: &'static str,

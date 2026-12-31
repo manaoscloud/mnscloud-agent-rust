@@ -2,18 +2,29 @@
 
 use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
+use nix::{
+    fcntl::{fcntl, FcntlArg, OFlag},
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
 use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Cursor,
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::fd::AsFd,
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Component, Path, PathBuf},
-    process::Command,
-    time::Duration,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 use tar::Archive;
 use thiserror::Error;
@@ -27,7 +38,21 @@ pub const DEFAULT_ROOT_STATE_DIR: &str = "/var/lib/mnscloud/agent-rust-helper";
 pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: usize = MAX_RESPONSE_BYTES;
+pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+
+/// Units reachable through the standalone linux.service.manage operation.
+/// These are the only Linux services managed by the Deno cyber.security flow.
+pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
+    "nftables.service",
+    "crowdsec.service",
+    "crowdsec-firewall-bouncer.service",
+];
+
+const AGENT_STATUS_UNITS: &[&str] = &[
+    "mnscloud-agent-rust.service",
+    "mnscloud-agent-rust-helper.service",
+];
 
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -51,13 +76,48 @@ pub enum FrameError {
 #[serde(rename_all = "PascalCase")]
 pub enum Operation {
     Ping,
-    ActivateRelease { version: String },
+    ActivateRelease {
+        version: String,
+    },
     RollbackRelease,
     RestartAgent,
-    ConfirmUpdate { version: String },
+    ConfirmUpdate {
+        version: String,
+    },
     PeekUpdateOutcome,
-    AckUpdateOutcome { version: String },
-    UnitStatus { unit: String },
+    AckUpdateOutcome {
+        version: String,
+    },
+    UnitStatus {
+        unit: String,
+    },
+    Service {
+        action: ServiceAction,
+        unit: String,
+    },
+    Package {
+        action: PackageAction,
+        packages: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAction {
+    Enable,
+    EnableNow,
+    Start,
+    Stop,
+    Restart,
+    Reload,
+    Status,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageAction {
+    Install,
+    Check,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +137,30 @@ pub struct UnitStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandStep {
+    pub label: String,
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceResult {
+    pub unit: String,
+    pub action: ServiceAction,
+    pub status: UnitStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageResult {
+    pub family: String,
+    pub action: PackageAction,
+    pub packages: Vec<String>,
+    pub installed: BTreeMap<String, bool>,
+    pub steps: Vec<CommandStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ResultValue {
     Version {
         version: String,
@@ -88,6 +172,8 @@ pub enum ResultValue {
     Restarted,
     Confirmed(String),
     Status(UnitStatus),
+    Service(ServiceResult),
+    Packages(PackageResult),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -159,7 +245,89 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>, FrameError> {
     encode_frame(request, MAX_REQUEST_BYTES)
 }
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, FrameError> {
-    encode_frame(response, MAX_RESPONSE_BYTES)
+    encode_frame(&bounded_response(response), MAX_RESPONSE_BYTES)
+}
+
+const MAX_RESPONSE_STRING_JSON_BYTES: usize = 2048;
+
+fn truncate_json_string(value: &mut String) {
+    if serde_json::to_string(value)
+        .map(|encoded| encoded.len() <= MAX_RESPONSE_STRING_JSON_BYTES)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let boundaries: Vec<usize> = value
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .collect();
+    let mut low = 0;
+    let mut high = boundaries.len() - 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let encoded_len = serde_json::to_string(&value[..boundaries[mid]])
+            .expect("strings are serializable")
+            .len();
+        if encoded_len <= MAX_RESPONSE_STRING_JSON_BYTES {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    value.truncate(boundaries[low]);
+}
+
+fn bounded_response(response: &Response) -> Response {
+    let mut response = response.clone();
+    if let Some(error) = &mut response.error {
+        truncate_json_string(&mut error.message);
+    }
+    if let Some(result) = &mut response.result {
+        match result {
+            ResultValue::Version { version, .. }
+            | ResultValue::Activated(version)
+            | ResultValue::RolledBack(version)
+            | ResultValue::Confirmed(version) => truncate_json_string(version),
+            ResultValue::Status(status) => {
+                truncate_json_string(&mut status.active_state);
+                truncate_json_string(&mut status.sub_state);
+            }
+            ResultValue::Service(service) => {
+                truncate_json_string(&mut service.unit);
+                truncate_json_string(&mut service.status.active_state);
+                truncate_json_string(&mut service.status.sub_state);
+            }
+            ResultValue::Packages(packages) => {
+                truncate_json_string(&mut packages.family);
+                for package in &mut packages.packages {
+                    truncate_json_string(package);
+                }
+                let installed = std::mem::take(&mut packages.installed);
+                packages.installed = installed
+                    .into_iter()
+                    .map(|(mut package, installed)| {
+                        truncate_json_string(&mut package);
+                        (package, installed)
+                    })
+                    .collect();
+                for step in &mut packages.steps {
+                    truncate_json_string(&mut step.label);
+                    truncate_json_string(&mut step.stdout);
+                    truncate_json_string(&mut step.stderr);
+                }
+            }
+            ResultValue::Restarted => {}
+            ResultValue::UpdateOutcome(outcome) => {
+                if let Some(outcome) = outcome {
+                    truncate_json_string(&mut outcome.version);
+                    truncate_json_string(&mut outcome.outcome);
+                    truncate_json_string(&mut outcome.reason);
+                }
+            }
+        }
+    }
+    response
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +346,12 @@ pub struct HelperConfig {
     pub version: String,
     pub watchdog_deadline_secs: u64,
     pub systemctl_path: PathBuf,
+    pub os_release_path: PathBuf,
+    pub apt_get_path: PathBuf,
+    pub dpkg_query_path: PathBuf,
+    pub dnf_path: PathBuf,
+    pub yum_path: PathBuf,
+    pub rpm_path: PathBuf,
 }
 impl Default for HelperConfig {
     fn default() -> Self {
@@ -196,6 +370,12 @@ impl Default for HelperConfig {
             version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
             systemctl_path: "systemctl".into(),
+            os_release_path: "/etc/os-release".into(),
+            apt_get_path: "/usr/bin/apt-get".into(),
+            dpkg_query_path: "/usr/bin/dpkg-query".into(),
+            dnf_path: "/usr/bin/dnf".into(),
+            yum_path: "/usr/bin/yum".into(),
+            rpm_path: "/usr/bin/rpm".into(),
         }
     }
 }
@@ -288,6 +468,8 @@ async fn serve_impl(
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     let state_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let service_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let package_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     resume_watchdog(&config, state_lock.clone());
     loop {
         let (stream, _) = listener.accept().await?;
@@ -295,10 +477,21 @@ async fn serve_impl(
             continue;
         };
         let cfg = config.clone();
-        let lock = state_lock.clone();
+        let state_lock = state_lock.clone();
+        let service_lock = service_lock.clone();
+        let package_lock = package_lock.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, cfg, agent_uid, lock).await {
+            if let Err(e) = handle_connection(
+                stream,
+                cfg,
+                agent_uid,
+                state_lock,
+                service_lock,
+                package_lock,
+            )
+            .await
+            {
                 eprintln!("helper connection: {e}");
             }
         });
@@ -310,6 +503,8 @@ async fn handle_connection(
     config: HelperConfig,
     agent_uid: u32,
     state_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    service_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    package_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let uid = socket_peercred(&stream)?.uid.as_raw();
     if uid != 0 && uid != agent_uid {
@@ -337,7 +532,13 @@ async fn handle_connection(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request deadline exceeded"))??;
     let response = match tokio::time::timeout(
         config.operation_timeout,
-        execute(&request.operation, &config, state_lock),
+        execute(
+            &request.operation,
+            &config,
+            state_lock,
+            service_lock,
+            package_lock,
+        ),
     )
     .await
     {
@@ -369,17 +570,22 @@ async fn execute(
     operation: &Operation,
     config: &HelperConfig,
     state_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    service_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    package_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 ) -> Response {
-    let serialized = matches!(
-        operation,
+    let operation_deadline = Instant::now() + config.operation_timeout;
+    let operation_lock = match operation {
         Operation::ActivateRelease { .. }
-            | Operation::RollbackRelease
-            | Operation::ConfirmUpdate { .. }
-            | Operation::PeekUpdateOutcome
-            | Operation::AckUpdateOutcome { .. }
-    );
-    let guard = if serialized {
-        Some(state_lock.clone().lock_owned().await)
+        | Operation::RollbackRelease
+        | Operation::ConfirmUpdate { .. }
+        | Operation::PeekUpdateOutcome
+        | Operation::AckUpdateOutcome { .. } => Some(state_lock.clone()),
+        Operation::Service { .. } => Some(service_lock),
+        Operation::Package { .. } => Some(package_lock),
+        _ => None,
+    };
+    let guard = if let Some(lock) = operation_lock {
+        Some(lock.lock_owned().await)
     } else {
         None
     };
@@ -443,10 +649,22 @@ async fn execute(
                     Response::ok(ResultValue::UpdateOutcome(None))
                 }
             }
-            Operation::UnitStatus { unit } => match unit_status(&unit) {
+            Operation::UnitStatus { unit } => match unit_status(&config, &unit) {
                 Ok(v) => Response::ok(ResultValue::Status(v)),
                 Err((c, m)) => Response::error(c, m),
             },
+            Operation::Service { action, unit } => {
+                match service_operation(&config, action, &unit, operation_deadline) {
+                    Ok(v) => Response::ok(ResultValue::Service(v)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::Package { action, packages } => {
+                match package_operation(&config, action, &packages, operation_deadline) {
+                    Ok(v) => Response::ok(ResultValue::Packages(v)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
         }
     })
     .await
@@ -1108,33 +1326,45 @@ pub fn write_initial_floor(
     .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
 }
 fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String> {
-    Command::new(&config.systemctl_path)
-        .arg(action)
-        .arg(unit)
-        .status()
-        .map_err(|e| e.to_string())
-        .and_then(|s| {
-            s.success()
-                .then_some(())
-                .ok_or_else(|| format!("systemctl exited {s}"))
-        })
+    let output = run_bounded(config, &config.systemctl_path, &[action, unit])
+        .map_err(|(_, message)| message)?;
+    output
+        .status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("systemctl exited {}", output.status))
 }
-fn unit_status(unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
-    if unit.len() > 128
-        || !unit.ends_with(".service")
-        || !unit[..unit.len() - 8]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@._-".contains(c))
-    {
+fn unit_status(config: &HelperConfig, unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
+    if !AGENT_STATUS_UNITS.contains(&unit) {
         return Err((
             ErrorCode::InvalidUnit,
             "unit name is not allowlisted".into(),
         ));
     }
-    let out = Command::new("systemctl")
-        .args(["show", unit, "--property=ActiveState,SubState,MainPID"])
-        .output()
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let out = run_bounded(
+        config,
+        &config.systemctl_path,
+        &[
+            "show",
+            "--property=ActiveState,SubState,MainPID",
+            "--",
+            unit,
+        ],
+    )?;
+    parse_unit_status(out)
+}
+
+fn validate_unit(unit: &str) -> Result<(), (ErrorCode, String)> {
+    if !ALLOWED_SERVICE_UNITS.contains(&unit) {
+        return Err((
+            ErrorCode::InvalidUnit,
+            "unit name is not allowlisted".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_unit_status(out: std::process::Output) -> Result<UnitStatus, (ErrorCode, String)> {
     if !out.status.success() {
         return Err((ErrorCode::OperationFailed, "systemctl show failed".into()));
     }
@@ -1157,6 +1387,457 @@ fn unit_status(unit: &str) -> Result<UnitStatus, (ErrorCode, String)> {
     })
 }
 
+pub fn validate_package_name(package: &str) -> bool {
+    package.len() <= 128
+        && !package.is_empty()
+        && !package.starts_with('-')
+        && package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+._:-".contains(c))
+}
+
+fn validate_packages(packages: &[String]) -> Result<(), (ErrorCode, String)> {
+    if packages.is_empty()
+        || packages.len() > 128
+        || packages.iter().any(|p| !validate_package_name(p))
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "package names are not allowlisted".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn service_operation(
+    config: &HelperConfig,
+    action: ServiceAction,
+    unit: &str,
+    deadline: Instant,
+) -> Result<ServiceResult, (ErrorCode, String)> {
+    validate_unit(unit)?;
+    let args = service_argv(action.clone(), unit);
+    if action != ServiceAction::Status {
+        let output = run_bounded_until(config, &config.systemctl_path, &args, deadline, false)?;
+        if !output.status.success() {
+            return Err((ErrorCode::OperationFailed, truncate_output(&output.stderr)));
+        }
+    }
+    let output = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &[
+            "show",
+            "--property=ActiveState,SubState,MainPID",
+            "--",
+            unit,
+        ],
+        deadline,
+        false,
+    )?;
+    Ok(ServiceResult {
+        unit: unit.into(),
+        action,
+        status: parse_unit_status(output)?,
+    })
+}
+
+pub fn service_argv(action: ServiceAction, unit: &str) -> Vec<String> {
+    match action {
+        ServiceAction::Enable => vec!["enable".into(), "--".into(), unit.into()],
+        ServiceAction::EnableNow => vec!["enable".into(), "--now".into(), "--".into(), unit.into()],
+        ServiceAction::Start => vec!["start".into(), "--".into(), unit.into()],
+        ServiceAction::Stop => vec!["stop".into(), "--".into(), unit.into()],
+        ServiceAction::Restart => vec!["restart".into(), "--".into(), unit.into()],
+        ServiceAction::Reload => vec!["reload".into(), "--".into(), unit.into()],
+        ServiceAction::Status => vec![
+            "show".into(),
+            "--property=ActiveState,SubState,MainPID".into(),
+            "--".into(),
+            unit.into(),
+        ],
+    }
+}
+
+pub fn package_install_argv(family: &str, packages: &[String]) -> Option<Vec<String>> {
+    if packages.is_empty()
+        || packages
+            .iter()
+            .any(|package| !validate_package_name(package))
+    {
+        return None;
+    }
+    let mut args = vec!["install".into(), "-y".into()];
+    if family == "debian" {
+        args.push("--no-install-recommends".into());
+    }
+    if family != "debian" && family != "rhel" {
+        return None;
+    }
+    args.push("--".into());
+    args.extend(packages.iter().cloned());
+    Some(args)
+}
+
+fn package_family(config: &HelperConfig) -> Result<(&'static str, PathBuf), (ErrorCode, String)> {
+    let release = fs::read_to_string(&config.os_release_path)
+        .map_err(|e| {
+            (
+                ErrorCode::OperationFailed,
+                format!("cannot read os-release: {e}"),
+            )
+        })?
+        .to_lowercase();
+    let debian = release
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| *k == "id" || *k == "id_like")
+        .any(|(_, v)| v.contains("debian") || v.contains("ubuntu"));
+    if debian && config.apt_get_path.is_file() && config.dpkg_query_path.is_file() {
+        return Ok(("debian", config.apt_get_path.clone()));
+    }
+    let rhel = release
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| *k == "id" || *k == "id_like")
+        .any(|(_, v)| {
+            ["rhel", "rocky", "almalinux", "centos", "fedora"]
+                .iter()
+                .any(|name| v.contains(name))
+        });
+    if rhel && config.rpm_path.is_file() {
+        if config.dnf_path.is_file() {
+            return Ok(("rhel", config.dnf_path.clone()));
+        }
+        if config.yum_path.is_file() {
+            return Ok(("rhel", config.yum_path.clone()));
+        }
+    }
+    Err((
+        ErrorCode::OperationFailed,
+        "unsupported Linux package family".into(),
+    ))
+}
+
+fn package_operation(
+    config: &HelperConfig,
+    action: PackageAction,
+    packages: &[String],
+    deadline: Instant,
+) -> Result<PackageResult, (ErrorCode, String)> {
+    validate_packages(packages)?;
+    let (family, manager) = package_family(config)?;
+    let mut steps = Vec::new();
+    let mut installed = BTreeMap::new();
+    match action {
+        PackageAction::Install => {
+            let args = package_install_argv(family, packages).ok_or((
+                ErrorCode::InvalidRequest,
+                "invalid package arguments".into(),
+            ))?;
+            let out = run_bounded_until(config, &manager, &args, deadline, true)?;
+            let code = out.status.code().unwrap_or(-1);
+            steps.push(CommandStep {
+                label: "Install packages".into(),
+                code,
+                stdout: truncate_output(&out.stdout),
+                stderr: truncate_output(&out.stderr),
+            });
+            if code != 0 {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    "package installation failed".into(),
+                ));
+            }
+            for package in packages {
+                installed.insert(package.clone(), true);
+            }
+        }
+        PackageAction::Check => {
+            for package in packages {
+                let (program, args): (&Path, Vec<&str>) = if family == "debian" {
+                    (
+                        &config.dpkg_query_path,
+                        vec!["-W", "-f=${Status}", "--", package],
+                    )
+                } else {
+                    (&config.rpm_path, vec!["-q", "--", package])
+                };
+                let out = run_bounded_until(config, program, &args, deadline, true)?;
+                installed.insert(package.clone(), out.status.success());
+            }
+        }
+    }
+    Ok(PackageResult {
+        family: family.into(),
+        action,
+        packages: packages.to_vec(),
+        installed,
+        steps,
+    })
+}
+
+fn truncate_output(bytes: &[u8]) -> String {
+    let mut output =
+        String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_OUTPUT_BYTES)]).into_owned();
+    if output.len() > MAX_OUTPUT_BYTES {
+        let boundary = (0..=MAX_OUTPUT_BYTES)
+            .rev()
+            .find(|index| output.is_char_boundary(*index))
+            .expect("zero is a char boundary");
+        output.truncate(boundary);
+    }
+    output
+}
+
+fn run_bounded(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until(
+        config,
+        program,
+        args,
+        Instant::now() + config.operation_timeout,
+        false,
+    )
+}
+
+#[cfg(test)]
+fn run_package_bounded(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until(
+        config,
+        program,
+        args,
+        Instant::now() + config.operation_timeout,
+        true,
+    )
+}
+
+fn run_bounded_until(
+    _config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .env(
+            "DEBIAN_FRONTEND",
+            if package_environment {
+                "noninteractive"
+            } else {
+                ""
+            },
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let pid = child.id();
+    let Some(stdout) = child.stdout.take() else {
+        terminate_process_group(&mut child, pid);
+        return Err((
+            ErrorCode::OperationFailed,
+            "child stdout was not piped".into(),
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        terminate_process_group(&mut child, pid);
+        return Err((
+            ErrorCode::OperationFailed,
+            "child stderr was not piped".into(),
+        ));
+    };
+    if let Err(error) = set_nonblocking(&stdout).and_then(|_| set_nonblocking(&stderr)) {
+        terminate_process_group(&mut child, pid);
+        return Err((ErrorCode::OperationFailed, error.to_string()));
+    }
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
+    let mut stdout_output = Vec::with_capacity(MAX_OUTPUT_BYTES);
+    let mut stderr_output = Vec::with_capacity(MAX_OUTPUT_BYTES);
+    let mut status = None;
+    loop {
+        if Instant::now() >= deadline {
+            terminate_process_group(&mut child, pid);
+            drop(stdout);
+            drop(stderr);
+            return Err((ErrorCode::Timeout, "command timed out".into()));
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(child_status)) => {
+                    status = Some(child_status);
+                    // Descendants must not survive the leader, even when it exits normally.
+                    kill_process_group(pid);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_process_group(&mut child, pid);
+                    return Err((ErrorCode::OperationFailed, error.to_string()));
+                }
+            }
+        }
+        if let (Some(status), None, None) = (status, &stdout, &stderr) {
+            return Ok(std::process::Output {
+                status,
+                stdout: stdout_output,
+                stderr: stderr_output,
+            });
+        }
+
+        // Wake up regularly so a leader that exits while descendants still hold the pipes is
+        // noticed (and its group killed) long before the deadline.
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        let timeout = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
+        let mut pollfds = Vec::with_capacity(2);
+        if let Some(reader) = stdout.as_ref() {
+            pollfds.push(PollFd::new(reader.as_fd(), PollFlags::POLLIN));
+        }
+        if let Some(reader) = stderr.as_ref() {
+            pollfds.push(PollFd::new(reader.as_fd(), PollFlags::POLLIN));
+        }
+        if let Err(error) = poll(&mut pollfds, timeout) {
+            if error == nix::errno::Errno::EINTR {
+                continue;
+            }
+            terminate_process_group(&mut child, pid);
+            return Err((ErrorCode::OperationFailed, error.to_string()));
+        }
+        let mut ready_stdout = false;
+        let mut ready_stderr = false;
+        match (stdout.is_some(), stderr.is_some()) {
+            (true, true) => {
+                ready_stdout = pollfds[0].revents().is_some_and(|events| {
+                    events.intersects(
+                        PollFlags::POLLIN
+                            | PollFlags::POLLHUP
+                            | PollFlags::POLLERR
+                            | PollFlags::POLLNVAL,
+                    )
+                });
+                ready_stderr = pollfds[1].revents().is_some_and(|events| {
+                    events.intersects(
+                        PollFlags::POLLIN
+                            | PollFlags::POLLHUP
+                            | PollFlags::POLLERR
+                            | PollFlags::POLLNVAL,
+                    )
+                });
+            }
+            (true, false) => {
+                ready_stdout = pollfds[0].revents().is_some_and(|events| {
+                    events.intersects(
+                        PollFlags::POLLIN
+                            | PollFlags::POLLHUP
+                            | PollFlags::POLLERR
+                            | PollFlags::POLLNVAL,
+                    )
+                });
+            }
+            (false, true) => {
+                ready_stderr = pollfds[0].revents().is_some_and(|events| {
+                    events.intersects(
+                        PollFlags::POLLIN
+                            | PollFlags::POLLHUP
+                            | PollFlags::POLLERR
+                            | PollFlags::POLLNVAL,
+                    )
+                });
+            }
+            (false, false) => {}
+        }
+        drop(pollfds);
+        if ready_stdout {
+            if let Some(reader) = stdout.as_mut() {
+                match capture_available(reader, &mut stdout_output, deadline) {
+                    Ok(Some(true)) => stdout = None,
+                    Ok(Some(false)) => {}
+                    Ok(None) => {
+                        terminate_process_group(&mut child, pid);
+                        drop(stdout);
+                        drop(stderr);
+                        return Err((ErrorCode::Timeout, "command timed out".into()));
+                    }
+                    Err(error) => {
+                        terminate_process_group(&mut child, pid);
+                        return Err((ErrorCode::OperationFailed, error.to_string()));
+                    }
+                }
+            }
+        }
+        if ready_stderr {
+            if let Some(reader) = stderr.as_mut() {
+                match capture_available(reader, &mut stderr_output, deadline) {
+                    Ok(Some(true)) => stderr = None,
+                    Ok(Some(false)) => {}
+                    Ok(None) => {
+                        terminate_process_group(&mut child, pid);
+                        drop(stdout);
+                        drop(stderr);
+                        return Err((ErrorCode::Timeout, "command timed out".into()));
+                    }
+                    Err(error) => {
+                        terminate_process_group(&mut child, pid);
+                        return Err((ErrorCode::OperationFailed, error.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn set_nonblocking(reader: &impl std::os::fd::AsFd) -> nix::Result<()> {
+    fcntl(reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map(|_| ())
+}
+
+fn kill_process_group(pid: u32) {
+    let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+}
+
+fn terminate_process_group(child: &mut std::process::Child, pid: u32) {
+    kill_process_group(pid);
+    let _ = child.wait();
+}
+
+fn capture_available(
+    reader: &mut impl Read,
+    retained: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<Option<bool>> {
+    let mut buffer = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let count = match reader.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Some(false)),
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            return Ok(Some(true));
+        }
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(retained.len());
+        retained.extend_from_slice(&buffer[..count.min(remaining)]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,6 +1852,195 @@ mod tests {
     fn unknown_operations_are_rejected() {
         assert!(serde_json::from_str::<Request>(r#"{"operation":"Nope"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"operation":"Ping","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn typed_operations_round_trip_through_helper_protocol() {
+        let request = Request {
+            operation: Operation::Package {
+                action: PackageAction::Check,
+                packages: vec!["curl".into()],
+            },
+        };
+        let decoded: Request =
+            decode_frame(&encode_request(&request).unwrap(), MAX_REQUEST_BYTES).unwrap();
+        assert_eq!(decoded, request);
+        let response = Response::ok(ResultValue::Service(ServiceResult {
+            unit: "crowdsec.service".into(),
+            action: ServiceAction::Status,
+            status: UnitStatus {
+                active_state: "active".into(),
+                sub_state: "running".into(),
+                main_pid: 42,
+            },
+        }));
+        let decoded: Response =
+            decode_frame(&encode_response(&response).unwrap(), MAX_RESPONSE_BYTES).unwrap();
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn service_and_package_inputs_are_strict_and_argv_is_fixed() {
+        assert!(validate_unit("crowdsec-firewall-bouncer.service").is_ok());
+        assert!(validate_unit("ssh.service").is_err());
+        assert!(validate_unit("-evil.service").is_err());
+        assert!(validate_unit("bad.service; reboot").is_err());
+        assert!(validate_unit("bad.service/../x").is_err());
+        assert!(validate_package_name("crowdsec"));
+        assert!(!validate_package_name("--download-only"));
+        assert!(!validate_package_name("-o"));
+        assert!(!validate_package_name("curl;touch /tmp/pwned"));
+        assert_eq!(
+            service_argv(ServiceAction::EnableNow, "nftables.service"),
+            vec![
+                String::from("enable"),
+                String::from("--now"),
+                String::from("--"),
+                String::from("nftables.service")
+            ]
+        );
+        assert_eq!(
+            package_install_argv("debian", &["curl".into(), "jq".into()]),
+            Some(vec![
+                String::from("install"),
+                String::from("-y"),
+                String::from("--no-install-recommends"),
+                String::from("--"),
+                String::from("curl"),
+                String::from("jq")
+            ])
+        );
+        assert_eq!(
+            package_install_argv("rhel", &["curl".into()]),
+            Some(vec![
+                String::from("install"),
+                String::from("-y"),
+                String::from("--"),
+                String::from("curl")
+            ])
+        );
+        assert!(package_install_argv("rhel", &["curl && id".into()]).is_none());
+    }
+
+    #[test]
+    fn command_output_is_bounded() {
+        let output = truncate_output(&vec![b'x'; MAX_OUTPUT_BYTES + 37]);
+        assert_eq!(output.len(), MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn response_encoding_accounts_for_lossy_utf8_and_json_escaping() {
+        let worst_case = String::from_utf8_lossy(
+            &[0xff, b'"', b'\n', b'\r', b'\t', 0xff]
+                .into_iter()
+                .cycle()
+                .take(MAX_OUTPUT_BYTES)
+                .collect::<Vec<_>>(),
+        )
+        .into_owned();
+        let response = Response::ok(ResultValue::Packages(PackageResult {
+            family: worst_case.clone(),
+            action: PackageAction::Install,
+            packages: vec![worst_case.clone()],
+            installed: [(worst_case.clone(), true)].into_iter().collect(),
+            steps: vec![CommandStep {
+                label: worst_case.clone(),
+                code: 0,
+                stdout: worst_case.clone(),
+                stderr: worst_case,
+            }],
+        }));
+        let frame = encode_response(&response).expect("bounded response must encode");
+        assert!(frame.len() <= MAX_RESPONSE_BYTES + 4);
+    }
+
+    #[test]
+    fn bounded_command_drains_both_streams_and_keeps_first_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("large-output.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 400000 /dev/zero | tr '\\000' x &\nhead -c 400000 /dev/zero | tr '\\000' y >&2\nwait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = test_config(temp.path());
+        config.operation_timeout = Duration::from_secs(10);
+        let output = run_bounded(&config, &script, &[] as &[&str]).unwrap();
+        assert_eq!(output.stdout.len(), MAX_OUTPUT_BYTES);
+        assert_eq!(output.stderr.len(), MAX_OUTPUT_BYTES);
+        assert!(output.stdout.iter().all(|byte| *byte == b'x'));
+        assert!(output.stderr.iter().all(|byte| *byte == b'y'));
+    }
+
+    #[test]
+    fn package_children_get_a_minimal_noninteractive_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("print-env.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$DEBIAN_FRONTEND\" \"$PATH\" \"$LC_ALL\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let output =
+            run_package_bounded(&test_config(temp.path()), &script, &[] as &[&str]).unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "noninteractive\n/usr/sbin:/usr/bin:/sbin:/bin\nC\n"
+        );
+    }
+
+    #[test]
+    fn bounded_command_kills_a_process_group_on_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("hang.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = test_config(temp.path());
+        config.operation_timeout = Duration::from_millis(50);
+        assert_eq!(
+            run_bounded(&config, &script, &[] as &[&str]).unwrap_err().0,
+            ErrorCode::Timeout
+        );
+    }
+
+    #[test]
+    fn bounded_command_kills_descendants_after_leader_exits() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("leader-exits.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = test_config(temp.path());
+        config.operation_timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        run_bounded(&config, &script, &[] as &[&str]).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn package_checks_share_one_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let os_release = temp.path().join("os-release");
+        let dpkg_query = temp.path().join("dpkg-query");
+        fs::write(&os_release, "ID=debian\n").unwrap();
+        fs::write(&dpkg_query, "#!/bin/sh\nsleep 0.1\nexit 0\n").unwrap();
+        fs::set_permissions(&dpkg_query, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = test_config(temp.path());
+        config.operation_timeout = Duration::from_millis(150);
+        config.os_release_path = os_release;
+        config.apt_get_path = dpkg_query.clone();
+        config.dpkg_query_path = dpkg_query;
+        let started = Instant::now();
+        let error = package_operation(
+            &config,
+            PackageAction::Check,
+            &["one".into(), "two".into(), "three".into()],
+            Instant::now() + config.operation_timeout,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, ErrorCode::Timeout);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     fn test_config(root: &Path) -> HelperConfig {
@@ -1199,6 +2069,7 @@ mod tests {
             version: "test".into(),
             watchdog_deadline_secs: 1,
             systemctl_path: command,
+            ..Default::default()
         }
     }
 

@@ -1,0 +1,1 @@
+{"family":"debian","action":"install","packages":["ca-certificates","curl","jq"],"installed":{"ca-certificates":true,"curl":true,"jq":true},"steps":[{"label":"Install packages","code":0,"stdout":"","stderr":""}]}
