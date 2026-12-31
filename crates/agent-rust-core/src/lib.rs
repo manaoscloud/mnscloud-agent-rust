@@ -173,6 +173,8 @@ pub struct LeasedJob {
     #[serde(rename = "leaseToken", skip_serializing_if = "Option::is_none")]
     pub lease_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,

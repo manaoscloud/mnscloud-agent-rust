@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["action", "source", "expiresAt"],
+  "properties": {
+    "action": {"enum": ["sync", "inspect", "delete", "read"]},
+    "source": {"enum": ["files", "freeswitch", "asterisk"]},
+    "relativePath": {"type": "string", "maxLength": 1024},
+    "objectKey": {"type": "string", "maxLength": 1024},
+    "range": {"type": "string"},
+    "expiresAt": {"oneOf": [{"type": "number"}, {"type": "string"}]},
+    "expectedSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+  }
+}

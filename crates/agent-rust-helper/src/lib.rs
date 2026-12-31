@@ -8,7 +8,7 @@ use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
 };
-use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
+use rustix::fs::{fstat, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, CWD};
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ use std::{
     fs::{self, File},
     io::Cursor,
     io::{self, Read, Write},
-    os::fd::AsFd,
+    os::fd::{AsFd, OwnedFd},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
@@ -40,6 +40,8 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+pub const FILESYSTEM_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const FILESYSTEM_TRANSFER_CHUNK_BYTES: u64 = 64 * 1024;
 
 /// Units reachable through the standalone linux.service.manage operation.
 /// These are the only Linux services managed by the Deno cyber.security flow.
@@ -99,6 +101,14 @@ pub enum Operation {
         action: PackageAction,
         packages: Vec<String>,
     },
+    Filesystem {
+        action: FilesystemAction,
+        source: String,
+        relative_path: String,
+        offset: u64,
+        length: u64,
+        expected_sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,6 +128,14 @@ pub enum ServiceAction {
 pub enum PackageAction {
     Install,
     Check,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemAction {
+    Read,
+    Inspect,
+    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +179,25 @@ pub struct PackageResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilesystemResult {
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    #[serde(rename = "sizeBytes", skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<u8>>,
+    #[serde(rename = "mtimeNs", skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ResultValue {
     Version {
         version: String,
@@ -174,6 +211,7 @@ pub enum ResultValue {
     Status(UnitStatus),
     Service(ServiceResult),
     Packages(PackageResult),
+    Filesystem(FilesystemResult),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -325,6 +363,11 @@ fn bounded_response(response: &Response) -> Response {
                     truncate_json_string(&mut outcome.reason);
                 }
             }
+            ResultValue::Filesystem(result) => {
+                if let Some(hash) = &mut result.sha256 {
+                    truncate_json_string(hash);
+                }
+            }
         }
     }
     response
@@ -352,6 +395,9 @@ pub struct HelperConfig {
     pub dnf_path: PathBuf,
     pub yum_path: PathBuf,
     pub rpm_path: PathBuf,
+    pub filesystem_files_root: PathBuf,
+    pub filesystem_freeswitch_root: PathBuf,
+    pub filesystem_asterisk_root: PathBuf,
 }
 impl Default for HelperConfig {
     fn default() -> Self {
@@ -376,6 +422,9 @@ impl Default for HelperConfig {
             dnf_path: "/usr/bin/dnf".into(),
             yum_path: "/usr/bin/yum".into(),
             rpm_path: "/usr/bin/rpm".into(),
+            filesystem_files_root: "/var/lib/mnscloud/files".into(),
+            filesystem_freeswitch_root: "/var/lib/freeswitch/recordings".into(),
+            filesystem_asterisk_root: "/var/spool/asterisk/monitor".into(),
         }
     }
 }
@@ -580,8 +629,12 @@ async fn execute(
         | Operation::ConfirmUpdate { .. }
         | Operation::PeekUpdateOutcome
         | Operation::AckUpdateOutcome { .. } => Some(state_lock.clone()),
-        Operation::Service { .. } => Some(service_lock),
-        Operation::Package { .. } => Some(package_lock),
+        Operation::Service { .. } => Some(service_lock.clone()),
+        Operation::Package { .. } => Some(package_lock.clone()),
+        Operation::Filesystem {
+            action: FilesystemAction::Delete,
+            ..
+        } => Some(service_lock.clone()),
         _ => None,
     };
     let guard = if let Some(lock) = operation_lock {
@@ -665,6 +718,26 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::Filesystem {
+                action,
+                source,
+                relative_path,
+                offset,
+                length,
+                expected_sha256,
+            } => match filesystem_operation(
+                &config,
+                action,
+                &source,
+                &relative_path,
+                offset,
+                length,
+                expected_sha256.as_deref(),
+                operation_deadline,
+            ) {
+                Ok(v) => Response::ok(ResultValue::Filesystem(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
         }
     })
     .await
@@ -1145,6 +1218,414 @@ fn read_capped_at(
         ));
     }
     Ok(bytes)
+}
+
+fn filesystem_root<'a>(config: &'a HelperConfig, source: &str) -> Option<&'a Path> {
+    match source {
+        "files" => Some(&config.filesystem_files_root),
+        "freeswitch" => Some(&config.filesystem_freeswitch_root),
+        "asterisk" => Some(&config.filesystem_asterisk_root),
+        _ => None,
+    }
+}
+
+fn valid_uuid(value: &str) -> bool {
+    let compact = value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let dashed = value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    compact || dashed
+}
+
+fn valid_files_canonical_path(path: &str) -> bool {
+    let components: Vec<&str> = path.split('/').collect();
+    if (components.len() != 8 && components.len() != 9)
+        || components[0] != "tenants"
+        || !valid_uuid(components[1])
+        || components[2] != "voip-pabx"
+        || !matches!(components[3], "recordings" | "media-files")
+        || components[4] != "audio"
+        || components[5].len() != 4
+        || !components[5].bytes().all(|b| b.is_ascii_digit())
+        || components[6].len() != 2
+        || !components[6].bytes().all(|b| b.is_ascii_digit())
+        || (components.len() == 9
+            && (components[7].len() != 2 || !components[7].bytes().all(|b| b.is_ascii_digit())))
+    {
+        return false;
+    }
+    let file = components.last().unwrap_or(&"");
+    file.contains('.')
+        && file.split('.').next().is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+fn filesystem_path(
+    config: &HelperConfig,
+    source: &str,
+    relative: &str,
+) -> Result<(PathBuf, PathBuf), (ErrorCode, String)> {
+    let root = filesystem_root(config, source)
+        .ok_or_else(|| (ErrorCode::InvalidRequest, "invalid audio source".into()))?;
+    if relative.is_empty()
+        || relative.len() > 1024
+        || relative.contains('\0')
+        || relative.starts_with('/')
+        || relative.split('/').count() > 16
+        || !relative
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || !relative.rsplit('/').next().is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            [
+                ".wav", ".mp3", ".ogg", ".flac", ".gsm", ".ulaw", ".alaw", ".sln", ".sln16",
+                ".opus",
+            ]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+        })
+        || (source == "files" && !valid_files_canonical_path(relative))
+    {
+        return Err((ErrorCode::InvalidRequest, "invalid audio path".into()));
+    }
+    Ok((root.to_owned(), PathBuf::from(relative)))
+}
+
+fn open_filesystem_file(
+    root: &Path,
+    relative: &Path,
+) -> Result<(File, rustix::fs::Stat, std::os::fd::OwnedFd), (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    for component in root.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child: OwnedFd = openat(
+            &parent,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        parent = child;
+    }
+    let components: Vec<_> = relative.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        let Component::Normal(name) = component else {
+            return Err((ErrorCode::InvalidRequest, "invalid audio path".into()));
+        };
+        let child: OwnedFd = openat(
+            &parent,
+            *name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        parent = child;
+    }
+    let Component::Normal(name) = components
+        .last()
+        .ok_or_else(|| (ErrorCode::InvalidRequest, "invalid audio path".into()))?
+    else {
+        return Err((ErrorCode::InvalidRequest, "invalid audio path".into()));
+    };
+    let fd = openat(
+        &parent,
+        *name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let stat = fstat(&fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_nlink != 1
+    {
+        return Err((ErrorCode::InvalidRequest, "unsafe audio file".into()));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > FILESYSTEM_TRANSFER_MAX_BYTES {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "audio file exceeds transfer budget".into(),
+        ));
+    }
+    Ok((File::from(fd), stat, parent))
+}
+
+fn quarantine_delete(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+    before: &rustix::fs::Stat,
+    original_relative: &Path,
+) -> Result<(), (ErrorCode, String)> {
+    quarantine_delete_with_unlink(parent, name, before, original_relative, |parent, name| {
+        unlinkat(parent, name, AtFlags::empty())
+    })
+}
+
+fn quarantine_delete_with_unlink<F>(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+    before: &rustix::fs::Stat,
+    original_relative: &Path,
+    unlink: F,
+) -> Result<(), (ErrorCode, String)>
+where
+    F: Fn(&OwnedFd, &str) -> Result<(), rustix::io::Errno>,
+{
+    let current = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| (ErrorCode::InvalidRequest, e.to_string()))?;
+    if stat_identity(before) != stat_identity(&current) || current.st_nlink != 1 {
+        return Err((ErrorCode::InvalidRequest, "audio identity changed".into()));
+    }
+
+    let quarantine = format!(".mnscloud-delete-{}", uuid::Uuid::new_v4());
+    renameat(parent, name, parent, quarantine.as_str())
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let checked = openat(
+        parent,
+        quarantine.as_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    );
+    let checked = match checked {
+        Ok(fd) => fd,
+        Err(error) => {
+            return restore_quarantine(
+                parent,
+                &quarantine,
+                name,
+                original_relative,
+                (ErrorCode::OperationFailed, error.to_string()),
+            );
+        }
+    };
+    let quarantined = match fstat(&checked) {
+        Ok(stat) => stat,
+        Err(error) => {
+            return restore_quarantine(
+                parent,
+                &quarantine,
+                name,
+                original_relative,
+                (ErrorCode::OperationFailed, error.to_string()),
+            );
+        }
+    };
+    if stat_identity(before) != stat_identity(&quarantined) || quarantined.st_nlink != 1 {
+        return restore_quarantine(
+            parent,
+            &quarantine,
+            name,
+            original_relative,
+            (ErrorCode::InvalidRequest, "audio identity changed".into()),
+        );
+    }
+    if let Err(error) = unlink(parent, &quarantine) {
+        return restore_quarantine(
+            parent,
+            &quarantine,
+            name,
+            original_relative,
+            (ErrorCode::OperationFailed, error.to_string()),
+        );
+    }
+    Ok(())
+}
+
+fn restore_quarantine(
+    parent: &OwnedFd,
+    quarantine: &str,
+    original_name: &std::ffi::OsStr,
+    original_relative: &Path,
+    error: (ErrorCode, String),
+) -> Result<(), (ErrorCode, String)> {
+    match renameat(parent, quarantine, parent, original_name) {
+        Ok(()) => Err(error),
+        Err(restore_error) => Err((
+            ErrorCode::OperationFailed,
+            format!(
+                "failed to restore original relative path '{}' from quarantine '{}': {}; {}",
+                original_relative.display(),
+                quarantine,
+                error.1,
+                restore_error
+            ),
+        )),
+    }
+}
+
+fn stat_identity(stat: &rustix::fs::Stat) -> (u64, u64, i64, u64) {
+    (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_nsec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filesystem_operation(
+    config: &HelperConfig,
+    action: FilesystemAction,
+    source: &str,
+    relative: &str,
+    offset: u64,
+    length: u64,
+    expected_sha256: Option<&str>,
+    deadline: Instant,
+) -> Result<FilesystemResult, (ErrorCode, String)> {
+    if matches!(action, FilesystemAction::Inspect | FilesystemAction::Delete) && source != "files" {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Unsupported file lifecycle source".into(),
+        ));
+    }
+    let (root, relative_path) = filesystem_path(config, source, relative)?;
+    if length > FILESYSTEM_TRANSFER_CHUNK_BYTES {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "filesystem read chunk is too large".into(),
+        ));
+    }
+    let expected = if matches!(action, FilesystemAction::Inspect | FilesystemAction::Delete) {
+        Some(
+            expected_sha256
+                .filter(|value| {
+                    value.len() == 64
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        "an immutable checksum is required".into(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let (mut file, before, parent) = match open_filesystem_file(&root, &relative_path) {
+        Ok(value) => value,
+        Err((ErrorCode::NotFound, _))
+            if matches!(action, FilesystemAction::Inspect | FilesystemAction::Delete) =>
+        {
+            return Ok(FilesystemResult {
+                exists: false,
+                dev: None,
+                ino: None,
+                size_bytes: None,
+                sha256: None,
+                bytes: None,
+                data: None,
+                mtime_ns: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let size = before.st_size as u64;
+    if matches!(action, FilesystemAction::Read) {
+        if offset > size || length > size.saturating_sub(offset) {
+            return Err((ErrorCode::InvalidRequest, "unsatisfiable byte range".into()));
+        }
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let mut data = vec![0; length as usize];
+        let mut read = 0;
+        while read < data.len() {
+            if Instant::now() >= deadline {
+                return Err((
+                    ErrorCode::Timeout,
+                    "filesystem transfer deadline exceeded".into(),
+                ));
+            }
+            let n = file
+                .read(&mut data[read..])
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if n == 0 {
+                return Err((ErrorCode::OperationFailed, "audio file changed".into()));
+            }
+            read += n;
+        }
+        let after = fstat(&file).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        if stat_identity(&before) != stat_identity(&after) {
+            return Err((ErrorCode::InvalidRequest, "audio file changed".into()));
+        }
+        return Ok(FilesystemResult {
+            exists: true,
+            dev: Some(before.st_dev),
+            ino: Some(before.st_ino),
+            size_bytes: Some(size),
+            sha256: None,
+            bytes: Some(read as u64),
+            data: Some(data),
+            mtime_ns: Some(i64::try_from(before.st_mtime_nsec).map_err(|_| {
+                (
+                    ErrorCode::OperationFailed,
+                    "invalid file modification time".into(),
+                )
+            })?),
+        });
+    }
+    let expected = expected.expect("lifecycle checksum validated above");
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; FILESYSTEM_TRANSFER_CHUNK_BYTES as usize];
+    loop {
+        if Instant::now() >= deadline {
+            return Err((
+                ErrorCode::Timeout,
+                "filesystem transfer deadline exceeded".into(),
+            ));
+        }
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    let after = fstat(&file).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if stat_identity(&before) != stat_identity(&after)
+        || format!("{:x}", digest.finalize()) != expected
+    {
+        return Err((ErrorCode::InvalidRequest, "audio identity changed".into()));
+    }
+    if matches!(action, FilesystemAction::Delete) {
+        let Component::Normal(name) = relative_path
+            .components()
+            .next_back()
+            .ok_or_else(|| (ErrorCode::InvalidRequest, "invalid audio path".into()))?
+        else {
+            unreachable!()
+        };
+        quarantine_delete(&parent, name, &before, &relative_path)?;
+    }
+    Ok(FilesystemResult {
+        exists: !matches!(action, FilesystemAction::Delete),
+        dev: None,
+        ino: None,
+        size_bytes: Some(size),
+        sha256: Some(expected.to_owned()),
+        bytes: None,
+        data: None,
+        mtime_ns: None,
+    })
 }
 
 fn extract_binary(tarball: &[u8]) -> Result<Vec<u8>, String> {
@@ -2251,6 +2732,209 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn filesystem_transfer_rejects_escape_and_non_regular_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path());
+        config.filesystem_files_root = temp.path().join("files");
+        fs::create_dir_all(
+            config
+                .filesystem_files_root
+                .join("tenants/id/voip-pabx/recordings/audio/2026/01"),
+        )
+        .unwrap();
+        let relative = "tenants/11111111-1111-4111-8111-111111111111/voip-pabx/recordings/audio/2026/01/call.wav";
+        let file = config.filesystem_files_root.join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"audio").unwrap();
+        assert!(filesystem_path(&config, "files", "/etc/passwd").is_err());
+        assert!(filesystem_path(&config, "files", "../call.wav").is_err());
+        let link = file.with_file_name("link.wav");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Read,
+            "files",
+            relative.replace("call.wav", "link.wav").as_str(),
+            0,
+            1,
+            None,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        let dir = file.with_file_name("dir.wav");
+        fs::create_dir(&dir).unwrap();
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Read,
+            "files",
+            relative.replace("call.wav", "dir.wav").as_str(),
+            0,
+            1,
+            None,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn filesystem_transfer_hash_and_delete_are_identity_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path());
+        config.filesystem_freeswitch_root = temp.path().join("recordings");
+        let relative = "2026/call.wav";
+        let file = config.filesystem_freeswitch_root.join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"audio").unwrap();
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Inspect,
+            "freeswitch",
+            relative,
+            0,
+            0,
+            Some(&"0".repeat(64)),
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        std::fs::hard_link(&file, file.with_file_name("hard.wav")).unwrap();
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Delete,
+            "freeswitch",
+            "2026/hard.wav",
+            0,
+            0,
+            Some(&"c".repeat(64)),
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        let lifecycle_error = filesystem_operation(
+            &config,
+            FilesystemAction::Delete,
+            "freeswitch",
+            relative,
+            0,
+            0,
+            Some(&"0".repeat(64)),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(lifecycle_error.1, "Unsupported file lifecycle source");
+    }
+
+    #[test]
+    fn filesystem_transfer_validates_checksum_before_missing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path());
+        config.filesystem_files_root = temp.path().join("files");
+        let relative =
+            "tenants/11111111-1111-4111-8111-111111111111/voip-pabx/recordings/audio/2026/01/missing.wav";
+        let error = filesystem_operation(
+            &config,
+            FilesystemAction::Inspect,
+            "files",
+            relative,
+            0,
+            0,
+            None,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.1, "an immutable checksum is required");
+    }
+
+    #[test]
+    fn filesystem_transfer_missing_root_is_scoped_to_that_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(temp.path());
+        config.filesystem_files_root = temp.path().join("files");
+        config.filesystem_freeswitch_root = temp.path().join("missing-recordings");
+        let relative =
+            "tenants/11111111-1111-4111-8111-111111111111/voip-pabx/recordings/audio/2026/01/call.wav";
+        let file = config.filesystem_files_root.join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"audio").unwrap();
+
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Read,
+            "files",
+            relative,
+            0,
+            5,
+            None,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .is_ok());
+        assert!(filesystem_operation(
+            &config,
+            FilesystemAction::Read,
+            "freeswitch",
+            "call.wav",
+            0,
+            1,
+            None,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn quarantine_identity_mismatch_is_restored_and_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("target.wav"), b"target").unwrap();
+        fs::write(temp.path().join("other.wav"), b"other").unwrap();
+        let parent = openat(
+            CWD,
+            temp.path(),
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let before = statat(&parent, "other.wav", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let error = quarantine_delete(
+            &parent,
+            std::ffi::OsStr::new("target.wav"),
+            &before,
+            Path::new("target.wav"),
+        )
+        .unwrap_err();
+        assert_eq!(error.1, "audio identity changed");
+        assert!(temp.path().join("target.wav").exists());
+    }
+
+    #[test]
+    fn quarantine_unlink_failure_restores_original_name() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("target.wav"), b"target").unwrap();
+        let parent = openat(
+            CWD,
+            temp.path(),
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let before = statat(&parent, "target.wav", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let error = quarantine_delete_with_unlink(
+            &parent,
+            std::ffi::OsStr::new("target.wav"),
+            &before,
+            Path::new("tenant/target.wav"),
+            |_parent, _quarantine| Err(rustix::io::Errno::ACCESS),
+        )
+        .unwrap_err();
+        assert!(error.1.contains("Permission denied"));
+        assert!(temp.path().join("target.wav").exists());
+        assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".mnscloud-delete-")
+        }));
     }
 }
 

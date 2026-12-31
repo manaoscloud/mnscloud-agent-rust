@@ -74,6 +74,15 @@ process group, and concurrent stdout/stderr drains. Each stream retains at most 
 512 KiB aggregate output budget below the 1 MiB response frame limit. Package children receive a
 minimal fixed environment with `DEBIAN_FRONTEND=noninteractive`.
 
+Filesystem lifecycle operations are confined to the `files` root in the helper itself, so direct
+socket requests cannot inspect or delete under the recording roots. Delete uses a same-parent hidden
+quarantine name: after hashing and checking the target, the helper atomically renames the entry,
+re-opens and re-checks its device/inode identity, and only then unlinks the quarantine entry. A
+mismatch or cleanup failure is renamed back and rejected. The quarantine name is random; only root or
+the directory owner can write the recording directories. The remaining replace-after-verify race on
+that random quarantine name is an accepted residual risk, and the Deno reference has no protection
+against it at all.
+
 ## Residual risks
 
 Blocking reads on regular local files inside `spawn_blocking` cannot be cancelled. Inputs are

@@ -7,9 +7,9 @@ use agent_rust_core::{
 };
 use agent_rust_core::{installer, systemd, update};
 use agent_rust_handlers_base::{
-    HandlerError, HandlerJob, HandlerRegistry, LinuxPackageInstallHandler,
-    LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter, JOB_FAILED_ERROR,
-    SHUTDOWN_JOB_ERROR,
+    FilesystemTransferHandler, HandlerError, HandlerJob, HandlerRegistry,
+    LinuxPackageInstallHandler, LinuxServiceManageHandler, LinuxStatusHandler, ProgressReporter,
+    JOB_FAILED_ERROR, SHUTDOWN_JOB_ERROR,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -22,6 +22,11 @@ use std::{
 };
 
 const AGENT_VERSION: &str = env!("MNSCLOUD_AGENT_VERSION");
+const FILESYSTEM_ROOTS: [&str; 3] = [
+    "/var/lib/mnscloud/files",
+    "/var/lib/freeswitch/recordings",
+    "/var/spool/asterisk/monitor",
+];
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -514,6 +519,13 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         agent_rust_helper::DEFAULT_SOCKET,
         Duration::from_secs(1800),
     )));
+    if filesystem_transfer_runtime_available() {
+        registry.register(Arc::new(FilesystemTransferHandler::new(
+            &config,
+            identity.clone(),
+            agent_rust_helper::DEFAULT_SOCKET,
+        )?));
+    }
     registry.register(Arc::new(SelfUpdateHandler {
         state_dir: config.state_dir.clone(),
         releases_root: config.releases_root.clone(),
@@ -697,6 +709,10 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         }
         tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
     }
+}
+
+fn filesystem_transfer_runtime_available() -> bool {
+    cfg!(target_os = "linux")
 }
 
 struct SelfUpdateHandler {
@@ -991,6 +1007,7 @@ async fn run_job(
         HandlerJob {
             job_uuid: job.job_uuid.clone(),
             lease_token: job.lease_token.clone(),
+            action: job.action.clone(),
             payload,
             product: job.product.clone(),
             target_ref: job.target_ref.clone(),
@@ -1025,6 +1042,7 @@ async fn run_job(
                 .await?;
         }
         Err(error) => {
+            let filesystem_failure = job.job_type == "filesystem.transfer" && !stopping;
             client
                 .fail(
                     &FailRequest {
@@ -1034,12 +1052,18 @@ async fn run_job(
                         error_code: Some(
                             if stopping {
                                 SHUTDOWN_JOB_ERROR
+                            } else if filesystem_failure {
+                                "FILESYSTEM_TRANSFER_FAILED"
                             } else {
                                 JOB_FAILED_ERROR
                             }
                             .into(),
                         ),
-                        message: Some(error.to_string()),
+                        message: Some(if filesystem_failure {
+                            "The bounded filesystem transfer did not complete.".into()
+                        } else {
+                            error.to_string()
+                        }),
                         result: None,
                     },
                     identity,
@@ -1085,9 +1109,31 @@ fn heartbeat_request(registry: &HandlerRegistry) -> HeartbeatRequest {
                 .collect::<BTreeMap<_, _>>(),
         ),
         os: Some("linux".into()),
+        recordings_roots: FILESYSTEM_ROOTS
+            .iter()
+            .all(|path| std::path::Path::new(path).is_dir())
+            .then(|| {
+                FILESYSTEM_ROOTS
+                    .iter()
+                    .map(|path| (*path).to_owned())
+                    .collect()
+            }),
         host_metrics: serde_json::to_value(host).ok(),
         host_snapshot: snapshot,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod filesystem_transfer_tests {
+    use super::filesystem_transfer_runtime_available;
+
+    #[test]
+    fn filesystem_transfer_capability_depends_on_runtime_not_roots() {
+        assert_eq!(
+            filesystem_transfer_runtime_available(),
+            cfg!(target_os = "linux")
+        );
     }
 }
 /// Waits a full-jitter backoff after a failed API call; returns true when shutdown was requested.

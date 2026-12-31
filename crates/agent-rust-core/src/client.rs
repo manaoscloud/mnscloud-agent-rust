@@ -2,12 +2,13 @@ use crate::{
     config::AgentConfig, identity::StoredIdentity, CompleteRequest, FailRequest, HeartbeatRequest,
     JobLeaseResponse, ProgressRequest,
 };
+use futures_util::Stream;
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION},
     Client, StatusCode,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use std::time::Duration;
+use std::{io, time::Duration};
 
 pub const JSON_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -42,9 +43,14 @@ impl ProtocolClient {
         if let Some(proxy) = &config.proxy {
             builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
+        let configured_base = config.api_base.trim_end_matches('/');
+        let base = configured_base
+            .strip_suffix("/api/v1")
+            .unwrap_or(configured_base)
+            .to_owned();
         Ok(Self {
             client: builder.build()?,
-            base: config.api_base.trim_end_matches('/').to_owned(),
+            base,
             timeout: Duration::from_millis(config.request_timeout_ms),
         })
     }
@@ -147,6 +153,96 @@ impl ProtocolClient {
             format!("/agent/jobs/{}/fail", body.job_uuid)
         };
         self.post(&path, body, Some(identity)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transfer_source<S>(
+        &self,
+        transfer_uuid: &str,
+        identity: &StoredIdentity,
+        lease_uuid: &str,
+        file_size: u64,
+        range_start: u64,
+        range_status: u16,
+        content_length: u64,
+        stream: S,
+    ) -> Result<(), ClientError>
+    where
+        S: Stream<Item = Result<Vec<u8>, io::Error>> + Send + 'static,
+    {
+        let endpoint = reqwest::Url::parse(&self.base).map_err(|e| ClientError::Http {
+            status: StatusCode::BAD_REQUEST,
+            message: e.to_string(),
+        })?;
+        if endpoint.scheme() != "https"
+            || endpoint.host_str().is_none()
+            || endpoint.username() != ""
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || !matches!(endpoint.path().trim_matches('/'), "" | "api/v1")
+        {
+            return Err(ClientError::Http {
+                status: StatusCode::BAD_REQUEST,
+                message: "invalid transfer endpoint".into(),
+            });
+        }
+        let transfer_uuid =
+            uuid::Uuid::parse_str(transfer_uuid).map_err(|e| ClientError::Http {
+                status: StatusCode::BAD_REQUEST,
+                message: e.to_string(),
+            })?;
+        let mut headers = Self::headers(Some(identity));
+        headers.insert(
+            "x-mnscloud-lease-uuid",
+            HeaderValue::from_str(lease_uuid).map_err(|e| ClientError::Http {
+                status: StatusCode::BAD_REQUEST,
+                message: e.to_string(),
+            })?,
+        );
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            "content-length",
+            HeaderValue::from_str(&content_length.to_string()).expect("numeric header"),
+        );
+        headers.insert(
+            "x-mnscloud-file-size",
+            HeaderValue::from_str(&file_size.to_string()).expect("numeric header"),
+        );
+        headers.insert(
+            "x-mnscloud-range-start",
+            HeaderValue::from_str(&range_start.to_string()).expect("numeric header"),
+        );
+        headers.insert(
+            "x-mnscloud-file-status",
+            HeaderValue::from_str(&range_status.to_string()).expect("numeric header"),
+        );
+        let api_path = if endpoint.path().trim_matches('/') == "api/v1" {
+            ""
+        } else {
+            "/api/v1"
+        };
+        let response = self
+            .client
+            .post(format!(
+                "{}{api_path}/filesystem/transfers/{transfer_uuid}/source",
+                self.base,
+            ))
+            .headers(headers)
+            .body(reqwest::Body::wrap_stream(stream))
+            .timeout(self.timeout)
+            .send()
+            .await?;
+        if response.status() != StatusCode::NO_CONTENT {
+            return Err(ClientError::Http {
+                status: response.status(),
+                message: "transfer receiver rejected the file".into(),
+            });
+        }
+        Ok(())
     }
 }
 

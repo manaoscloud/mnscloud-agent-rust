@@ -92,7 +92,7 @@ pub fn validate_args(args: &InstallArgs) -> Result<(), String> {
     }
     Ok(())
 }
-/// The API base is the scheme and host only (like the Deno Agent); the client adds `/api/v1`.
+/// The API base is the origin or the API prefix accepted by the Deno Agent.
 pub fn validate_api_base(api_base: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(api_base)
         .map_err(|_| format!("--api-base is not a URL: {api_base}"))?;
@@ -102,9 +102,9 @@ pub fn validate_api_base(api_base: &str) -> Result<(), String> {
     if url.host_str().is_none() || url.query().is_some() || url.fragment().is_some() {
         return Err("--api-base must be scheme and host only".into());
     }
-    if !url.path().trim_end_matches('/').is_empty() {
+    if !matches!(url.path().trim_matches('/'), "" | "api/v1") {
         return Err(format!(
-            "--api-base must be scheme and host only, without a path such as {} (the agent adds /api/v1)",
+            "--api-base must be an origin or /api/v1, not a path such as {}",
             url.path()
         ));
     }
@@ -194,7 +194,9 @@ mod tests {
     fn api_base_is_scheme_and_host_only() {
         assert!(validate_api_base("https://dev.publichost.cloud").is_ok());
         assert!(validate_api_base("https://dev.publichost.cloud/").is_ok());
-        assert!(validate_api_base("https://dev.publichost.cloud/api/v1").is_err());
+        assert!(validate_api_base("https://dev.publichost.cloud/api/v1").is_ok());
+        assert!(validate_api_base("https://dev.publichost.cloud/api/v1/").is_ok());
+        assert!(validate_api_base("https://dev.publichost.cloud/other").is_err());
         assert!(validate_api_base("ftp://dev.publichost.cloud").is_err());
         assert!(validate_api_base("dev.publichost.cloud").is_err());
     }
