@@ -77,6 +77,18 @@ struct RuntimeReconcileHandler {
     helper: agent_rust_core::helper_client::HelperClient,
 }
 
+fn enrich_runtime_reconcile_result(
+    mut value: Value,
+    product: String,
+    release_tag: String,
+) -> Value {
+    if let Value::Object(object) = &mut value {
+        object.insert("product".into(), Value::String(product));
+        object.insert("releaseTag".into(), Value::String(release_tag));
+    }
+    value
+}
+
 impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
     fn id(&self) -> &'static str {
         RUNTIME_RECONCILE_JOB_TYPE
@@ -99,22 +111,42 @@ impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
                     message,
                 }
             })?;
+            let product = request.product.clone();
+            let release_tag = request.release_tag.clone();
             progress
                 .report("prepare", 10, Some("Runtime reconcile started."))
                 .await?;
             progress
                 .report("running", 50, Some("Runtime reconcile is running."))
                 .await?;
-            let response = helper
-                .call_with_timeout(
-                    agent_rust_helper::Operation::RuntimeReconcile { request },
-                    Duration::from_secs(930),
-                )
-                .await
-                .map_err(|error| HandlerError::Coded {
+            let helper_future = helper.call_with_timeout(
+                agent_rust_helper::Operation::RuntimeReconcile { request },
+                Duration::from_secs(930),
+            );
+            tokio::pin!(helper_future);
+            let heartbeat = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    progress
+                        .report("running", 50, Some("Runtime reconcile is still running."))
+                        .await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), HandlerError>(())
+            };
+            tokio::pin!(heartbeat);
+            let response = tokio::select! {
+                result = &mut helper_future => result.map_err(|error| HandlerError::Coded {
                     code: "RUNTIME_RECONCILE_FAILED".into(),
                     message: error.to_string(),
-                })?;
+                })?,
+                result = &mut heartbeat => {
+                    result?;
+                    unreachable!("progress heartbeat only completes on cancellation")
+                }
+            };
             match response.result {
                 Some(agent_rust_helper::ResultValue::RuntimeReconcile(value)) => {
                     if value.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -131,7 +163,7 @@ impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
                             message: message.chars().take(2_000).collect(),
                         });
                     }
-                    Ok(value)
+                    Ok(enrich_runtime_reconcile_result(value, product, release_tag))
                 }
                 _ => Err(HandlerError::Coded {
                     code: "RUNTIME_RECONCILE_FAILED".into(),
@@ -2157,6 +2189,18 @@ mod tests {
         assert!(!registry.capabilities().iter().any(|capability| capability
             .starts_with("mnscloud.")
             && capability.ends_with(".update")));
+    }
+
+    #[test]
+    fn runtime_reconcile_success_is_enriched_with_product_and_release_tag() {
+        let value = enrich_runtime_reconcile_result(
+            serde_json::json!({"ok": true, "outcome": "planned"}),
+            "mnscloud-db".into(),
+            "v0.1.400".into(),
+        );
+        assert_eq!(value["product"], "mnscloud-db");
+        assert_eq!(value["releaseTag"], "v0.1.400");
+        assert_eq!(value["outcome"], "planned");
     }
 
     #[test]

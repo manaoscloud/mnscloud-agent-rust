@@ -19,7 +19,9 @@ detached release worktree, and opens the release-owned
 `scripts/reconcile-runtime-config.py` adapter without following symlinks. Desired and result files
 live in a root-only 0700 temporary directory; desired files are created with exclusive 0600 flags.
 The adapter runs only as verified `/usr/bin/python3` with discrete fixed arguments, bounded output,
-and a 15-minute timeout. The result is read as bounded JSON and the temporary directory is removed.
+and a 15-minute timeout. The fixed absolute interpreter path is intentional: capability detection
+uses the same path so the advertised capability exactly matches root-helper execution and cannot
+be changed by `PATH`. The result is read as bounded JSON and the temporary directory is removed.
 
 `agent-rust-handlers-runtime` owns the closed R5 update registry, typed `runtime.update`
 models, semver and webapp pin validation, disk-guard primitives, and the OpenVault heartbeat

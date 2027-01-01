@@ -243,6 +243,22 @@ mod tests {
     }
 
     #[test]
+    fn runtime_reconcile_result_requires_completion_identity_fields() {
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../contracts/agent-protocol/v1/capabilities/runtime.reconcile-result.schema.json",
+        );
+        let schema: Value =
+            serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
+        let validator = validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&serde_json::json!({
+            "ok": true,
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400"
+        })));
+        assert!(!validator.is_valid(&serde_json::json!({"ok": true})));
+    }
+
+    #[test]
     fn rust_request_builders_validate_against_protocol_schemas() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/agent-protocol/v1/protocol");

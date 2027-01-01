@@ -2662,7 +2662,9 @@ fn product_update(
         .collect();
     let bash = Path::new("/bin/bash");
     validate_root_regular_file(bash)?;
-    let mut bash_args = vec![proc_path.as_os_str().to_owned()];
+    // Update scripts find their checkout through $0/BASH_SOURCE (like Deno's `bash <script>`), so
+    // bash gets the verified path; the open fd pins the verified file for the run.
+    let mut bash_args = vec![std::ffi::OsString::from(spec.update_script)];
     bash_args.extend(args.iter().map(|arg| arg.as_str().into()));
     let output = run_bounded_until_in_dir_with_env(
         config,
@@ -2723,7 +2725,7 @@ fn reconcile_result(
     adapter_succeeded: bool,
     stderr: &[u8],
 ) -> Result<serde_json::Value, (ErrorCode, String)> {
-    let metadata = fs::metadata(result_path).map_err(|_| {
+    let file = open_nofollow_file(result_path).map_err(|_| {
         let message = String::from_utf8_lossy(stderr)
             .trim()
             .chars()
@@ -2738,20 +2740,47 @@ fn reconcile_result(
             },
         )
     })?;
-    if metadata.len() > RUNTIME_RECONCILE_MAX_RESULT_BYTES {
+    let stat = fstat(&file).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile result is not a regular file.".into(),
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > RUNTIME_RECONCILE_MAX_RESULT_BYTES {
         return Err((
             ErrorCode::OperationFailed,
             "Runtime reconcile result exceeded the output limit.".into(),
         ));
     }
-    let bytes =
-        fs::read(result_path).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let file = File::from(file);
+    let mut bytes = Vec::with_capacity(stat.st_size as usize);
+    file.take(RUNTIME_RECONCILE_MAX_RESULT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if bytes.len() as u64 > RUNTIME_RECONCILE_MAX_RESULT_BYTES {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile result exceeded the output limit.".into(),
+        ));
+    }
     match serde_json::from_slice(&bytes) {
         Ok(value) => Ok(value),
-        Err(_) if !adapter_succeeded => Err((
-            ErrorCode::OperationFailed,
-            "Runtime reconcile adapter failed.".into(),
-        )),
+        Err(_) if !adapter_succeeded => {
+            let message = String::from_utf8_lossy(stderr)
+                .trim()
+                .chars()
+                .take(2_000)
+                .collect::<String>();
+            Err((
+                ErrorCode::OperationFailed,
+                if message.is_empty() {
+                    "Runtime reconcile adapter failed.".into()
+                } else {
+                    message
+                },
+            ))
+        }
         Err(_) => Err((
             ErrorCode::OperationFailed,
             "Runtime reconcile adapter produced invalid JSON.".into(),
@@ -2820,7 +2849,7 @@ fn prepare_reconcile_release(
         config,
         Path::new(GIT_PATH),
         &git_args(&["remote", "get-url", "origin"], false),
-        deadline,
+        reconcile_command_deadline(deadline),
         false,
         Some(product.repo),
     )?;
@@ -2837,7 +2866,7 @@ fn prepare_reconcile_release(
         config,
         Path::new(GIT_PATH),
         &git_args(&["fetch", "--no-tags", "origin", &refspec], false),
-        deadline,
+        reconcile_command_deadline(deadline),
         false,
         Some(product.repo),
     )?;
@@ -2852,7 +2881,7 @@ fn prepare_reconcile_release(
         config,
         Path::new(GIT_PATH),
         &git_args(&["rev-parse", "--verify", &tag_ref], false),
-        deadline,
+        reconcile_command_deadline(deadline),
         false,
         Some(product.repo),
     )?;
@@ -2880,13 +2909,28 @@ fn prepare_reconcile_release(
         &commit[..12]
     );
     let release_path = Path::new(&release_dir);
-    if !release_path.exists() {
-        let release_root = release_path
-            .parent()
-            .ok_or_else(|| (ErrorCode::OperationFailed, "invalid release path".into()))?;
-        fs::create_dir_all(release_root)
-            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-        fs::set_permissions(release_root, fs::Permissions::from_mode(0o700))
+    let release_root = release_path
+        .parent()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid release path".into()))?;
+    let release_root_fd = open_or_create_root_directory(release_root)?;
+    let release_name = release_path
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid release path".into()))?;
+    let existing_release = match openat(
+        &release_root_fd,
+        release_name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            validate_root_directory(&fd)?;
+            Some(fd)
+        }
+        Err(error) if error == Errno::NOENT => None,
+        Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+    };
+    if existing_release.is_none() {
+        mkdirat(&release_root_fd, release_name, Mode::from_raw_mode(0o700))
             .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
         let added = run_bounded_until_in_dir(
             config,
@@ -2895,7 +2939,7 @@ fn prepare_reconcile_release(
                 &["worktree", "add", "--detach", &release_dir, &commit],
                 false,
             ),
-            deadline,
+            reconcile_command_deadline(deadline),
             false,
             Some(product.repo),
         )?;
@@ -2910,7 +2954,7 @@ fn prepare_reconcile_release(
         config,
         Path::new(GIT_PATH),
         &git_args(&["rev-parse", "HEAD"], false),
-        deadline,
+        reconcile_command_deadline(deadline),
         false,
         Some(&release_dir),
     )?;
@@ -2921,7 +2965,7 @@ fn prepare_reconcile_release(
             &["status", "--porcelain", "--untracked-files=normal"],
             false,
         ),
-        deadline,
+        reconcile_command_deadline(deadline),
         false,
         Some(&release_dir),
     )?;
@@ -2934,6 +2978,45 @@ fn prepare_reconcile_release(
     let adapter = release_path.join(product.adapter);
     drop(open_reconcile_adapter(&adapter)?);
     Ok(release_path.to_owned())
+}
+
+fn reconcile_command_deadline(operation_deadline: Instant) -> Instant {
+    operation_deadline.max(Instant::now() + Duration::from_secs(180))
+}
+
+fn open_or_create_root_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid directory path".into()))?;
+    let parent_fd = open_verified_directory(parent)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid directory path".into()))?;
+    match openat(
+        &parent_fd,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            validate_root_directory(&fd)?;
+            Ok(fd)
+        }
+        Err(error) if error == Errno::NOENT => {
+            mkdirat(&parent_fd, name, Mode::from_raw_mode(0o700))
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            let fd = openat(
+                &parent_fd,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            validate_root_directory(&fd)?;
+            Ok(fd)
+        }
+        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
+    }
 }
 
 fn runtime_reconcile(
@@ -2960,18 +3043,23 @@ fn runtime_reconcile(
             ),
         ));
     }
-    let release = prepare_reconcile_release(
-        config,
-        registry,
-        &request.release_tag,
-        deadline.min(Instant::now() + Duration::from_secs(180)),
-    )?;
+    let release = prepare_reconcile_release(config, registry, &request.release_tag, deadline)?;
     let root = Path::new("/run/mnscloud-agent-rust-reconcile");
-    fs::create_dir_all(root).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700))
-        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let root_fd = open_or_create_root_directory(root)?;
     let work = root.join(uuid::Uuid::new_v4().to_string());
-    fs::create_dir(&work).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let work_name = work
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid work directory".into()))?;
+    mkdirat(&root_fd, work_name, Mode::from_raw_mode(0o700))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let work_fd = openat(
+        &root_fd,
+        work_name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    validate_root_directory(&work_fd)?;
     let result = (|| {
         let desired_path = if let Some(desired) = &request.desired {
             let path = work.join("desired.json");
@@ -2986,7 +3074,15 @@ fn runtime_reconcile(
         let adapter = release.join(registry.adapter);
         let adapter_file = open_reconcile_adapter(&adapter)?;
         validate_root_regular_file(Path::new("/usr/bin/python3"))?;
-        let adapter_path = format!("/proc/self/fd/{}", adapter_file.as_raw_fd());
+        // Run the adapter by its verified path, like Deno: adapters locate their release
+        // through __file__. Every directory on the path is root-owned, not group/other-writable
+        // and free of symlinks, and the open fd pins the verified file for the run.
+        let adapter_path = adapter.to_str().ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                "invalid reconcile adapter path".into(),
+            )
+        })?;
         let result_path_string = result_path.to_str().ok_or_else(|| {
             (
                 ErrorCode::InvalidRequest,
@@ -2996,7 +3092,7 @@ fn runtime_reconcile(
         let args = agent_rust_handlers_runtime::runtime_reconcile_adapter_args(
             request,
             registry,
-            &adapter_path,
+            adapter_path,
             desired_path.as_deref().and_then(Path::to_str),
             result_path_string,
         );
@@ -3089,14 +3185,14 @@ fn runtime_housekeeping(
         return Ok(None);
     }
     let (checkout, script) = open_verified_runtime_script(spec, &script_path)?;
-    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
     let housekeeping_deadline =
         deadline.min(Instant::now() + Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS));
     validate_root_regular_file(Path::new("/bin/bash"))?;
+    // Scripts find their checkout through BASH_SOURCE, so run them by their verified path.
     let output = run_bounded_until_in_dir(
         config,
         Path::new("/bin/bash"),
-        &[proc_path.as_os_str(), std::ffi::OsStr::new("--apply")],
+        &[script_path.as_str(), "--apply"],
         housekeeping_deadline,
         false,
         Some(spec.checkout_path),
@@ -3362,7 +3458,11 @@ fn canonical_origin_for_checkout(
     checkout: &Path,
     expected: &str,
 ) -> Result<String, (ErrorCode, String)> {
-    let git = open_verified_directory(&checkout.join(".git"))?;
+    let dot_git = checkout.join(".git");
+    let git = match open_verified_directory(&dot_git) {
+        Ok(git) => git,
+        Err(_) => open_worktree_git_directory(&dot_git)?,
+    };
     let config_fd = openat(
         &git,
         "config",
@@ -3438,6 +3538,64 @@ fn canonical_origin_for_checkout(
         ));
     }
     Ok(expected.to_owned())
+}
+
+fn open_worktree_git_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let pointer = open_nofollow_file(path)?;
+    let stat = fstat(&pointer).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer has unsafe ownership or mode".into(),
+        ));
+    }
+    let pointer = File::from(pointer);
+    let mut text = String::new();
+    pointer
+        .take(4096)
+        .read_to_string(&mut text)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let target = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+        .filter(|value| Path::new(value).is_absolute())
+        .ok_or_else(|| {
+            (
+                ErrorCode::VerificationFailed,
+                "invalid git worktree pointer".into(),
+            )
+        })?;
+    let gitdir = Path::new(target);
+    let worktrees = gitdir.parent().ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "invalid git worktree pointer".into(),
+        )
+    })?;
+    if worktrees.file_name() != Some(std::ffi::OsStr::new("worktrees")) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer is outside the main repository metadata".into(),
+        ));
+    }
+    let common = worktrees.parent().ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "invalid git worktree pointer".into(),
+        )
+    })?;
+    if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer is outside the main repository metadata".into(),
+        ));
+    }
+    let common_fd = open_verified_directory(common)?;
+    let _worktree = open_verified_directory(gitdir)?;
+    Ok(common_fd)
 }
 
 fn validate_git_config_text(text: &str) -> Result<(), (ErrorCode, String)> {
@@ -6086,7 +6244,7 @@ fn run_bounded_until_in_dir(
     package_environment: bool,
     current_dir: Option<&str>,
 ) -> Result<std::process::Output, (ErrorCode, String)> {
-    run_bounded_until_in_dir_with_env(
+    run_bounded_until_in_dir_with_env_inner(
         config,
         program,
         args,
@@ -6098,6 +6256,26 @@ fn run_bounded_until_in_dir(
 }
 
 fn run_bounded_until_in_dir_with_env(
+    _config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+    current_dir: Option<&str>,
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir_with_env_inner(
+        _config,
+        program,
+        args,
+        deadline,
+        package_environment,
+        current_dir,
+        environment,
+    )
+}
+
+fn run_bounded_until_in_dir_with_env_inner(
     _config: &HelperConfig,
     program: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
@@ -7402,6 +7580,13 @@ mod framing_tests {
             reconcile_result(&failed_path, false, b"").unwrap_err().1,
             "Runtime reconcile adapter failed."
         );
+        fs::write(&failed_path, b"not-json").unwrap();
+        assert_eq!(
+            reconcile_result(&failed_path, false, b"adapter said no\n")
+                .unwrap_err()
+                .1,
+            "adapter said no"
+        );
 
         let oversized_path = temp.path().join("oversized.json");
         let file = File::create(&oversized_path).unwrap();
@@ -7436,5 +7621,60 @@ mod framing_tests {
         fs::write(work.join("result.json"), b"{}").unwrap();
         remove_reconcile_work_dir(&work);
         assert!(!work.exists());
+    }
+
+    #[test]
+    fn runtime_reconcile_result_rejects_symlink_and_caps_stderr() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target.json");
+        fs::write(&target, br#"{"ok":true}"#).unwrap();
+        let link = temp.path().join("result.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(reconcile_result(&link, true, b"").is_err());
+        let stderr = vec![b'x'; 2_100];
+        assert_eq!(
+            reconcile_result(&temp.path().join("missing.json"), true, &stderr)
+                .unwrap_err()
+                .1
+                .chars()
+                .count(),
+            2_000
+        );
+    }
+
+    #[test]
+    fn linked_git_worktree_uses_the_main_repository_config() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        // Every ancestor must be root-owned and not group/other-writable, so stay out of /tmp.
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-worktree-test-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let checkout = temp.path().join("checkout");
+        let common = temp.path().join("main").join(".git");
+        let worktree = common.join("worktrees").join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            common.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/manaoscloud/mnscloud-api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        )
+        .unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", worktree.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_origin_for_checkout(
+                &checkout,
+                "https://github.com/manaoscloud/mnscloud-api.git"
+            )
+            .unwrap(),
+            "https://github.com/manaoscloud/mnscloud-api.git"
+        );
     }
 }
