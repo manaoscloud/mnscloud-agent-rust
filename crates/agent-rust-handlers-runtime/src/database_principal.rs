@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::net::IpAddr;
 
 pub const DATABASE_PRINCIPAL_JOB_TYPE: &str = "database.principal";
 pub const DATABASE_PRINCIPAL_CAPABILITY: &str = "mnscloud.database.principal.v1";
@@ -11,6 +12,10 @@ pub const AUTHENTICATION_DATABASE_CAPABILITY: &str =
     "mnscloud.database.authentication.principal.v1";
 pub const DATABASE_PRINCIPAL_HOST_MISMATCH: &str = "DATABASE_PRINCIPAL_HOST_MISMATCH";
 pub const DATABASE_PRINCIPAL_LEGACY_IN_USE: &str = "DATABASE_PRINCIPAL_LEGACY_IN_USE";
+pub const MAX_DATABASE_MATERIAL_BYTES: usize = 16 * 1024;
+const MAX_HOST_BYTES: usize = 253;
+const MAX_NAME_BYTES: usize = 128;
+const MAX_PASSWORD_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +80,16 @@ pub struct AuthenticationHelperRequest {
 }
 
 pub fn valid_uuid(value: &str) -> bool {
-    uuid::Uuid::parse_str(value).is_ok_and(|u| u.to_string().eq_ignore_ascii_case(value))
+    let canonical = value.len() == 36
+        && value.as_bytes().iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+    let compact = value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (canonical || compact) && uuid::Uuid::parse_str(value).is_ok()
 }
 
 pub fn parse_principal_job(
@@ -97,62 +111,221 @@ pub fn parse_principal_job(
     Ok((lease.to_owned(), step))
 }
 
-fn field<'a>(material: &'a Value, key: &str) -> Result<&'a Value, &'static str> {
-    material.get(key).ok_or("Invalid principal material")
+#[derive(Debug, Deserialize)]
+// API material is built from procedure rows; unknown fields are ignored, never forwarded.
+#[serde(rename_all = "camelCase")]
+struct PrincipalMaterial {
+    #[serde(rename = "principalUUID")]
+    principal_uuid: String,
+    step: DatabasePrincipalStep,
+    profile: String,
+    username: String,
+    password: Option<String>,
+    host: String,
+    database_name: String,
+    database_host: String,
+    database_port: Option<u16>,
+    db_release_tag: Option<String>,
+    schema_sha256: Option<String>,
 }
-fn text<'a>(material: &'a Value, key: &str) -> Result<&'a str, &'static str> {
-    field(material, key)?
-        .as_str()
-        .ok_or("Invalid principal material")
+
+#[derive(Debug, Deserialize)]
+// The API spreads the procedure row (`...row`); unknown fields are tolerated like Deno.
+#[serde(rename_all = "camelCase")]
+struct AuthenticationMaterial {
+    #[serde(rename = "installationUUID")]
+    installation_uuid: String,
+    #[serde(rename = "serverUUID")]
+    server_uuid: String,
+    #[serde(rename = "principalUUID")]
+    principal_uuid: String,
+    username: String,
+    password: String,
+    host: String,
+    database_name: String,
+    action: String,
+    database_host: Option<String>,
+    database_port: Option<u16>,
+    #[serde(rename = "actorUUID")]
+    actor_uuid: Option<String>,
+    retired_principals: Option<Vec<RetiredPrincipal>>,
+    db_release_tag: String,
+    schema_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetiredPrincipal {
+    #[serde(rename = "serverUUID")]
+    server_uuid: String,
+    #[serde(rename = "principalUUID")]
+    principal_uuid: String,
+    username: String,
+    host: String,
+    database_name: String,
+}
+
+pub fn valid_release_tag(value: &str) -> bool {
+    let mut parts = value.strip_prefix('v').unwrap_or("").split('.');
+    let valid = parts.clone().count() == 3
+        && parts.all(|part| {
+            !part.is_empty() && part.len() <= 16 && part.bytes().all(|b| b.is_ascii_digit())
+        });
+    valid && value.len() <= 50
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_NAME_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn valid_host(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_HOST_BYTES
+        || value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'/' || b == b'\\')
+    {
+        return false;
+    }
+    value.parse::<IpAddr>().is_ok()
+        || value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-:%[]".contains(&byte))
+}
+
+fn valid_common_fields(username: &str, database_name: &str, database_host: &str) -> bool {
+    valid_name(username) && valid_name(database_name) && valid_host(database_host)
+}
+
+fn valid_auth_username(value: &str) -> bool {
+    value.len() == 29
+        && value.starts_with("auth_")
+        && value[5..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_database_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 pub fn validate_material(
     material: &Value,
     step: DatabasePrincipalStep,
 ) -> Result<(), &'static str> {
-    if !material.is_object() {
+    if serde_json::to_vec(material).is_ok_and(|bytes| bytes.len() > MAX_DATABASE_MATERIAL_BYTES) {
         return Err("Invalid principal material");
     }
-    if !valid_uuid(text(material, "principalUUID")?) {
+    let parsed: PrincipalMaterial =
+        serde_json::from_value(material.clone()).map_err(|_| "Invalid principal material")?;
+    if parsed.step != step
+        || !valid_uuid(&parsed.principal_uuid)
+        || !matches!(
+            parsed.profile.as_str(),
+            "api" | "workers" | "asterisk-realtime" | "legacy"
+        )
+        || !valid_common_fields(
+            &parsed.username,
+            &parsed.database_name,
+            &parsed.database_host,
+        )
+        || !(valid_host(&parsed.host) || (parsed.profile == "legacy" && parsed.host == "*"))
+        || parsed.database_port.is_some_and(|port| port == 0)
+        || parsed
+            .password
+            .as_deref()
+            .is_some_and(|password| password.len() > MAX_PASSWORD_BYTES)
+        || (matches!(step, DatabasePrincipalStep::Deliver)
+            && (parsed.database_port.is_none()
+                || parsed
+                    .password
+                    .as_deref()
+                    .is_none_or(|password| password.is_empty())))
+        || (matches!(step, DatabasePrincipalStep::Create)
+            && parsed
+                .password
+                .as_deref()
+                .is_none_or(|password| password.is_empty()))
+        || (matches!(
+            step,
+            DatabasePrincipalStep::Create | DatabasePrincipalStep::Revoke
+        ) && !(parsed
+            .db_release_tag
+            .as_deref()
+            .is_some_and(valid_release_tag)
+            && parsed.schema_sha256.as_deref().is_some_and(valid_digest)))
+        || (step == DatabasePrincipalStep::Revoke && parsed.password.is_some())
+    {
         return Err("Invalid principal material");
     }
-    if !matches!(
-        text(material, "profile")?,
-        "api" | "workers" | "asterisk-realtime" | "legacy"
-    ) {
-        return Err("Invalid principal material");
+    Ok(())
+}
+
+pub fn validate_authentication_material(material: &Value) -> Result<(), &'static str> {
+    if serde_json::to_vec(material).is_ok_and(|bytes| bytes.len() > MAX_DATABASE_MATERIAL_BYTES) {
+        return Err("Invalid authentication material");
     }
-    for key in ["username", "host", "databaseName", "databaseHost"] {
-        if text(material, key)?.is_empty() {
-            return Err("Invalid principal material");
-        }
-    }
-    if text(material, "databaseName")?.len() > 128 || text(material, "username")?.len() > 128 {
-        return Err("Invalid principal material");
-    }
-    if step == DatabasePrincipalStep::Create && text(material, "password")?.is_empty() {
-        return Err("Invalid principal material");
-    }
-    if step == DatabasePrincipalStep::Deliver {
-        if text(material, "password")?.is_empty()
-            || field(material, "databasePort")?.as_u64().is_none()
-        {
-            return Err("Invalid principal material");
-        }
-    } else {
-        let release = text(material, "dbReleaseTag")?;
-        if !release.starts_with('v')
-            || release[1..].split('.').count() != 3
-            || !release[1..]
-                .split('.')
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err("Invalid principal material");
-        }
-        let digest = text(material, "schemaSha256")?;
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid principal material");
-        }
+    let parsed: AuthenticationMaterial =
+        serde_json::from_value(material.clone()).map_err(|_| "Invalid authentication material")?;
+    let host = parsed.host.parse::<IpAddr>().ok();
+    let valid_auth_password = parsed.password.len() == 64
+        && parsed
+            .password
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let auth_username_valid = valid_auth_username(&parsed.username);
+    let valid_database = valid_database_name(&parsed.database_name);
+    let valid_host_address = host.is_some_and(|address| {
+        !address.is_unspecified() && !address.is_loopback() && !address.is_multicast()
+    });
+    let valid_database_host = parsed
+        .database_host
+        .as_deref()
+        .map(valid_host)
+        .unwrap_or(true);
+    if !valid_uuid(&parsed.installation_uuid)
+        || !valid_uuid(&parsed.server_uuid)
+        || !valid_uuid(&parsed.principal_uuid)
+        || !auth_username_valid
+        || !valid_auth_password
+        || !valid_host_address
+        || !valid_database
+        || !matches!(
+            parsed.action.as_str(),
+            "install" | "rotate" | "uninstall" | "retire"
+        )
+        || !valid_database_host
+        || parsed.database_port == Some(0)
+        || parsed
+            .actor_uuid
+            .as_deref()
+            .is_some_and(|value| !valid_uuid(value))
+        || parsed.retired_principals.as_ref().is_some_and(|items| {
+            items.len() > 100
+                || items.iter().any(|item| {
+                    !valid_uuid(&item.server_uuid)
+                        || !valid_uuid(&item.principal_uuid)
+                        || !valid_auth_username(item.username.as_str())
+                        || item.host.parse::<IpAddr>().is_err()
+                        || !valid_database_name(item.database_name.as_str())
+                })
+        })
+        || !valid_release_tag(&parsed.db_release_tag)
+        || !valid_digest(&parsed.schema_sha256)
+    {
+        return Err("Invalid authentication material");
     }
     Ok(())
 }
@@ -238,6 +411,61 @@ mod tests {
             DatabasePrincipalStep::Deliver
         );
         assert!(parse_principal_job("x", &p).is_err());
+        assert!(valid_uuid("aaaaaaaabbbbccccddddeeeeeeeeeeee"));
+        assert!(!valid_uuid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee"));
+    }
+    #[test]
+    fn material_validation_is_strict_and_bounded() {
+        let mut value = material();
+        value["step"] = "create".into();
+        assert!(validate_material(&value, DatabasePrincipalStep::Create).is_ok());
+        // API rows may carry extra columns: ignored, never forwarded to the adapter.
+        value["unexpected"] = true.into();
+        assert!(validate_material(&value, DatabasePrincipalStep::Create).is_ok());
+        assert!(
+            database_adapter_input(&value, DatabasePrincipalStep::Create)
+                .get("unexpected")
+                .is_none()
+        );
+        let mut deliver = material();
+        deliver["step"] = "deliver".into();
+        deliver.as_object_mut().unwrap().remove("dbReleaseTag");
+        deliver.as_object_mut().unwrap().remove("schemaSha256");
+        assert!(validate_material(&deliver, DatabasePrincipalStep::Deliver).is_ok());
+        let mut revoke = material();
+        revoke["step"] = "revoke".into();
+        revoke.as_object_mut().unwrap().remove("password");
+        assert!(validate_material(&revoke, DatabasePrincipalStep::Revoke).is_ok());
+        revoke.as_object_mut().unwrap().remove("schemaSha256");
+        assert!(validate_material(&revoke, DatabasePrincipalStep::Revoke).is_err());
+        let mut oversized = material();
+        oversized["password"] = "x".repeat(MAX_PASSWORD_BYTES + 1).into();
+        assert!(validate_material(&oversized, DatabasePrincipalStep::Create).is_err());
+        let mut bad_port = material();
+        bad_port["databasePort"] = 0.into();
+        assert!(validate_material(&bad_port, DatabasePrincipalStep::Create).is_err());
+    }
+    #[test]
+    fn authentication_material_has_the_same_release_and_endpoint_guards() {
+        let value = serde_json::json!({
+            "installationUUID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "serverUUID":"11111111-2222-3333-4444-555555555555",
+            "principalUUID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "username":"auth_0123456789abcdef01234567",
+            "password":"a".repeat(64), "host":"10.20.0.8",
+            "databaseName":"clouddb", "action":"install",
+            "dbReleaseTag":"v0.1.480", "schemaSha256":"a".repeat(64)
+        });
+        assert!(validate_authentication_material(&value).is_ok());
+        let value_clone = value.clone();
+        let mut bad = value;
+        bad["dbReleaseTag"] = "v0.1".into();
+        assert!(validate_authentication_material(&bad).is_err());
+        let mut extra = value_clone;
+        extra["actorUUID"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+        extra["databasePort"] = 3306.into();
+        extra["profileRevision"] = 7.into();
+        assert!(validate_authentication_material(&extra).is_ok());
     }
     #[test]
     fn only_fixed_adapter_codes_are_forwarded() {

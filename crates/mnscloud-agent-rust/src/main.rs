@@ -127,12 +127,23 @@ struct DatabasePrincipalHandler {
     helper: agent_rust_core::helper_client::HelperClient,
     client: ProtocolClient,
     identity: StoredIdentity,
+    capability: &'static str,
 }
 
 struct AuthenticationDatabaseHandler {
     helper: agent_rust_core::helper_client::HelperClient,
     client: ProtocolClient,
     identity: StoredIdentity,
+}
+
+fn database_principal_capability(db_ready: bool, module_ready: bool) -> Option<&'static str> {
+    if db_ready {
+        Some(DATABASE_PRINCIPAL_CAPABILITY)
+    } else if module_ready {
+        Some(MODULE_DATABASE_CREDENTIAL_CAPABILITY)
+    } else {
+        None
+    }
 }
 
 async fn report_principal_result(
@@ -160,7 +171,7 @@ impl agent_rust_handlers_base::CapabilityHandler for DatabasePrincipalHandler {
         DATABASE_PRINCIPAL_JOB_TYPE
     }
     fn capability(&self) -> &'static str {
-        DATABASE_PRINCIPAL_CAPABILITY
+        self.capability
     }
     fn execute(
         &self,
@@ -254,28 +265,34 @@ impl agent_rust_handlers_base::CapabilityHandler for AuthenticationDatabaseHandl
                 .ok()
                 .and_then(|v| v.get("data").cloned());
             let result = if let Some(material) = material {
-                match helper
-                    .call_with_timeout(
-                        agent_rust_helper::Operation::AuthenticationDatabasePrincipal {
-                            request: AuthenticationHelperRequest {
-                                job_uuid: job.job_uuid.clone(),
-                                material,
+                if database_principal::validate_authentication_material(&material).is_err() {
+                    serde_json::json!({"errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"})
+                } else {
+                    match helper
+                        .call_with_timeout(
+                            agent_rust_helper::Operation::AuthenticationDatabasePrincipal {
+                                request: AuthenticationHelperRequest {
+                                    job_uuid: job.job_uuid.clone(),
+                                    material,
+                                },
                             },
+                            Duration::from_secs(185),
+                        )
+                        .await
+                    {
+                        Ok(response) => match response.result {
+                            Some(
+                                agent_rust_helper::ResultValue::AuthenticationDatabasePrincipal(
+                                    value,
+                                ),
+                            ) => value,
+                            _ => serde_json::json!({
+                                "errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"
+                            }),
                         },
-                        Duration::from_secs(185),
-                    )
-                    .await
-                {
-                    Ok(response) => match response.result {
-                        Some(agent_rust_helper::ResultValue::AuthenticationDatabasePrincipal(
-                            value,
-                        )) => value,
-                        _ => {
-                            serde_json::json!({"errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"})
-                        }
-                    },
-                    Err(_) => {
-                        serde_json::json!({"errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"})
+                        Err(_) => serde_json::json!({
+                            "errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"
+                        }),
                     }
                 }
             } else {
@@ -1268,6 +1285,8 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 ),
                 client: client.clone(),
                 identity: identity.clone(),
+                capability: database_principal_capability(db_ready, module_ready)
+                    .expect("handler registration requires a ready database capability"),
             }));
         }
         if module_ready {
@@ -2643,6 +2662,19 @@ mod tests {
         assert!(!registry.capabilities().iter().any(|capability| capability
             .starts_with("mnscloud.")
             && capability.ends_with(".update")));
+    }
+
+    #[test]
+    fn database_capabilities_are_independent() {
+        assert_eq!(
+            database_principal_capability(true, false),
+            Some(DATABASE_PRINCIPAL_CAPABILITY)
+        );
+        assert_eq!(
+            database_principal_capability(false, true),
+            Some(MODULE_DATABASE_CREDENTIAL_CAPABILITY)
+        );
+        assert_eq!(database_principal_capability(false, false), None);
     }
 
     #[test]

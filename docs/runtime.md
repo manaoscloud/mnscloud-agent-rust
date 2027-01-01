@@ -86,3 +86,7 @@ progress, errors, or results. Only the documented fixed adapter error codes cros
 adapter, and returns only `caPem` on success or the host-mismatch/generic fixed error code. A
 successful principal result is retried up to twelve times so an already-applied account is never
 retired because result delivery failed.
+
+The Rust helper deliberately runs these database adapters with `/` as their working directory.
+Adapter paths are absolute and this prevents an arbitrary Agent working directory from affecting
+relative-file behavior.
