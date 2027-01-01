@@ -1,5 +1,28 @@
 # Runtime framework (R5.1)
 
+## Managed runtime reconciliation (R5.3)
+
+`mnscloud.runtime.reconcile.v1` handles the `runtime.reconcile` job through the closed registry
+of `mnscloud-webapps`, `mnscloud-nginx`, `mnscloud-workers`, `mnscloud-api`, and `mnscloud-db`.
+Only `inspect`, `plan`, and `apply` are accepted. `plan` requires non-empty simple string desired
+fields; `apply` requires the 64-character digest returned by the approved plan. The capability is
+advertised only when Python 3, at least one registered checkout (`.git` directory or worktree
+file), and its fixed environment file are present.
+
+Temporary R5.3 limitation: `mnscloud-nginx` accepts `inspect` and `plan`, but `apply` is refused
+with a renderer-unavailable error. ThemeDomain nginx re-rendering after an applied nginx reconcile
+arrives with the nginx edge renderer in R5.5; this refusal is removed then.
+
+The unprivileged handler sends only the typed request to the root helper. The helper validates the
+canonical Git origin, fetches the exact tag without force-updating it, creates or verifies a clean
+detached release worktree, and opens the release-owned
+`scripts/reconcile-runtime-config.py` adapter without following symlinks. Desired and result files
+live in a root-only 0700 temporary directory; desired files are created with exclusive 0600 flags.
+The adapter runs only as verified `/usr/bin/python3` with discrete fixed arguments, bounded output,
+and a 15-minute timeout. The fixed absolute interpreter path is intentional: capability detection
+uses the same path so the advertised capability exactly matches root-helper execution and cannot
+be changed by `PATH`. The result is read as bounded JSON and the temporary directory is removed.
+
 `agent-rust-handlers-runtime` owns the closed R5 update registry, typed `runtime.update`
 models, semver and webapp pin validation, disk-guard primitives, and the OpenVault heartbeat
 collector. The registry contains the 13 executable lanes (`agent`, `api`, `app`, `nginx`,

@@ -7,7 +7,8 @@ mod tests {
         ProtocolEnvelope,
     };
     use agent_rust_handlers_runtime::{
-        OpenVaultStatus, ProductUpdate, RuntimeProduct, RuntimeUpdateResult,
+        parse_runtime_reconcile_job, OpenVaultStatus, ProductUpdate, RuntimeProduct,
+        RuntimeUpdateResult,
     };
     use jsonschema::validator_for;
     use serde_json::Value;
@@ -169,6 +170,92 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn runtime_reconcile_payload_cases_match_deno_guards() {
+        let valid = serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desired": {"key": "value"},
+            "resolution": "adopt-desired"
+        });
+        assert!(parse_runtime_reconcile_job(&valid).is_ok());
+        let invalid = [
+            serde_json::json!({
+                "product": "mnscloud-api",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "inspect"
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "main",
+                "resource": "mariadb.server",
+                "stage": "inspect"
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "exec"
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "plan"
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "plan",
+                "desired": {"a b": "x"}
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "plan",
+                "desired": {"key": 1}
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "apply",
+                "planDigest": "abc"
+            }),
+            serde_json::json!({
+                "product": "mnscloud-db",
+                "releaseTag": "v0.1.400",
+                "resource": "mariadb.server",
+                "stage": "inspect",
+                "resolution": "force"
+            }),
+        ];
+        assert!(invalid
+            .iter()
+            .all(|case| parse_runtime_reconcile_job(case).is_err()));
+    }
+
+    #[test]
+    fn runtime_reconcile_result_requires_completion_identity_fields() {
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../contracts/agent-protocol/v1/capabilities/runtime.reconcile-result.schema.json",
+        );
+        let schema: Value =
+            serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
+        let validator = validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&serde_json::json!({
+            "ok": true,
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400"
+        })));
+        assert!(!validator.is_valid(&serde_json::json!({"ok": true})));
     }
 
     #[test]

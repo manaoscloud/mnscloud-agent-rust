@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["product", "releaseTag", "resource", "stage"],
+  "properties": {
+    "product": {"enum": ["mnscloud-webapps", "mnscloud-nginx", "mnscloud-workers", "mnscloud-api", "mnscloud-db"]},
+    "releaseTag": {"type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "resource": {"type": "string"},
+    "stage": {"enum": ["inspect", "plan", "apply"]},
+    "desired": {"type": ["object", "null"], "propertyNames": {"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$"}, "additionalProperties": {"type": "string"}},
+    "desiredJson": {"type": ["string", "null"]},
+    "resolution": {"enum": ["adopt-desired", null]},
+    "planDigest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
+  },
+  "additionalProperties": false
+}

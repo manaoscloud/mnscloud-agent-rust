@@ -1,5 +1,6 @@
 //! Typed privileged root helper for the unprivileged agent.
 
+use agent_rust_handlers_runtime::RuntimeReconcileRequest;
 use agent_rust_handlers_runtime::{
     alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
     ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
@@ -54,6 +55,8 @@ pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
 pub const FILESYSTEM_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const FILESYSTEM_TRANSFER_CHUNK_BYTES: u64 = 64 * 1024;
+const RUNTIME_RECONCILE_TIMEOUT: Duration = Duration::from_secs(900);
+const RUNTIME_RECONCILE_MAX_RESULT_BYTES: u64 = 1024 * 1024;
 
 /// Units reachable through the standalone linux.service.manage operation.
 /// These are the only Linux services managed by the Deno cyber.security flow.
@@ -155,6 +158,9 @@ pub enum Operation {
     },
     RuntimeHousekeeping {
         product: RuntimeProduct,
+    },
+    RuntimeReconcile {
+        request: RuntimeReconcileRequest,
     },
     LogsRefresh,
     CyberSecurity {
@@ -404,6 +410,7 @@ pub enum ResultValue {
     ProductUpdate(CommandStep),
     DiskCheck(agent_rust_handlers_runtime::DiskCheck),
     Housekeeping(Option<agent_rust_handlers_runtime::HousekeepingReport>),
+    RuntimeReconcile(serde_json::Value),
     LogsRefresh(bool),
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
@@ -587,6 +594,7 @@ fn bounded_response(response: &Response) -> Response {
                     }
                 }
             }
+            ResultValue::RuntimeReconcile(_) => {}
             ResultValue::LogsRefresh(_) => {}
             ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
@@ -882,6 +890,7 @@ async fn execute(
         Operation::ProductUpdate { .. }
         | Operation::RuntimeDiskCheck { .. }
         | Operation::RuntimeHousekeeping { .. }
+        | Operation::RuntimeReconcile { .. }
         | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
@@ -1086,6 +1095,12 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::RuntimeReconcile { request } => {
+                match runtime_reconcile(&config, &request, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::RuntimeReconcile(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
             Operation::LogsRefresh => match logs_refresh(&config, operation_deadline) {
                 Ok(v) => Response::ok(ResultValue::LogsRefresh(v)),
                 Err((c, m)) => Response::error(c, m),
@@ -1288,6 +1303,7 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
         Operation::DnsProductUpdate { .. }
             | Operation::ProductUpdate { .. }
             | Operation::RuntimeDiskCheck { .. }
+            | Operation::RuntimeReconcile { .. }
     ) {
         DNS_UPDATE_TIMEOUT.max(default)
     } else if matches!(operation, Operation::RuntimeHousekeeping { .. }) {
@@ -2646,7 +2662,9 @@ fn product_update(
         .collect();
     let bash = Path::new("/bin/bash");
     validate_root_regular_file(bash)?;
-    let mut bash_args = vec![proc_path.as_os_str().to_owned()];
+    // Update scripts find their checkout through $0/BASH_SOURCE (like Deno's `bash <script>`), so
+    // bash gets the verified path; the open fd pins the verified file for the run.
+    let mut bash_args = vec![std::ffi::OsString::from(spec.update_script)];
     bash_args.extend(args.iter().map(|arg| arg.as_str().into()));
     let output = run_bounded_until_in_dir_with_env(
         config,
@@ -2678,6 +2696,422 @@ fn runtime_spec(
                 format!("unsupported runtime product: {product}"),
             )
         })
+}
+
+fn reconcile_origin_matches(value: &str, expected: &str) -> bool {
+    let value = value.trim().trim_end_matches('/');
+    let expected = expected.trim_end_matches('/');
+    value == expected || value == format!("{expected}.git")
+}
+
+fn private_reconcile_file(path: &Path, bytes: &[u8]) -> Result<(), (ErrorCode, String)> {
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .open(path)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.write_all(bytes)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))
+}
+
+fn reconcile_result(
+    result_path: &Path,
+    adapter_succeeded: bool,
+    stderr: &[u8],
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let file = open_nofollow_file(result_path).map_err(|_| {
+        let message = String::from_utf8_lossy(stderr)
+            .trim()
+            .chars()
+            .take(2_000)
+            .collect::<String>();
+        (
+            ErrorCode::OperationFailed,
+            if message.is_empty() {
+                "Runtime reconcile adapter did not produce a result.".into()
+            } else {
+                message
+            },
+        )
+    })?;
+    let stat = fstat(&file).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile result is not a regular file.".into(),
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > RUNTIME_RECONCILE_MAX_RESULT_BYTES {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile result exceeded the output limit.".into(),
+        ));
+    }
+    let file = File::from(file);
+    let mut bytes = Vec::with_capacity(stat.st_size as usize);
+    file.take(RUNTIME_RECONCILE_MAX_RESULT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if bytes.len() as u64 > RUNTIME_RECONCILE_MAX_RESULT_BYTES {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile result exceeded the output limit.".into(),
+        ));
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(_) if !adapter_succeeded => {
+            let message = String::from_utf8_lossy(stderr)
+                .trim()
+                .chars()
+                .take(2_000)
+                .collect::<String>();
+            Err((
+                ErrorCode::OperationFailed,
+                if message.is_empty() {
+                    "Runtime reconcile adapter failed.".into()
+                } else {
+                    message
+                },
+            ))
+        }
+        Err(_) => Err((
+            ErrorCode::OperationFailed,
+            "Runtime reconcile adapter produced invalid JSON.".into(),
+        )),
+    }
+}
+
+fn remove_reconcile_work_dir(path: &Path) {
+    let _ = fs::remove_dir_all(path);
+}
+
+fn validate_reconcile_checkout(
+    head_succeeded: bool,
+    head: &str,
+    commit: &str,
+    dirty: &[u8],
+) -> Result<(), (ErrorCode, String)> {
+    if !head_succeeded || head.trim() != commit || !dirty.is_empty() {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Module release checkout changed; refusing runtime reconcile.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_reconcile_adapter(mode: u32, uid: u32) -> Result<(), (ErrorCode, String)> {
+    if rustix::fs::FileType::from_raw_mode(mode) != rustix::fs::FileType::RegularFile
+        || uid != 0
+        || mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Module release does not provide the runtime reconcile adapter.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_reconcile_adapter(path: &Path) -> Result<File, (ErrorCode, String)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| {
+            (
+                ErrorCode::NotFound,
+                "Module release does not provide the runtime reconcile adapter.".into(),
+            )
+        })?;
+    let stat = fstat(&file).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    validate_reconcile_adapter(stat.st_mode, stat.st_uid)?;
+    Ok(file)
+}
+
+fn prepare_reconcile_release(
+    config: &HelperConfig,
+    product: &agent_rust_handlers_runtime::RuntimeReconcileProduct,
+    release_tag: &str,
+    deadline: Instant,
+) -> Result<PathBuf, (ErrorCode, String)> {
+    let repo = Path::new(product.repo);
+    let _checkout = open_verified_directory(repo)?;
+    canonical_origin_for_checkout(repo, &format!("{}.git", product.origin))?;
+    let origin = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &git_args(&["remote", "get-url", "origin"], false),
+        reconcile_command_deadline(deadline),
+        false,
+        Some(product.repo),
+    )?;
+    if !origin.status.success()
+        || !reconcile_origin_matches(&String::from_utf8_lossy(&origin.stdout), product.origin)
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Module checkout origin is not the canonical repository.".into(),
+        ));
+    }
+    let refspec = format!("refs/tags/{release_tag}:refs/tags/{release_tag}");
+    let fetched = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &git_args(&["fetch", "--no-tags", "origin", &refspec], false),
+        reconcile_command_deadline(deadline),
+        false,
+        Some(product.repo),
+    )?;
+    if !fetched.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Unable to prepare the approved module release checkout.".into(),
+        ));
+    }
+    let tag_ref = format!("refs/tags/{release_tag}^{{commit}}");
+    let resolved = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &git_args(&["rev-parse", "--verify", &tag_ref], false),
+        reconcile_command_deadline(deadline),
+        false,
+        Some(product.repo),
+    )?;
+    if !resolved.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Unable to prepare the approved module release checkout.".into(),
+        ));
+    }
+    let commit = String::from_utf8_lossy(&resolved.stdout).trim().to_owned();
+    if commit.len() < 40
+        || !commit
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Invalid module release commit.".into(),
+        ));
+    }
+    let release_dir = format!(
+        "{}-releases/{}-{}",
+        product.repo,
+        release_tag,
+        &commit[..12]
+    );
+    let release_path = Path::new(&release_dir);
+    let release_root = release_path
+        .parent()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid release path".into()))?;
+    let release_root_fd = open_or_create_root_directory(release_root)?;
+    let release_name = release_path
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid release path".into()))?;
+    let existing_release = match openat(
+        &release_root_fd,
+        release_name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            validate_root_directory(&fd)?;
+            Some(fd)
+        }
+        Err(error) if error == Errno::NOENT => None,
+        Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+    };
+    if existing_release.is_none() {
+        mkdirat(&release_root_fd, release_name, Mode::from_raw_mode(0o700))
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        let added = run_bounded_until_in_dir(
+            config,
+            Path::new(GIT_PATH),
+            &git_args(
+                &["worktree", "add", "--detach", &release_dir, &commit],
+                false,
+            ),
+            reconcile_command_deadline(deadline),
+            false,
+            Some(product.repo),
+        )?;
+        if !added.status.success() {
+            return Err((
+                ErrorCode::OperationFailed,
+                "Unable to prepare the approved module release checkout.".into(),
+            ));
+        }
+    }
+    let head = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &git_args(&["rev-parse", "HEAD"], false),
+        reconcile_command_deadline(deadline),
+        false,
+        Some(&release_dir),
+    )?;
+    let dirty = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &git_args(
+            &["status", "--porcelain", "--untracked-files=normal"],
+            false,
+        ),
+        reconcile_command_deadline(deadline),
+        false,
+        Some(&release_dir),
+    )?;
+    validate_reconcile_checkout(
+        head.status.success(),
+        &String::from_utf8_lossy(&head.stdout),
+        &commit,
+        &dirty.stdout,
+    )?;
+    let adapter = release_path.join(product.adapter);
+    drop(open_reconcile_adapter(&adapter)?);
+    Ok(release_path.to_owned())
+}
+
+fn reconcile_command_deadline(operation_deadline: Instant) -> Instant {
+    operation_deadline.max(Instant::now() + Duration::from_secs(180))
+}
+
+fn open_or_create_root_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid directory path".into()))?;
+    let parent_fd = open_verified_directory(parent)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid directory path".into()))?;
+    match openat(
+        &parent_fd,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            validate_root_directory(&fd)?;
+            Ok(fd)
+        }
+        Err(error) if error == Errno::NOENT => {
+            mkdirat(&parent_fd, name, Mode::from_raw_mode(0o700))
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            let fd = openat(
+                &parent_fd,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            validate_root_directory(&fd)?;
+            Ok(fd)
+        }
+        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
+    }
+}
+
+fn runtime_reconcile(
+    config: &HelperConfig,
+    request: &RuntimeReconcileRequest,
+    deadline: Instant,
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let registry = agent_rust_handlers_runtime::runtime_reconcile_product(&request.product)
+        .ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                format!(
+                    "Runtime reconcile product is not supported: {}",
+                    request.product
+                ),
+            )
+        })?;
+    if !registry.resources.contains(&request.resource.as_str()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!(
+                "Runtime reconcile resource is not supported: {}",
+                request.resource
+            ),
+        ));
+    }
+    let release = prepare_reconcile_release(config, registry, &request.release_tag, deadline)?;
+    let root = Path::new("/run/mnscloud-agent-rust-reconcile");
+    let root_fd = open_or_create_root_directory(root)?;
+    let work = root.join(uuid::Uuid::new_v4().to_string());
+    let work_name = work
+        .file_name()
+        .ok_or_else(|| (ErrorCode::OperationFailed, "invalid work directory".into()))?;
+    mkdirat(&root_fd, work_name, Mode::from_raw_mode(0o700))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let work_fd = openat(
+        &root_fd,
+        work_name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    validate_root_directory(&work_fd)?;
+    let result = (|| {
+        let desired_path = if let Some(desired) = &request.desired {
+            let path = work.join("desired.json");
+            let contents = serde_json::to_string(desired)
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            private_reconcile_file(&path, contents.as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
+        let result_path = work.join("result.json");
+        let adapter = release.join(registry.adapter);
+        let adapter_file = open_reconcile_adapter(&adapter)?;
+        validate_root_regular_file(Path::new("/usr/bin/python3"))?;
+        // Run the adapter by its verified path, like Deno: adapters locate their release
+        // through __file__. Every directory on the path is root-owned, not group/other-writable
+        // and free of symlinks, and the open fd pins the verified file for the run.
+        let adapter_path = adapter.to_str().ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                "invalid reconcile adapter path".into(),
+            )
+        })?;
+        let result_path_string = result_path.to_str().ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                "invalid reconcile result path".into(),
+            )
+        })?;
+        let args = agent_rust_handlers_runtime::runtime_reconcile_adapter_args(
+            request,
+            registry,
+            adapter_path,
+            desired_path.as_deref().and_then(Path::to_str),
+            result_path_string,
+        );
+        let release_path = release
+            .to_str()
+            .ok_or_else(|| (ErrorCode::InvalidRequest, "invalid release path".into()))?;
+        let output = run_bounded_until_in_dir(
+            config,
+            Path::new("/usr/bin/python3"),
+            &args,
+            deadline.min(Instant::now() + RUNTIME_RECONCILE_TIMEOUT),
+            false,
+            Some(release_path),
+        )?;
+        drop(adapter_file);
+        reconcile_result(&result_path, output.status.success(), &output.stderr)
+    })();
+    remove_reconcile_work_dir(&work);
+    result
 }
 
 fn free_bytes(path: &str) -> Option<u64> {
@@ -2751,14 +3185,14 @@ fn runtime_housekeeping(
         return Ok(None);
     }
     let (checkout, script) = open_verified_runtime_script(spec, &script_path)?;
-    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
     let housekeeping_deadline =
         deadline.min(Instant::now() + Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS));
     validate_root_regular_file(Path::new("/bin/bash"))?;
+    // Scripts find their checkout through BASH_SOURCE, so run them by their verified path.
     let output = run_bounded_until_in_dir(
         config,
         Path::new("/bin/bash"),
-        &[proc_path.as_os_str(), std::ffi::OsStr::new("--apply")],
+        &[script_path.as_str(), "--apply"],
         housekeeping_deadline,
         false,
         Some(spec.checkout_path),
@@ -3011,7 +3445,24 @@ fn ensure_git_home() -> Result<(), (ErrorCode, String)> {
 fn canonical_origin(
     spec: &agent_rust_handlers_runtime::ProductSpec,
 ) -> Result<String, (ErrorCode, String)> {
-    let git = open_verified_directory(&Path::new(spec.checkout_path).join(".git"))?;
+    canonical_origin_for_checkout(
+        Path::new(spec.checkout_path),
+        &format!(
+            "https://github.com/manaoscloud/{}.git",
+            spec.product.as_str()
+        ),
+    )
+}
+
+fn canonical_origin_for_checkout(
+    checkout: &Path,
+    expected: &str,
+) -> Result<String, (ErrorCode, String)> {
+    let dot_git = checkout.join(".git");
+    let git = match open_verified_directory(&dot_git) {
+        Ok(git) => git,
+        Err(_) => open_worktree_git_directory(&dot_git)?,
+    };
     let config_fd = openat(
         &git,
         "config",
@@ -3080,17 +3531,71 @@ fn canonical_origin(
             }
         }
     }
-    let expected = format!(
-        "https://github.com/manaoscloud/{}.git",
-        spec.product.as_str()
-    );
-    if origin.as_deref() != Some(expected.as_str()) {
+    if origin.as_deref() != Some(expected) {
         return Err((
             ErrorCode::VerificationFailed,
             "runtime checkout origin is not the canonical HTTPS repository".into(),
         ));
     }
-    Ok(expected)
+    Ok(expected.to_owned())
+}
+
+fn open_worktree_git_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let pointer = open_nofollow_file(path)?;
+    let stat = fstat(&pointer).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer has unsafe ownership or mode".into(),
+        ));
+    }
+    let pointer = File::from(pointer);
+    let mut text = String::new();
+    pointer
+        .take(4096)
+        .read_to_string(&mut text)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let target = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+        .filter(|value| Path::new(value).is_absolute())
+        .ok_or_else(|| {
+            (
+                ErrorCode::VerificationFailed,
+                "invalid git worktree pointer".into(),
+            )
+        })?;
+    let gitdir = Path::new(target);
+    let worktrees = gitdir.parent().ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "invalid git worktree pointer".into(),
+        )
+    })?;
+    if worktrees.file_name() != Some(std::ffi::OsStr::new("worktrees")) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer is outside the main repository metadata".into(),
+        ));
+    }
+    let common = worktrees.parent().ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "invalid git worktree pointer".into(),
+        )
+    })?;
+    if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git worktree pointer is outside the main repository metadata".into(),
+        ));
+    }
+    let common_fd = open_verified_directory(common)?;
+    let _worktree = open_verified_directory(gitdir)?;
+    Ok(common_fd)
 }
 
 fn validate_git_config_text(text: &str) -> Result<(), (ErrorCode, String)> {
@@ -5739,7 +6244,7 @@ fn run_bounded_until_in_dir(
     package_environment: bool,
     current_dir: Option<&str>,
 ) -> Result<std::process::Output, (ErrorCode, String)> {
-    run_bounded_until_in_dir_with_env(
+    run_bounded_until_in_dir_with_env_inner(
         config,
         program,
         args,
@@ -5751,6 +6256,26 @@ fn run_bounded_until_in_dir(
 }
 
 fn run_bounded_until_in_dir_with_env(
+    _config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+    current_dir: Option<&str>,
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir_with_env_inner(
+        _config,
+        program,
+        args,
+        deadline,
+        package_environment,
+        current_dir,
+        environment,
+    )
+}
+
+fn run_bounded_until_in_dir_with_env_inner(
     _config: &HelperConfig,
     program: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
@@ -6990,5 +7515,166 @@ mod framing_tests {
         assert!(valid_sha256(&"a".repeat(64)));
         assert!(!valid_sha256(&"A".repeat(64)));
         assert!(!valid_sha256("not-a-digest"));
+    }
+
+    #[test]
+    fn runtime_reconcile_release_fetch_refuses_moved_tags_without_force() {
+        let refspec = "refs/tags/v0.1.400:refs/tags/v0.1.400";
+        let args = git_args(&["fetch", "--no-tags", "origin", refspec], false);
+        assert!(args.iter().any(|argument| argument == "fetch"));
+        assert!(args.iter().any(|argument| argument == "--no-tags"));
+        assert!(!args.iter().any(|argument| argument == "--force"));
+        assert!(args.iter().any(|argument| argument == refspec));
+    }
+
+    #[test]
+    fn runtime_reconcile_dirty_release_checkout_is_refused() {
+        let result = validate_reconcile_checkout(true, "c\n", &"c".repeat(40), b" M x");
+        assert_eq!(
+            result.unwrap_err(),
+            (
+                ErrorCode::OperationFailed,
+                "Module release checkout changed; refusing runtime reconcile.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn runtime_reconcile_missing_adapter_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = open_reconcile_adapter(&temp.path().join("missing-adapter.py")).unwrap_err();
+        assert_eq!(missing.0, ErrorCode::NotFound);
+        assert_eq!(
+            missing.1,
+            "Module release does not provide the runtime reconcile adapter."
+        );
+        let result = validate_reconcile_adapter(0, 0);
+        assert_eq!(
+            result.unwrap_err(),
+            (
+                ErrorCode::OperationFailed,
+                "Module release does not provide the runtime reconcile adapter.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn runtime_reconcile_result_file_errors_match_deno_failure_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = reconcile_result(&temp.path().join("missing.json"), true, b"");
+        assert_eq!(
+            missing.unwrap_err().1,
+            "Runtime reconcile adapter did not produce a result."
+        );
+
+        let invalid_path = temp.path().join("invalid.json");
+        fs::write(&invalid_path, b"not-json").unwrap();
+        assert_eq!(
+            reconcile_result(&invalid_path, true, b"").unwrap_err().1,
+            "Runtime reconcile adapter produced invalid JSON."
+        );
+
+        let failed_path = temp.path().join("failed.json");
+        fs::write(&failed_path, b"not-json").unwrap();
+        assert_eq!(
+            reconcile_result(&failed_path, false, b"").unwrap_err().1,
+            "Runtime reconcile adapter failed."
+        );
+        fs::write(&failed_path, b"not-json").unwrap();
+        assert_eq!(
+            reconcile_result(&failed_path, false, b"adapter said no\n")
+                .unwrap_err()
+                .1,
+            "adapter said no"
+        );
+
+        let oversized_path = temp.path().join("oversized.json");
+        let file = File::create(&oversized_path).unwrap();
+        file.set_len(RUNTIME_RECONCILE_MAX_RESULT_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            reconcile_result(&oversized_path, true, b"").unwrap_err().1,
+            "Runtime reconcile result exceeded the output limit."
+        );
+    }
+
+    #[test]
+    fn runtime_reconcile_adapter_error_code_and_message_are_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("result.json");
+        fs::write(
+            &path,
+            br#"{"ok":false,"errorCode":"ADAPTER_REFUSED","message":"desired state conflicts"}"#,
+        )
+        .unwrap();
+        let value = reconcile_result(&path, false, b"").unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["errorCode"], "ADAPTER_REFUSED");
+        assert_eq!(value["message"], "desired state conflicts");
+    }
+
+    #[test]
+    fn runtime_reconcile_temporary_work_directory_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("reconcile-work");
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("result.json"), b"{}").unwrap();
+        remove_reconcile_work_dir(&work);
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn runtime_reconcile_result_rejects_symlink_and_caps_stderr() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target.json");
+        fs::write(&target, br#"{"ok":true}"#).unwrap();
+        let link = temp.path().join("result.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(reconcile_result(&link, true, b"").is_err());
+        let stderr = vec![b'x'; 2_100];
+        assert_eq!(
+            reconcile_result(&temp.path().join("missing.json"), true, &stderr)
+                .unwrap_err()
+                .1
+                .chars()
+                .count(),
+            2_000
+        );
+    }
+
+    #[test]
+    fn linked_git_worktree_uses_the_main_repository_config() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        // Every ancestor must be root-owned and not group/other-writable, so stay out of /tmp.
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-worktree-test-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let checkout = temp.path().join("checkout");
+        let common = temp.path().join("main").join(".git");
+        let worktree = common.join("worktrees").join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            common.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/manaoscloud/mnscloud-api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        )
+        .unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", worktree.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_origin_for_checkout(
+                &checkout,
+                "https://github.com/manaoscloud/mnscloud-api.git"
+            )
+            .unwrap(),
+            "https://github.com/manaoscloud/mnscloud-api.git"
+        );
     }
 }

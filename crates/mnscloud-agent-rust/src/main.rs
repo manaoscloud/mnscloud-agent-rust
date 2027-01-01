@@ -14,7 +14,10 @@ use agent_rust_handlers_base::{
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
 use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
-use agent_rust_handlers_runtime::{collect_openvault_status, product_spec, RuntimeProduct};
+use agent_rust_handlers_runtime::{
+    collect_openvault_status, parse_runtime_reconcile_job, product_spec, RuntimeProduct,
+    RUNTIME_RECONCILE_CAPABILITY, RUNTIME_RECONCILE_JOB_TYPE,
+};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -47,6 +50,128 @@ fn runtime_product_available(product: RuntimeProduct) -> bool {
     fs::symlink_metadata(spec.update_script)
         .map(|metadata| metadata.file_type().is_file())
         .unwrap_or(false)
+}
+
+fn runtime_reconcile_product_available(
+    product: &agent_rust_handlers_runtime::RuntimeReconcileProduct,
+) -> bool {
+    let git = fs::metadata(std::path::Path::new(product.repo).join(".git")).ok();
+    git.is_some_and(|metadata| metadata.file_type().is_dir() || metadata.file_type().is_file())
+        && fs::metadata(product.env_path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn runtime_reconcile_available() -> bool {
+    std::process::Command::new("/usr/bin/python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+        && agent_rust_handlers_runtime::RUNTIME_RECONCILE_PRODUCTS
+            .iter()
+            .any(|(_, product)| runtime_reconcile_product_available(product))
+}
+
+struct RuntimeReconcileHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+
+fn enrich_runtime_reconcile_result(
+    mut value: Value,
+    product: String,
+    release_tag: String,
+) -> Value {
+    if let Value::Object(object) = &mut value {
+        object.insert("product".into(), Value::String(product));
+        object.insert("releaseTag".into(), Value::String(release_tag));
+    }
+    value
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
+    fn id(&self) -> &'static str {
+        RUNTIME_RECONCILE_JOB_TYPE
+    }
+
+    fn capability(&self) -> &'static str {
+        RUNTIME_RECONCILE_CAPABILITY
+    }
+
+    fn execute(
+        &self,
+        job: HandlerJob,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let request = parse_runtime_reconcile_job(&job.payload).map_err(|message| {
+                HandlerError::Coded {
+                    code: "RUNTIME_RECONCILE_FAILED".into(),
+                    message,
+                }
+            })?;
+            let product = request.product.clone();
+            let release_tag = request.release_tag.clone();
+            progress
+                .report("prepare", 10, Some("Runtime reconcile started."))
+                .await?;
+            progress
+                .report("running", 50, Some("Runtime reconcile is running."))
+                .await?;
+            let helper_future = helper.call_with_timeout(
+                agent_rust_helper::Operation::RuntimeReconcile { request },
+                Duration::from_secs(930),
+            );
+            tokio::pin!(helper_future);
+            let heartbeat = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    progress
+                        .report("running", 50, Some("Runtime reconcile is still running."))
+                        .await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), HandlerError>(())
+            };
+            tokio::pin!(heartbeat);
+            let response = tokio::select! {
+                result = &mut helper_future => result.map_err(|error| HandlerError::Coded {
+                    code: "RUNTIME_RECONCILE_FAILED".into(),
+                    message: error.to_string(),
+                })?,
+                result = &mut heartbeat => {
+                    result?;
+                    unreachable!("progress heartbeat only completes on cancellation")
+                }
+            };
+            match response.result {
+                Some(agent_rust_helper::ResultValue::RuntimeReconcile(value)) => {
+                    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+                        let code = value
+                            .get("errorCode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("RUNTIME_RECONCILE_FAILED");
+                        let message = value
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Runtime reconcile adapter failed.");
+                        return Err(HandlerError::Coded {
+                            code: code.into(),
+                            message: message.chars().take(2_000).collect(),
+                        });
+                    }
+                    Ok(enrich_runtime_reconcile_result(value, product, release_tag))
+                }
+                _ => Err(HandlerError::Coded {
+                    code: "RUNTIME_RECONCILE_FAILED".into(),
+                    message: "helper returned an unexpected runtime reconcile result".into(),
+                }),
+            }
+        })
+    }
 }
 
 fn installed_runtime(product: &str, checkout_path: &str) -> Option<Value> {
@@ -710,6 +835,14 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 capability: spec.capability,
             }));
         }
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode && runtime_reconcile_available() {
+        registry.register(Arc::new(RuntimeReconcileHandler {
+            helper: agent_rust_core::helper_client::HelperClient::new(
+                agent_rust_helper::DEFAULT_SOCKET,
+                Duration::from_secs(930),
+            ),
+        }));
     }
     registry.register(Arc::new(LogsConfigRefreshHandler));
     let journal_available = cfg!(target_os = "linux")
@@ -2056,6 +2189,18 @@ mod tests {
         assert!(!registry.capabilities().iter().any(|capability| capability
             .starts_with("mnscloud.")
             && capability.ends_with(".update")));
+    }
+
+    #[test]
+    fn runtime_reconcile_success_is_enriched_with_product_and_release_tag() {
+        let value = enrich_runtime_reconcile_result(
+            serde_json::json!({"ok": true, "outcome": "planned"}),
+            "mnscloud-db".into(),
+            "v0.1.400".into(),
+        );
+        assert_eq!(value["product"], "mnscloud-db");
+        assert_eq!(value["releaseTag"], "v0.1.400");
+        assert_eq!(value["outcome"], "planned");
     }
 
     #[test]
