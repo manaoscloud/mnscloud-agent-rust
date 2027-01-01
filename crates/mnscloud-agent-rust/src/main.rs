@@ -37,7 +37,7 @@ fn dns_update_available() -> bool {
     let Ok(metadata) = fs::symlink_metadata(DNS_UPDATE_SCRIPT) else {
         return false;
     };
-    metadata.file_type().is_file() && metadata.permissions().mode() & 0o111 != 0
+    metadata.file_type().is_file()
 }
 
 fn runtime_product_available(product: RuntimeProduct) -> bool {
@@ -45,9 +45,7 @@ fn runtime_product_available(product: RuntimeProduct) -> bool {
         return false;
     };
     fs::symlink_metadata(spec.update_script)
-        .map(|metadata| {
-            metadata.file_type().is_file() && metadata.permissions().mode() & 0o111 != 0
-        })
+        .map(|metadata| metadata.file_type().is_file())
         .unwrap_or(false)
 }
 
@@ -1196,16 +1194,42 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
+                let (bundle_path, bundle_sha256) = if update_source == "api" {
+                    let source = update::ApiPackageSource::new(&api_config, identity.clone())
+                        .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    source
+                        .download_runtime_package(
+                            "mnscloud-dns",
+                            job.target_version
+                                .as_deref()
+                                .unwrap_or_else(|| target_ref.trim_start_matches('v')),
+                            &state,
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .map(|(path, digest)| {
+                            (Some(path.to_string_lossy().into_owned()), Some(digest))
+                        })
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
                 let response = helper
                     .call_with_timeout(
                         agent_rust_helper::Operation::DnsProductUpdate {
                             job_uuid: job.job_uuid.clone(),
                             target_ref,
+                            bundle_path: bundle_path.clone(),
+                            bundle_sha256,
                         },
                         agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
                     )
                     .await
-                    .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    .map_err(|error| HandlerError::Message(error.to_string()));
+                if let Some(path) = bundle_path {
+                    let _ = fs::remove_file(path);
+                }
+                let response = response?;
                 return match response.result {
                     Some(agent_rust_helper::ResultValue::ProductUpdate(step)) if step.code == 0 => {
                         let housekeeping = helper.call_with_timeout(
@@ -1328,6 +1352,63 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                         .get("appArtifactSha256")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    bundle_path: None,
+                    bundle_sha256: None,
+                };
+                let (bundle_path, bundle_sha256) = if update_source == "api"
+                    && matches!(
+                        runtime_product,
+                        RuntimeProduct::Dns | RuntimeProduct::IspEdge
+                    ) {
+                    let source = update::ApiPackageSource::new(&api_config, identity.clone())
+                        .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    source
+                        .download_runtime_package(
+                            product.as_str(),
+                            target_version
+                                .as_deref()
+                                .unwrap_or_else(|| target_ref.trim_start_matches('v')),
+                            &state,
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .map(|(path, digest)| {
+                            (Some(path.to_string_lossy().into_owned()), Some(digest))
+                        })
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                let request = match request {
+                    agent_rust_helper::Operation::ProductUpdate {
+                        job_uuid,
+                        product,
+                        target_ref,
+                        target_version,
+                        artifact_sha256,
+                        artifact_name,
+                        artifact_url,
+                        artifact_size_bytes,
+                        app,
+                        app_ref,
+                        app_artifact_sha256,
+                        ..
+                    } => agent_rust_helper::Operation::ProductUpdate {
+                        job_uuid,
+                        product,
+                        target_ref,
+                        target_version,
+                        artifact_sha256,
+                        artifact_name,
+                        artifact_url,
+                        artifact_size_bytes,
+                        app,
+                        app_ref,
+                        app_artifact_sha256,
+                        bundle_path: bundle_path.clone(),
+                        bundle_sha256: bundle_sha256.clone(),
+                    },
+                    _ => unreachable!(),
                 };
                 let response = helper
                     .call_with_timeout(
@@ -1335,7 +1416,11 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                         agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
                     )
                     .await
-                    .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    .map_err(|error| HandlerError::Message(error.to_string()));
+                if let Some(path) = bundle_path {
+                    let _ = fs::remove_file(path);
+                }
+                let response = response?;
                 return match response.result {
                     Some(agent_rust_helper::ResultValue::ProductUpdate(step)) if step.code == 0 => {
                         let housekeeping = helper

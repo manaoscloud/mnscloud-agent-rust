@@ -182,6 +182,10 @@ pub struct ProductUpdate {
     pub app_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_artifact_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

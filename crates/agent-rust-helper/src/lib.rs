@@ -24,7 +24,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Cursor,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -64,8 +64,11 @@ pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
 ];
 pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
 const GIT_PATH: &str = "/usr/bin/git";
-const RUNTIME_PACKAGE_DIR: &str = "/var/lib/mnscloud/agent/runtime-packages";
 const GIT_HOME: &str = "/run/mnscloud-agent-rust-git-home";
+const AGENT_STATE_PREFIXES: &[&str] = &[
+    "/var/lib/mnscloud/agent-rust/",
+    "/var/lib/mnscloud/agent-rust-shadow/",
+];
 
 const AGENT_STATUS_UNITS: &[&str] = &[
     "mnscloud-agent-rust.service",
@@ -128,6 +131,8 @@ pub enum Operation {
     DnsProductUpdate {
         job_uuid: String,
         target_ref: String,
+        bundle_path: Option<String>,
+        bundle_sha256: Option<String>,
     },
     ProductUpdate {
         job_uuid: String,
@@ -141,6 +146,8 @@ pub enum Operation {
         app: Option<agent_rust_handlers_runtime::Webapp>,
         app_ref: Option<String>,
         app_artifact_sha256: Option<String>,
+        bundle_path: Option<String>,
+        bundle_sha256: Option<String>,
     },
     RuntimeDiskCheck {
         product: RuntimeProduct,
@@ -1004,6 +1011,8 @@ async fn execute(
             Operation::DnsProductUpdate {
                 job_uuid,
                 target_ref,
+                bundle_path,
+                bundle_sha256,
             } => {
                 match product_update(
                     &config,
@@ -1018,6 +1027,8 @@ async fn execute(
                         app: None,
                         app_ref: None,
                         app_artifact_sha256: None,
+                        bundle_path,
+                        bundle_sha256,
                         job_uuid,
                     },
                     operation_deadline,
@@ -1038,6 +1049,8 @@ async fn execute(
                 app,
                 app_ref,
                 app_artifact_sha256,
+                bundle_path,
+                bundle_sha256,
             } => match product_update(
                 &config,
                 RuntimeProductUpdate {
@@ -1051,6 +1064,8 @@ async fn execute(
                     app,
                     app_ref,
                     app_artifact_sha256,
+                    bundle_path,
+                    bundle_sha256,
                     job_uuid,
                 },
                 operation_deadline,
@@ -2543,7 +2558,21 @@ fn product_update(
             "Webapps runtime specification is unavailable".into(),
         ));
     };
+    let _ = canonical_origin(spec)?;
     let args = product_update_args(&request)?;
+    let private_bundle = match (
+        request.bundle_path.as_deref(),
+        request.bundle_sha256.as_deref(),
+    ) {
+        (Some(path), Some(digest)) => Some(stage_private_bundle(config, Path::new(path), digest)?),
+        (None, None) => None,
+        _ => {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "bundle path and digest are paired".into(),
+            ))
+        }
+    };
     let previous_commit = if product == RuntimeProduct::App {
         let git_args = git_args(&["rev-parse", "HEAD"], false);
         let output = run_bounded_until_in_dir(
@@ -2565,7 +2594,17 @@ fn product_update(
         None
     };
     if product != RuntimeProduct::Agent {
-        checkout_runtime(config, spec, &request.target_ref, deadline)?;
+        let checkout_result = checkout_runtime(
+            config,
+            spec,
+            &request.target_ref,
+            private_bundle.as_deref(),
+            deadline,
+        );
+        if let Some(path) = private_bundle.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        checkout_result?;
     }
     let (checkout, script) = open_verified_product_script(spec)?;
     let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
@@ -2605,10 +2644,14 @@ fn product_update(
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
         .collect();
+    let bash = Path::new("/bin/bash");
+    validate_root_regular_file(bash)?;
+    let mut bash_args = vec![proc_path.as_os_str().to_owned()];
+    bash_args.extend(args.iter().map(|arg| arg.as_str().into()));
     let output = run_bounded_until_in_dir_with_env(
         config,
-        &proc_path,
-        &args,
+        bash,
+        &bash_args,
         deadline,
         false,
         Some(spec.checkout_path),
@@ -2688,7 +2731,6 @@ fn open_verified_runtime_script(
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
         || stat.st_uid != 0
         || stat.st_mode & 0o022 != 0
-        || stat.st_mode & 0o111 == 0
     {
         return Err((
             ErrorCode::OperationFailed,
@@ -2712,10 +2754,11 @@ fn runtime_housekeeping(
     let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
     let housekeeping_deadline =
         deadline.min(Instant::now() + Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS));
+    validate_root_regular_file(Path::new("/bin/bash"))?;
     let output = run_bounded_until_in_dir(
         config,
-        &proc_path,
-        &["--apply"],
+        Path::new("/bin/bash"),
+        &[proc_path.as_os_str(), std::ffi::OsStr::new("--apply")],
         housekeeping_deadline,
         false,
         Some(spec.checkout_path),
@@ -2751,6 +2794,25 @@ fn runtime_housekeeping(
         results,
         message,
     }))
+}
+
+fn validate_root_regular_file(path: &Path) -> Result<(), (ErrorCode, String)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let stat = fstat(&file).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "bash has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn runtime_disk_check(
@@ -2816,6 +2878,7 @@ fn checkout_runtime(
     config: &HelperConfig,
     spec: &agent_rust_handlers_runtime::ProductSpec,
     target_ref: &str,
+    private_bundle: Option<&Path>,
     deadline: Instant,
 ) -> Result<(), (ErrorCode, String)> {
     let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
@@ -2836,20 +2899,7 @@ fn checkout_runtime(
             "runtime checkout is dirty".into(),
         ));
     }
-    let version = target_ref.strip_prefix('v').unwrap_or(target_ref);
-    let bundle = PathBuf::from(RUNTIME_PACKAGE_DIR)
-        .join(format!("{}-{version}.bundle", spec.product.as_str()));
-    let bundle = if matches!(
-        spec.product,
-        RuntimeProduct::Dns | RuntimeProduct::AccessGateway | RuntimeProduct::IspEdge
-    ) && bundle.is_file()
-    {
-        validate_private_bundle(&bundle)?;
-        Some(bundle)
-    } else {
-        None
-    };
-    let fetch_args = if let Some(bundle) = bundle.as_ref() {
+    let fetch_args = if let Some(bundle) = private_bundle {
         let bundle_path = bundle.to_str().ok_or_else(|| {
             (
                 ErrorCode::InvalidRequest,
@@ -2930,10 +2980,14 @@ fn git_args(args: &[&str], allow_file: bool) -> Vec<String> {
         "-c".into(),
         "core.sshCommand=/bin/false".into(),
         "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "protocol.file.allow=user".into(),
+        "-c".into(),
         "credential.helper=".into(),
     ];
     if allow_file {
-        result.extend(["-c".into(), "protocol.file.allow=always".into()]);
+        result.extend(["-c".into(), "protocol.file.allow=user".into()]);
     }
     result.extend(args.iter().map(|arg| (*arg).to_owned()));
     result
@@ -2957,13 +3011,59 @@ fn ensure_git_home() -> Result<(), (ErrorCode, String)> {
 fn canonical_origin(
     spec: &agent_rust_handlers_runtime::ProductSpec,
 ) -> Result<String, (ErrorCode, String)> {
-    let text =
-        fs::read_to_string(Path::new(spec.checkout_path).join(".git/config")).map_err(|e| {
-            (
-                ErrorCode::OperationFailed,
-                format!("cannot read git origin: {e}"),
-            )
-        })?;
+    let git = open_verified_directory(&Path::new(spec.checkout_path).join(".git"))?;
+    let config_fd = openat(
+        &git,
+        "config",
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            ErrorCode::OperationFailed,
+            format!("cannot open git config: {e}"),
+        )
+    })?;
+    let config_stat = fstat(&config_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(config_stat.st_mode) != rustix::fs::FileType::RegularFile
+        || config_stat.st_uid != 0
+        || config_stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git config has unsafe ownership or mode".into(),
+        ));
+    }
+    let mut config_file = File::from(config_fd);
+    let mut text = String::new();
+    config_file
+        .read_to_string(&mut text)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    validate_git_config_text(&text)?;
+    if let Ok(info) = openat(
+        &git,
+        "info",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        if let Ok(attributes_fd) = openat(
+            &info,
+            "attributes",
+            OFlags::RDONLY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            let mut attributes = String::new();
+            File::from(attributes_fd)
+                .read_to_string(&mut attributes)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if attributes.lines().any(|line| line.contains("filter=")) {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    "git info/attributes defines a filter".into(),
+                ));
+            }
+        }
+    }
     let mut in_origin = false;
     let mut origin = None;
     for line in text.lines() {
@@ -2993,23 +3093,176 @@ fn canonical_origin(
     Ok(expected)
 }
 
-fn validate_private_bundle(path: &Path) -> Result<(), (ErrorCode, String)> {
-    // The current Deno/API flow does not expose a bundle digest to the helper; root ownership
-    // and non-writable mode are therefore the available trust boundary until that field exists.
-    let metadata = fs::symlink_metadata(path).map_err(|e| {
-        (
-            ErrorCode::NotFound,
-            format!("private runtime bundle unavailable: {e}"),
-        )
-    })?;
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.file_type().is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return Err((
-            ErrorCode::VerificationFailed,
-            "private runtime bundle must be a root-owned, non-writable regular file".into(),
-        ));
+fn validate_git_config_text(text: &str) -> Result<(), (ErrorCode, String)> {
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            if !(matches!(section.as_str(), "core" | "remote \"origin\"")
+                || section.starts_with("branch \"") && section.ends_with('"'))
+            {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    format!("git config section is not allowlisted: {section}"),
+                ));
+            }
+            continue;
+        }
+        let Some((key, _value)) = line.split_once('=') else {
+            return Err((
+                ErrorCode::VerificationFailed,
+                "malformed git config entry".into(),
+            ));
+        };
+        let key = key.trim();
+        let allowed = match section.as_str() {
+            "core" => matches!(
+                key,
+                "repositoryformatversion"
+                    | "filemode"
+                    | "bare"
+                    | "logallrefupdates"
+                    | "ignorecase"
+                    | "precomposeunicode"
+            ),
+            "remote \"origin\"" => matches!(key, "url" | "fetch"),
+            _ if section.starts_with("branch \"") => matches!(key, "remote" | "merge"),
+            _ => false,
+        };
+        if !allowed {
+            return Err((
+                ErrorCode::VerificationFailed,
+                format!("git config key is not allowlisted: {section}.{key}"),
+            ));
+        }
     }
     Ok(())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn stage_private_bundle(
+    config: &HelperConfig,
+    source: &Path,
+    expected: &str,
+) -> Result<PathBuf, (ErrorCode, String)> {
+    let source_text = source.to_str().unwrap_or_default();
+    if !source.is_absolute()
+        || !AGENT_STATE_PREFIXES
+            .iter()
+            .any(|prefix| source_text.starts_with(prefix))
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle must be under the Agent state directory".into(),
+        ));
+    }
+    if !valid_sha256(expected) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle digest must be 64 lowercase hex characters".into(),
+        ));
+    }
+    let source_fd = open_nofollow_file(source)?;
+    let stat = fstat(&source_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle is not a regular file".into(),
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > 100 * 1024 * 1024 {
+        return Err((ErrorCode::InvalidRequest, "bundle exceeds 100 MiB".into()));
+    }
+    fs::create_dir_all(config.root_state_dir.join("runtime-bundles"))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let private = config
+        .root_state_dir
+        .join("runtime-bundles")
+        .join(format!("bundle-{}", uuid::Uuid::new_v4()));
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&private)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut input = File::from(source_fd);
+    let mut digest = Sha256::new();
+    let copy_result = io::copy(&mut input, &mut output);
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&private);
+        let _ = fs::remove_file(source);
+        return Err((
+            ErrorCode::OperationFailed,
+            "cannot copy private bundle".into(),
+        ));
+    }
+    output
+        .sync_all()
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    input
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut bytes = Vec::new();
+    input
+        .read_to_end(&mut bytes)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    digest.update(&bytes);
+    let actual = format!("{:x}", digest.finalize());
+    let _ = fs::remove_file(source);
+    if actual != expected {
+        let _ = fs::remove_file(&private);
+        return Err((
+            ErrorCode::VerificationFailed,
+            "bundle digest mismatch".into(),
+        ));
+    }
+    own_root(&private)?;
+    Ok(private)
+}
+
+fn open_nofollow_file(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let is_last = component == path.components().next_back().unwrap();
+        parent = if is_last {
+            openat(
+                &parent,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| (ErrorCode::NotFound, e.to_string()))?
+        } else {
+            openat(
+                &parent,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| (ErrorCode::NotFound, e.to_string()))?
+        };
+    }
+    Ok(parent)
 }
 
 fn open_verified_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
@@ -6588,6 +6841,8 @@ mod framing_tests {
             app: None,
             app_ref: None,
             app_artifact_sha256: None,
+            bundle_path: None,
+            bundle_sha256: None,
         }
     }
 
@@ -6686,7 +6941,7 @@ mod framing_tests {
         }
         assert_eq!(git_args(&["fetch", "origin"], false)[0], "-c");
         assert!(git_args(&["fetch", "/bundle"], true)
-            .contains(&String::from("protocol.file.allow=always")));
+            .contains(&String::from("protocol.file.allow=user")));
     }
 
     #[test]
@@ -6710,5 +6965,27 @@ mod framing_tests {
             .unwrap();
         nix::unistd::chown(&safe, Some(Uid::from_raw(1)), None).unwrap();
         assert!(open_verified_directory(&safe).is_err());
+    }
+
+    #[test]
+    fn git_config_allowlist_accepts_clone_and_rejects_executable_settings() {
+        let normal = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote \"origin\"]\n\turl = https://github.com/manaoscloud/mnscloud-api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n";
+        assert!(validate_git_config_text(normal).is_ok());
+        for bad in [
+            "[include]\n\tpath = evil",
+            "[filter \"x\"]\n\tsmudge = evil",
+            "[core]\n\tfsmonitor = evil",
+            "[core]\n\tsshCommand = evil",
+            "[extensions]\n\tworktreeConfig = true",
+        ] {
+            assert!(validate_git_config_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn private_bundle_digest_validation_is_strict() {
+        assert!(valid_sha256(&"a".repeat(64)));
+        assert!(!valid_sha256(&"A".repeat(64)));
+        assert!(!valid_sha256("not-a-digest"));
     }
 }

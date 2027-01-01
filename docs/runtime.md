@@ -15,3 +15,17 @@ R5.1; R5.2 adds the execution handler and result reporting.
 The collector reads `/etc/mnscloud/openvault.env`, performs a five-second HTTPS seal-status read,
 and reports `unsealed`, `sealed`, `uninitialized`, or `unreachable`, with seal type and certificate
 expiry when available. An absent or invalid configuration reports no heartbeat field.
+
+Private DNS and ISP Edge releases are downloaded by the unprivileged Agent from
+`/agent/runtime/packages/{product}/{version}` with the Agent bearer identity. The
+`X-Content-SHA256` header is required, the stream is capped at 100 MiB, and the digest is verified
+before the Agent passes the state-directory path and digest to the root helper. The helper opens
+that path without following symlinks, copies it into a root-owned 0600 temporary file, verifies the
+digest again, and deletes both copies on every outcome. Other products use the normal Git origin
+flow; no shared `runtime-packages` directory is consulted.
+
+Before any privileged Git command, the helper opens the checkout `.git` directory and `config` with
+`O_NOFOLLOW`, requires root ownership and non-writable permissions, and parses the config using an
+allowlist-only INI parser. Includes, filters, executable Git extensions, and `.git/info/attributes`
+entries defining `filter=` are refused. Git is also run with system/global configuration disabled,
+hooks disabled, and file transport enabled only for the already-validated private bundle.

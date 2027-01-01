@@ -243,6 +243,43 @@ mod tests {
     }
 
     #[test]
+    fn runtime_update_schema_covers_every_product_lane_and_rejects_bad_refs() {
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../contracts/agent-protocol/v1/capabilities/runtime.update-result.schema.json",
+        );
+        let schema: Value =
+            serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
+        let validator = validator_for(&schema).unwrap();
+        let products = agent_rust_handlers_runtime::PRODUCT_SPECS
+            .iter()
+            .map(|spec| spec.product)
+            .chain([
+                RuntimeProduct::Phoneweb,
+                RuntimeProduct::Pulse,
+                RuntimeProduct::Pos,
+                RuntimeProduct::InfragisMobile,
+                RuntimeProduct::ConversationsApp,
+                RuntimeProduct::CustomerPortal,
+                RuntimeProduct::Website,
+            ]);
+        for product in products {
+            let result = serde_json::json!({
+                "product": product.as_str(), "targetRef": "v1.2.3", "targetVersion": null,
+                "targetBuildRef": null, "installedRuntime": null, "scheduled": false,
+                "diskCheck": null, "housekeeping": null, "stdout": "", "stderr": ""
+            });
+            assert!(validator.is_valid(&result), "{}", product.as_str());
+        }
+        for invalid in [
+            serde_json::json!({"product":"mnscloud-unknown","targetRef":"v1.2.3"}),
+            serde_json::json!({"product":"mnscloud-api","targetRef":"main"}),
+            serde_json::json!({"product":"mnscloud-api","targetRef":"v1.2"}),
+        ] {
+            assert!(!validator.is_valid(&invalid));
+        }
+    }
+
+    #[test]
     fn completion_bodies_match_deno_shapes() {
         fn body(
             job_type: &str,
