@@ -30,7 +30,7 @@ use std::{
     io::{self, Read, Seek, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -3185,6 +3185,8 @@ fn runtime_reconcile(
         let release_path = release
             .to_str()
             .ok_or_else(|| (ErrorCode::InvalidRequest, "invalid release path".into()))?;
+        // Path execution is intentional: every ancestor was verified root-owned,
+        // non-writable, and symlink-free; only root can swap this file in the residual race.
         let output = run_bounded_until_in_dir(
             config,
             Path::new("/usr/bin/python3"),
@@ -3256,7 +3258,7 @@ fn prune_schema_artifacts(
         .is_ok_and(|output| output.status.success())
     };
     let release_parent = repo.with_file_name(format!("{}-releases", repo.display()));
-    let mut removed = prune_artifact_dirs(
+    let mut removed = prune_release_artifact_dirs(
         &release_parent,
         schema_release_name,
         5,
@@ -3271,6 +3273,70 @@ fn prune_schema_artifacts(
         let _ = run_git(&["worktree", "prune"]);
     }
     removed.extend(prune_backup_artifact_dirs(backups, 10, now, &keep_current));
+    removed
+}
+
+fn prune_release_artifact_dirs(
+    parent: &Path,
+    matcher: fn(&Path) -> bool,
+    keep: usize,
+    now: SystemTime,
+    keep_current: &dyn Fn(&Path) -> bool,
+    mut remove_dir: impl FnMut(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let Ok(parent_fd) = open_verified_directory(parent) else {
+        return Vec::new();
+    };
+    let mut entries = fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if !metadata.file_type().is_dir() || !matcher(&path) {
+                return None;
+            }
+            Some((path, metadata.modified().unwrap_or(UNIX_EPOCH), metadata))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    let mut removed = Vec::new();
+    for (path, modified, enumerated) in entries.into_iter().skip(keep) {
+        if keep_current(&path)
+            || !now
+                .duration_since(modified)
+                .is_ok_and(|age| age > Duration::from_secs(3 * 86_400))
+        {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        // Re-open immediately before git worktree remove. This closes the
+        // enumeration/replacement window for symlinks and changed candidates.
+        let Ok(candidate) = openat(
+            &parent_fd,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let Ok(current) = fstat(&candidate) else {
+            continue;
+        };
+        if validate_root_directory(&candidate).is_err()
+            || current.st_dev != enumerated.dev()
+            || current.st_ino != enumerated.ino()
+        {
+            continue;
+        }
+        if remove_dir(&path) {
+            removed.push(path);
+        }
+    }
     removed
 }
 
@@ -3358,45 +3424,6 @@ fn remove_verified_tree(directory: &OwnedFd, path: &Path) -> Result<(), ()> {
         }
     }
     Ok(())
-}
-
-fn prune_artifact_dirs(
-    parent: &Path,
-    matcher: fn(&Path) -> bool,
-    keep: usize,
-    now: SystemTime,
-    keep_current: &dyn Fn(&Path) -> bool,
-    mut remove_dir: impl FnMut(&Path) -> bool,
-) -> Vec<PathBuf> {
-    let mut entries = fs::read_dir(parent)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| {
-            let modified = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .unwrap_or(UNIX_EPOCH);
-            (entry.path(), modified)
-        })
-        .filter(|(path, _)| matcher(path))
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
-    let mut removed = Vec::new();
-    for (path, modified) in entries.into_iter().skip(keep) {
-        if keep_current(&path) {
-            continue;
-        }
-        let old_enough = now
-            .duration_since(modified)
-            .is_ok_and(|age| age > Duration::from_secs(3 * 86_400));
-        if old_enough && remove_dir(&path) {
-            removed.push(path);
-        }
-    }
-    removed
 }
 
 fn schema_reconcile(
@@ -3574,6 +3601,8 @@ fn schema_reconcile(
         "--result-json".into(),
         result_path.as_os_str().to_owned(),
     ];
+    // Path execution is intentional: every ancestor was verified root-owned,
+    // non-writable, and symlink-free; only root can swap this file in the residual race.
     let output = run_bounded_until_in_dir(
         config,
         Path::new("/usr/bin/python3"),
@@ -3662,6 +3691,7 @@ fn table_maintenance(
     request: &TableMaintenanceRequest,
     deadline: Instant,
 ) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let tables = validate_table_maintenance_request(request)?;
     let env_bytes = read_verified_file(
         Path::new(agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH),
         64 * 1024,
@@ -3718,9 +3748,21 @@ fn table_maintenance(
         .and_then(|row| row.first())
         .cloned()
         .unwrap_or_default();
-    validate_datadir(&datadir)?;
-    let quoted = request
-        .tables
+    let datadir_fd = open_verified_datadir(&datadir)?;
+    let database_fd = openat(
+        &datadir_fd,
+        database.as_str(),
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "database directory is invalid".into(),
+        )
+    })?;
+    validate_root_directory(&database_fd)?;
+    let quoted = tables
         .iter()
         .map(|table| format!("'{table}'"))
         .collect::<Vec<_>>()
@@ -3734,10 +3776,7 @@ fn table_maintenance(
         }
         let data = row.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let index = row.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let file = Path::new(&datadir)
-            .join(&database)
-            .join(format!("{table}.ibd"));
-        let size = fs::metadata(file).ok().map(|meta| meta.len());
+        let size = table_file_size(&database_fd, &table);
         let status = if request.action == "inspect" {
             "inspected"
         } else {
@@ -3749,9 +3788,13 @@ fn table_maintenance(
     if request.action == "optimize" {
         for item in &mut results {
             let table = item["table"].as_str().unwrap_or_default().to_owned();
-            if !agent_rust_handlers_runtime::DATABASE_MAINTENANCE_TABLES.contains(&table.as_str()) {
+            let Some(table_literal) = agent_rust_handlers_runtime::DATABASE_MAINTENANCE_TABLES
+                .iter()
+                .copied()
+                .find(|allowed| *allowed == table.as_str())
+            else {
                 continue;
-            }
+            };
             let size = item["fileBytes"].as_u64().unwrap_or_else(|| {
                 item["dataBytes"].as_u64().unwrap_or(0) + item["indexBytes"].as_u64().unwrap_or(0)
             });
@@ -3764,7 +3807,7 @@ fn table_maintenance(
             }
             let started = Instant::now();
             let rows = match run_sql(
-                format!("OPTIMIZE TABLE `{database}`.`{table}`"),
+                format!("OPTIMIZE TABLE `{database}`.`{table_literal}`"),
                 config.operation_timeout.max(DATABASE_MAINTENANCE_TIMEOUT),
             ) {
                 Ok(rows) => rows,
@@ -3778,13 +3821,7 @@ fn table_maintenance(
             let (ok, message) = agent_rust_handlers_runtime::optimize_succeeded(&rows);
             item["status"] = if ok { "optimized" } else { "failed" }.into();
             item["message"] = message.into();
-            let after = fs::metadata(
-                Path::new(&datadir)
-                    .join(&database)
-                    .join(format!("{table}.ibd")),
-            )
-            .ok()
-            .map(|meta| meta.len());
+            let after = table_file_size(&database_fd, &table);
             item["fileBytesAfter"] = after.map_or(serde_json::Value::Null, serde_json::Value::from);
             item["reclaimedBytes"] = after.map_or(serde_json::Value::Null, |after| {
                 serde_json::json!(size.saturating_sub(after))
@@ -3827,6 +3864,39 @@ fn table_maintenance(
     )
 }
 
+fn validate_table_maintenance_request(
+    request: &TableMaintenanceRequest,
+) -> Result<Vec<&'static str>, (ErrorCode, String)> {
+    if request.action != "inspect" && request.action != "optimize" {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Unsupported database maintenance action.".into(),
+        ));
+    }
+    if request.tables.is_empty() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Maintenance table list must be a non-empty array.".into(),
+        ));
+    }
+    request
+        .tables
+        .iter()
+        .map(|table| {
+            agent_rust_handlers_runtime::DATABASE_MAINTENANCE_TABLES
+                .iter()
+                .copied()
+                .find(|allowed| *allowed == table.as_str())
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        "Table is not allowlisted for maintenance.".into(),
+                    )
+                })
+        })
+        .collect()
+}
+
 fn run_df(
     config: &HelperConfig,
     datadir: &str,
@@ -3851,19 +3921,72 @@ fn run_df(
     ))
 }
 
-fn validate_datadir(datadir: &str) -> Result<(), (ErrorCode, String)> {
+/// `@@datadir` is reported with a trailing slash (`/var/lib/mysql/`); validate its canonical form.
+fn validate_datadir(datadir: &str) -> Result<&str, (ErrorCode, String)> {
+    let datadir = datadir.strip_suffix('/').unwrap_or(datadir);
     if datadir.is_empty()
+        || datadir.ends_with('/')
         || !datadir.starts_with('/')
         || datadir.starts_with('-')
         || datadir.chars().any(char::is_control)
-        || datadir.split('/').any(|part| part == "..")
+        || datadir
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err((
             ErrorCode::OperationFailed,
             "database datadir is invalid".into(),
         ));
     }
-    Ok(())
+    Ok(datadir)
+}
+
+/// The datadir belongs to the database user, so only symlink-free traversal is required: it is
+/// only read (file sizes), never written or executed.
+fn open_verified_datadir(datadir: &str) -> Result<OwnedFd, (ErrorCode, String)> {
+    let datadir = validate_datadir(datadir)?;
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    for name in datadir.split('/').skip(1) {
+        parent = openat(
+            &parent,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| {
+            (
+                ErrorCode::OperationFailed,
+                "database datadir is invalid".into(),
+            )
+        })?;
+    }
+    Ok(parent)
+}
+
+fn table_file_size(database: &OwnedFd, table: &str) -> Option<u64> {
+    let name = format!("{table}.ibd");
+    let file = openat(
+        database,
+        name.as_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = fstat(&file).ok()?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return None;
+    }
+    Some(stat.st_size as u64)
 }
 
 fn finite_json_number(value: f64) -> serde_json::Value {
@@ -8020,6 +8143,15 @@ mod framing_tests {
     fn maintenance_output_validation_and_redaction_reject_attacker_values() {
         assert!(validate_datadir("-o\n/etc").is_err());
         assert!(validate_datadir("/var/lib/mysql/../etc").is_err());
+        assert_eq!(
+            validate_datadir("/var/lib/mysql/").unwrap(),
+            "/var/lib/mysql"
+        );
+        assert_eq!(validate_datadir("/srv/mariadb").unwrap(), "/srv/mariadb");
+        assert!(validate_datadir("/var/lib/mysql//").is_err());
+        assert!(validate_datadir("/").is_err());
+        assert!(validate_datadir("relative/mysql").is_err());
+        assert!(validate_datadir("/var/lib/mysql/./data").is_err());
         let redacted = redact_env_values(
             "password=secret-value database=clouddb",
             "DB_ROOT_PASSWORD=secret-value\nDB_NAME=clouddb\n",
@@ -8027,6 +8159,58 @@ mod framing_tests {
         assert!(!redacted.contains("secret-value"));
         assert!(!redacted.contains("clouddb"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn forged_table_maintenance_request_is_rejected_before_sql() {
+        let request = TableMaintenanceRequest {
+            action: "optimize".into(),
+            tables: vec!["' OR 1=1 --".into()],
+            job_uuid: "11111111-1111-4111-8111-111111111111".into(),
+        };
+        let error = validate_table_maintenance_request(&request).unwrap_err();
+        assert_eq!(error.0, ErrorCode::InvalidRequest);
+        assert!(!error.1.contains("OR 1=1"));
+    }
+
+    #[test]
+    fn release_pruning_rejects_symlink_candidates() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-release-prune-test-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = temp.path().join("releases");
+        fs::create_dir(&parent).unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let name = "v1.2.3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        std::os::unix::fs::symlink(&target, parent.join(name)).unwrap();
+        let removed = prune_release_artifact_dirs(
+            &parent,
+            schema_release_name,
+            0,
+            UNIX_EPOCH,
+            &|_| false,
+            |_| true,
+        );
+        assert!(removed.is_empty());
+        assert!(parent.join(name).is_symlink());
+    }
+
+    #[test]
+    fn json_results_redact_all_secret_values() {
+        let value = serde_json::json!({
+            "password": "secret-value",
+            "nested": ["clouddb", {"safe": "ok"}],
+        });
+        let redacted = redact_json_value(&value, &["secret-value", "clouddb"]);
+        assert!(!redacted.to_string().contains("secret-value"));
+        assert!(!redacted.to_string().contains("clouddb"));
+        assert!(redacted.to_string().contains("[REDACTED]"));
     }
 
     #[test]

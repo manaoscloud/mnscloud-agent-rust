@@ -157,7 +157,11 @@ impl agent_rust_handlers_base::CapabilityHandler for DatabaseSchemaHandler {
                     }
                 })?;
             progress
-                .report("running", 10, Some("Schema reconcile started."))
+                .report(
+                    "running",
+                    10,
+                    Some(&format!("Schema reconcile {} started.", request.stage)),
+                )
                 .await?;
             let helper_future = helper.call_with_timeout(
                 agent_rust_helper::Operation::SchemaReconcile { request },
@@ -228,7 +232,7 @@ impl agent_rust_handlers_base::CapabilityHandler for DatabaseMaintenanceHandler 
                 job_uuid: job.job_uuid,
             };
             progress
-                .report("inspect", 5, Some("Database maintenance started."))
+                .report("inspect", 5, Some(&format!("Database {action} started.")))
                 .await?;
             let helper_future = helper.call_with_timeout(
                 agent_rust_helper::Operation::TableMaintenance { request },
