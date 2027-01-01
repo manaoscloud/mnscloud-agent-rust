@@ -83,6 +83,57 @@ pub struct StatusCompletionInput {
     pub bouncer_binary: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CyberHostFacts {
+    hostname: String,
+    private_ip: String,
+    os_name: String,
+    os_version: String,
+    kernel_version: String,
+    nft_binary: bool,
+    crowdsec_binary: bool,
+    cscli_binary: bool,
+    bouncer_binary: bool,
+}
+
+async fn read_host_facts() -> CyberHostFacts {
+    let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let fqdn = fixed_text("hostname", &["-f"]).await;
+    let hostname = if fqdn.is_empty() {
+        fixed_text("hostname", &[]).await
+    } else {
+        fqdn
+    };
+    let route = fixed_text("ip", &["-4", "route", "get", "1.1.1.1"]).await;
+    let private_ip = route
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[0] == "src")
+        .map_or_else(String::new, |pair| pair[1].to_owned());
+    CyberHostFacts {
+        hostname,
+        private_ip,
+        os_name: release
+            .lines()
+            .find_map(|line| line.strip_prefix("NAME="))
+            .unwrap_or("Linux")
+            .trim_matches('"')
+            .to_owned(),
+        os_version: release
+            .lines()
+            .find_map(|line| line.strip_prefix("VERSION_ID="))
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_owned(),
+        kernel_version: fixed_text("uname", &["-r"]).await,
+        nft_binary: super::patch::find_executable_path("nft").is_some(),
+        crowdsec_binary: super::patch::find_executable_path("crowdsec").is_some(),
+        cscli_binary: super::patch::find_executable_path("cscli").is_some(),
+        bouncer_binary: super::patch::find_executable_path("crowdsec-firewall-bouncer").is_some(),
+    }
+}
+
 pub async fn execute(
     action: &str,
     payload: Value,
@@ -90,9 +141,15 @@ pub async fn execute(
     progress: Arc<dyn ProgressReporter>,
 ) -> Result<Value, HandlerError> {
     match action {
-        STATUS_COMMAND => status(&helper).await,
+        STATUS_COMMAND => {
+            let facts = read_host_facts().await;
+            status_with_facts(&helper, &facts).await
+        }
         INSTALL_COMMAND => install(payload, helper, progress).await,
-        PROFILE_APPLY_COMMAND => apply_profile(payload, helper, progress).await,
+        PROFILE_APPLY_COMMAND => {
+            let facts = read_host_facts().await;
+            apply_profile(payload, helper, progress, &facts).await
+        }
         _ => Err(HandlerError::Message(
             "unsupported cyber security command".into(),
         )),
@@ -103,6 +160,7 @@ async fn apply_profile<H: ApplyHelper>(
     payload: Value,
     helper: H,
     progress: Arc<dyn ProgressReporter>,
+    facts: &CyberHostFacts,
 ) -> Result<Value, HandlerError> {
     let timeout_ms = payload
         .get("timeoutMs")
@@ -119,7 +177,7 @@ async fn apply_profile<H: ApplyHelper>(
         .get("bouncerEnabled")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if super::patch::find_executable_path("cscli").is_none() {
+    if !facts.cscli_binary {
         return Err(HandlerError::Coded {
             code: CYBER_COMMAND_FAILED.into(),
             message: "CrowdSec cscli is not available. Install protection first.".into(),
@@ -382,7 +440,8 @@ async fn apply_profile<H: ApplyHelper>(
         object.insert("trustedNetworksCount".into(), json!(trusted.len()));
         object.insert("unsupported".into(), unsupported.clone());
     }
-    let status = match status(&helper).await {
+    // Deno parity: blocklist decision side effects already applied are not reverted here.
+    let status = match status_with_facts(&helper, facts).await {
         Ok(value) => value,
         Err(error) => {
             return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
@@ -556,17 +615,7 @@ async fn collect_apply_diagnostics<H: ApplyHelper>(helper: &H, timeout: Duration
 }
 
 fn diagnostic_excerpt(value: &str, limit: usize) -> String {
-    let redacted = value
-        .lines()
-        .map(|line| {
-            if let Some(prefix) = line.find("api_key:") {
-                format!("{}api_key: [REDACTED]", &line[..prefix])
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let redacted = redact_diagnostic(value);
     redacted
         .chars()
         .rev()
@@ -575,6 +624,125 @@ fn diagnostic_excerpt(value: &str, limit: usize) -> String {
         .chars()
         .rev()
         .collect()
+}
+
+fn redact_diagnostic(value: &str) -> String {
+    const KEYS: [&str; 9] = [
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "authorization",
+        "bearer",
+    ];
+    let bytes = value.as_bytes();
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let mut matched = None;
+        for key in KEYS {
+            let end = index.saturating_add(key.len());
+            if end <= bytes.len()
+                && bytes[index..end].eq_ignore_ascii_case(key.as_bytes())
+                && (index == 0
+                    || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_')
+                && (end == bytes.len()
+                    || (!bytes[end].is_ascii_alphanumeric()
+                        && bytes[end] != b'_'
+                        && bytes[end] != b'-'))
+            {
+                matched = Some(key);
+                break;
+            }
+        }
+        let Some(key) = matched else {
+            if let Some(character) = value[index..].chars().next() {
+                output.push(character);
+                index += character.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        };
+        let key_end = index + key.len();
+        let mut cursor = key_end;
+        if key.eq_ignore_ascii_case("bearer")
+            && cursor < bytes.len()
+            && bytes[cursor].is_ascii_whitespace()
+        {
+            output.push_str(&value[index..cursor]);
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                output.push(char::from(bytes[cursor]));
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < bytes.len()
+                && !bytes[cursor].is_ascii_whitespace()
+                && !matches!(bytes[cursor], b',' | b';')
+            {
+                cursor += 1;
+            }
+            if cursor > start {
+                output.push_str("[REDACTED]");
+                index = cursor;
+                continue;
+            }
+        }
+        let mut delimiter = key_end;
+        if delimiter < bytes.len() && bytes[delimiter] == b'"' {
+            delimiter += 1;
+        }
+        while delimiter < bytes.len() && bytes[delimiter].is_ascii_whitespace() {
+            delimiter += 1;
+        }
+        if delimiter >= bytes.len() || !matches!(bytes[delimiter], b':' | b'=') {
+            output.push(char::from(bytes[index]));
+            index += 1;
+            continue;
+        }
+        delimiter += 1;
+        while delimiter < bytes.len() && bytes[delimiter].is_ascii_whitespace() {
+            delimiter += 1;
+        }
+        output.push_str(&value[index..delimiter]);
+        if delimiter < bytes.len() && bytes[delimiter] == b'"' {
+            output.push('"');
+            delimiter += 1;
+            while delimiter < bytes.len() && bytes[delimiter] != b'"' {
+                delimiter += 1;
+            }
+            output.push_str("[REDACTED]");
+            if delimiter < bytes.len() {
+                output.push('"');
+                delimiter += 1;
+            }
+        } else {
+            let bearer_value = delimiter + 7 <= bytes.len()
+                && bytes[delimiter..delimiter + 6].eq_ignore_ascii_case(b"bearer")
+                && bytes[delimiter + 6].is_ascii_whitespace();
+            if bearer_value {
+                delimiter += 7;
+                while delimiter < bytes.len()
+                    && !bytes[delimiter].is_ascii_whitespace()
+                    && !matches!(bytes[delimiter], b',' | b';')
+                {
+                    delimiter += 1;
+                }
+            }
+            while delimiter < bytes.len()
+                && !bytes[delimiter].is_ascii_whitespace()
+                && !matches!(bytes[delimiter], b',' | b';')
+            {
+                delimiter += 1;
+            }
+            output.push_str("[REDACTED]");
+        }
+        index = delimiter;
+    }
+    output
 }
 
 async fn apply_blocklist<H: ApplyHelper>(
@@ -725,10 +893,18 @@ pub fn valid_collection_name(value: &str) -> bool {
 }
 
 async fn status<H: ApplyHelper>(helper: &H) -> Result<Value, HandlerError> {
-    let nft = super::patch::find_executable_path("nft").is_some();
-    let crowdsec = super::patch::find_executable_path("crowdsec").is_some();
-    let cscli = super::patch::find_executable_path("cscli").is_some();
-    let bouncer = super::patch::find_executable_path("crowdsec-firewall-bouncer").is_some();
+    let facts = read_host_facts().await;
+    status_with_facts(helper, &facts).await
+}
+
+async fn status_with_facts<H: ApplyHelper>(
+    helper: &H,
+    facts: &CyberHostFacts,
+) -> Result<Value, HandlerError> {
+    let nft = facts.nft_binary;
+    let crowdsec = facts.crowdsec_binary;
+    let cscli = facts.cscli_binary;
+    let bouncer = facts.bouncer_binary;
     let nft_result = helper.call(Operation::CyberSecurityNftListRuleset).await;
     let nft_code = nft_result
         .as_ref()
@@ -766,19 +942,12 @@ async fn status<H: ApplyHelper>(helper: &H) -> Result<Value, HandlerError> {
     };
     let alerts = query_text(&helper, CrowdSecQuery::Alerts).await;
     let decisions = query_text(&helper, CrowdSecQuery::Decisions).await;
-    let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let fqdn = fixed_text("hostname", &["-f"]).await;
-    let hostname = if fqdn.is_empty() {
-        fixed_text("hostname", &[]).await
-    } else {
-        fqdn
-    };
     let result = json!({
-        "hostname": hostname,
-        "privateIP": fixed_text("ip", &["-4", "route", "get", "1.1.1.1"]).await.split_whitespace().collect::<Vec<_>>().windows(2).find(|pair| pair[0] == "src").map(|pair| pair[1]).unwrap_or(""),
-        "osName": release.lines().find_map(|line| line.strip_prefix("NAME=")).unwrap_or("Linux").trim_matches('"'),
-        "osVersion": release.lines().find_map(|line| line.strip_prefix("VERSION_ID=")).unwrap_or("").trim_matches('"'),
-        "kernelVersion": fixed_text("uname", &["-r"]).await,
+        "hostname": facts.hostname,
+        "privateIP": facts.private_ip,
+        "osName": facts.os_name,
+        "osVersion": facts.os_version,
+        "kernelVersion": facts.kernel_version,
         "firewallBackend": "nftables",
         "firewallStatus": firewall,
         "crowdsecStatus": crowdsec_status,
@@ -1309,6 +1478,159 @@ pub fn parse_install_timeout(payload: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum OperationKind {
+        Read,
+        Write,
+        Remove,
+        Validate,
+        Hub,
+        Collection,
+        Reload,
+        DecisionsList,
+        DecisionAdd,
+        DecisionDelete,
+        Nft,
+        Query,
+        Journal,
+    }
+
+    fn operation_kind(operation: &Operation) -> OperationKind {
+        match operation {
+            Operation::CyberSecurityCrowdSecReadOwnedFile { .. } => OperationKind::Read,
+            Operation::CyberSecurityCrowdSecWriteOwnedFile { .. } => OperationKind::Write,
+            Operation::CyberSecurityCrowdSecRemoveOwnedFile { .. } => OperationKind::Remove,
+            Operation::CyberSecurityCrowdSecValidate => OperationKind::Validate,
+            Operation::CyberSecurityCrowdSecHubUpdate => OperationKind::Hub,
+            Operation::CyberSecurityCrowdSecInstallCollection { .. } => OperationKind::Collection,
+            Operation::CyberSecurityCrowdSecSystemdReloadRestart { .. } => OperationKind::Reload,
+            Operation::CyberSecurityCrowdSecDecisionsList => OperationKind::DecisionsList,
+            Operation::CyberSecurityCrowdSecDecisionAdd { .. } => OperationKind::DecisionAdd,
+            Operation::CyberSecurityCrowdSecDecisionDelete { .. } => OperationKind::DecisionDelete,
+            Operation::CyberSecurityNftListRuleset => OperationKind::Nft,
+            Operation::CyberSecurityCrowdSecQuery { .. } => OperationKind::Query,
+            Operation::CyberSecurityCrowdSecJournalTail { .. } => OperationKind::Journal,
+            _ => panic!("unexpected operation in apply test"),
+        }
+    }
+
+    type ScriptedResponse = Result<agent_rust_helper::Response, String>;
+    type ScriptedResponses = HashMap<OperationKind, Vec<ScriptedResponse>>;
+
+    struct FakeHelper {
+        calls: Mutex<Vec<Operation>>,
+        scripted: Mutex<ScriptedResponses>,
+    }
+
+    impl FakeHelper {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                scripted: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn script(&self, kind: OperationKind, responses: Vec<ScriptedResponse>) {
+            if let Ok(mut scripted) = self.scripted.lock() {
+                scripted.insert(kind, responses);
+            }
+        }
+
+        fn default_response(kind: OperationKind) -> agent_rust_helper::Response {
+            let stdout = if kind == OperationKind::DecisionsList {
+                "[]"
+            } else if kind == OperationKind::Query {
+                "active"
+            } else {
+                ""
+            };
+            agent_rust_helper::Response {
+                result: Some(ResultValue::CyberSecurityQuery(
+                    agent_rust_helper::CommandStep {
+                        label: "fake".into(),
+                        code: 0,
+                        stdout: stdout.into(),
+                        stderr: String::new(),
+                    },
+                )),
+                error: None,
+            }
+        }
+
+        fn response(&self, operation: Operation) -> Result<agent_rust_helper::Response, String> {
+            let kind = operation_kind(&operation);
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(operation);
+            }
+            if let Ok(mut scripted) = self.scripted.lock() {
+                match scripted.get_mut(&kind) {
+                    Some(responses) if !responses.is_empty() => return responses.remove(0),
+                    _ => {}
+                }
+            }
+            Ok(Self::default_response(kind))
+        }
+    }
+
+    impl ApplyHelper for FakeHelper {
+        fn call_with_timeout(
+            &self,
+            operation: Operation,
+            _timeout: Duration,
+        ) -> ApplyHelperFuture<'_> {
+            let response = self.response(operation);
+            Box::pin(async move { response })
+        }
+
+        fn call(&self, operation: Operation) -> ApplyHelperFuture<'_> {
+            let response = self.response(operation);
+            Box::pin(async move { response })
+        }
+    }
+
+    struct NoopProgress;
+
+    impl ProgressReporter for NoopProgress {
+        fn report(
+            &self,
+            _step: &str,
+            _percent: u8,
+            _message: Option<&str>,
+        ) -> agent_rust_handlers_base::HandlerFuture {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    fn host_facts() -> CyberHostFacts {
+        CyberHostFacts {
+            hostname: "fake-host".into(),
+            private_ip: "192.0.2.10".into(),
+            os_name: "Debian".into(),
+            os_version: "12".into(),
+            kernel_version: "fake-kernel".into(),
+            nft_binary: true,
+            crowdsec_binary: true,
+            cscli_binary: true,
+            bouncer_binary: true,
+        }
+    }
+
+    fn command(code: i32, stdout: &str, stderr: &str) -> agent_rust_helper::Response {
+        agent_rust_helper::Response {
+            result: Some(ResultValue::CyberSecurityQuery(
+                agent_rust_helper::CommandStep {
+                    label: "fake".into(),
+                    code,
+                    stdout: stdout.into(),
+                    stderr: stderr.into(),
+                },
+            )),
+            error: None,
+        }
+    }
 
     fn status_fixture() -> StatusCompletionInput {
         StatusCompletionInput {
@@ -1328,6 +1650,232 @@ mod tests {
             cscli_binary: true,
             bouncer_binary: true,
         }
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_all_supported_forms_before_bounds() {
+        let value = "API_KEY: one api-key=two apikey:three password=four passwd:five token=six secret:seven authorization: Bearer eight Bearer nine \"password\":\"ten\"";
+        let output = diagnostic_excerpt(value, 10_000);
+        assert!(!output.contains("one"));
+        assert!(!output.contains("two"));
+        assert!(!output.contains("three"));
+        assert!(!output.contains("four"));
+        assert!(!output.contains("five"));
+        assert!(!output.contains("six"));
+        assert!(!output.contains("seven"));
+        assert!(!output.contains("eight"));
+        assert!(!output.contains("nine"));
+        assert!(!output.contains("ten"));
+        assert!(
+            diagnostic_excerpt(&"x".repeat(3_000), 2_000)
+                .chars()
+                .count()
+                <= 2_000
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_happy_path_orders_mutations_and_returns_completion() {
+        let helper = FakeHelper::new();
+        helper.script(
+            OperationKind::DecisionsList,
+            vec![Ok(command(
+                0,
+                r#"[{"origin":"cscli","scenario":"mnscloud-list","id":7,"value":"198.51.100.2"}]"#,
+                "",
+            ))],
+        );
+        let payload = json!({
+            "profileName": "Test profile",
+            "level": "custom",
+            "collections": ["crowdsecurity/sshd"],
+            "blocklist": [{"value": "198.51.100.1"}]
+        });
+        let result = apply_profile(payload, &helper, Arc::new(NoopProgress), &host_facts()).await;
+        assert!(result.is_ok());
+        let calls = helper.calls.lock().map_or_else(
+            |_| Vec::new(),
+            |calls| calls.iter().map(operation_kind).collect::<Vec<_>>(),
+        );
+        let add = calls
+            .iter()
+            .position(|kind| *kind == OperationKind::DecisionAdd);
+        let delete = calls
+            .iter()
+            .position(|kind| *kind == OperationKind::DecisionDelete);
+        assert!(add.is_some() && delete.is_some() && add < delete);
+        assert_eq!(
+            result
+                .ok()
+                .and_then(|value| value.get("profileName").cloned()),
+            Some(json!("Test profile"))
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_write_and_validation_failures_restore_artifacts() {
+        for (kind, message) in [
+            (OperationKind::Write, "CrowdSec artifact write failed"),
+            (OperationKind::Validate, "CrowdSec policy validation failed"),
+        ] {
+            let helper = FakeHelper::new();
+            helper.script(kind, vec![Ok(command(1, "", "broken"))]);
+            let result = apply_profile(
+                json!({"level":"custom"}),
+                &helper,
+                Arc::new(NoopProgress),
+                &host_facts(),
+            )
+            .await;
+            let error = result
+                .err()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            assert!(error.contains(message));
+            let calls = helper.calls.lock().map_or_else(
+                |_| Vec::new(),
+                |calls| calls.iter().map(operation_kind).collect::<Vec<_>>(),
+            );
+            assert!(calls.contains(&OperationKind::Write));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_hub_collection_reload_failures_restore() {
+        for kind in [
+            OperationKind::Hub,
+            OperationKind::Collection,
+            OperationKind::Reload,
+        ] {
+            let helper = FakeHelper::new();
+            helper.script(kind, vec![Ok(command(1, "", "broken"))]);
+            let payload = json!({"level":"custom", "collections":["crowdsecurity/sshd"]});
+            let result =
+                apply_profile(payload, &helper, Arc::new(NoopProgress), &host_facts()).await;
+            assert!(result.is_err());
+            let calls = helper.calls.lock().map_or_else(
+                |_| Vec::new(),
+                |calls| calls.iter().map(operation_kind).collect::<Vec<_>>(),
+            );
+            assert!(calls.contains(&OperationKind::Write));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_restore_failure_reports_both_messages_and_no_result_fails() {
+        let helper = FakeHelper::new();
+        helper.script(
+            OperationKind::Validate,
+            vec![Ok(command(1, "", "validation"))],
+        );
+        helper.script(
+            OperationKind::Write,
+            (0..5)
+                .map(|_| Ok(command(0, "", "")))
+                .chain(std::iter::once(Ok(command(1, "", "restore"))))
+                .collect(),
+        );
+        let result = apply_profile(
+            json!({"level":"custom"}),
+            &helper,
+            Arc::new(NoopProgress),
+            &host_facts(),
+        )
+        .await;
+        let error = result
+            .err()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("CrowdSec policy validation failed"));
+        assert!(error.contains("rollback failed"));
+
+        let helper = FakeHelper::new();
+        helper.script(
+            OperationKind::Validate,
+            vec![Ok(agent_rust_helper::Response {
+                result: None,
+                error: None,
+            })],
+        );
+        let result = apply_profile(
+            json!({"level":"custom"}),
+            &helper,
+            Arc::new(NoopProgress),
+            &host_facts(),
+        )
+        .await;
+        assert!(result
+            .err()
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+            .contains("returned no result"));
+    }
+
+    #[tokio::test]
+    async fn blocklist_partial_failure_keeps_successful_add_like_deno() {
+        let helper = FakeHelper::new();
+        helper.script(
+            OperationKind::DecisionsList,
+            vec![Ok(command(
+                0,
+                r#"[{"origin":"cscli","scenario":"mnscloud-list","id":7,"value":"198.51.100.3"}]"#,
+                "",
+            ))],
+        );
+        helper.script(
+            OperationKind::DecisionAdd,
+            vec![Ok(command(0, "", "")), Ok(command(1, "", "add failed"))],
+        );
+        let result = apply_profile(
+            json!({"level":"custom", "blocklist":[{"value":"198.51.100.1"},{"value":"198.51.100.2"}]}),
+            &helper,
+            Arc::new(NoopProgress),
+            &host_facts(),
+        )
+        .await;
+        assert!(result.is_err());
+        let calls = helper.calls.lock().map_or_else(
+            |_| Vec::new(),
+            |calls| calls.iter().map(operation_kind).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|kind| **kind == OperationKind::DecisionAdd)
+                .count(),
+            2
+        );
+        assert!(!calls.contains(&OperationKind::DecisionDelete));
+    }
+
+    #[tokio::test]
+    async fn apply_failure_diagnostics_are_redacted_and_bounded() {
+        let helper = FakeHelper::new();
+        helper.script(
+            OperationKind::Validate,
+            vec![Ok(command(1, "", "validation failed"))],
+        );
+        helper.script(
+            OperationKind::Journal,
+            vec![
+                Ok(command(0, &format!("API_KEY: {}", "x".repeat(3_000)), "")),
+                Ok(command(0, "password=journal-secret", "")),
+            ],
+        );
+        let result = apply_profile(
+            json!({"level":"custom"}),
+            &helper,
+            Arc::new(NoopProgress),
+            &host_facts(),
+        )
+        .await;
+        let error = result
+            .err()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        assert!(!error.contains(&"x".repeat(3_000)));
+        assert!(!error.contains("journal-secret"));
+        assert!(error.len() < 5_000);
     }
 
     #[test]

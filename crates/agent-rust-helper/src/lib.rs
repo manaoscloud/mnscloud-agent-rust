@@ -4012,6 +4012,7 @@ fn valid_crowdsec_network(value: &str, cidr: bool) -> bool {
 }
 
 fn normalize_crowdsec_network(value: &str, cidr: bool) -> Option<String> {
+    let value = value.trim();
     if value.is_empty()
         || value.len() > 64
         || !value
@@ -5761,6 +5762,7 @@ mod framing_tests {
             "/etc/crowdsec/acquis.d/mnscloud-other.yaml"
         ));
         assert!(valid_crowdsec_network("198.51.100.0/24", true));
+        assert!(valid_crowdsec_network("  198.51.100.0/24  ", true));
         assert!(!valid_crowdsec_network("198.51.100.0/40", true));
         assert!(valid_crowdsec_duration("4h"));
         assert!(!valid_crowdsec_duration("0h"));
