@@ -125,6 +125,18 @@ impl ProtocolClient {
         )
         .await
     }
+    pub async fn network_device_material(
+        &self,
+        job_uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post(
+            &format!("/agent/cyber-security/network-devices/{job_uuid}/material"),
+            &serde_json::json!({}),
+            Some(identity),
+        )
+        .await
+    }
     pub async fn progress(
         &self,
         body: &ProgressRequest,
