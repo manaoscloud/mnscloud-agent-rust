@@ -137,6 +137,74 @@ impl ProtocolClient {
         )
         .await
     }
+    pub async fn database_principal_material(
+        &self,
+        job_uuid: &str,
+        lease_uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post(
+            &format!("/agent/database-principals/{job_uuid}/material"),
+            &serde_json::json!({"leaseUUID": lease_uuid}),
+            Some(identity),
+        )
+        .await
+    }
+    pub async fn database_principal_result(
+        &self,
+        job_uuid: &str,
+        lease_uuid: &str,
+        result: &serde_json::Value,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let mut body = serde_json::json!({"leaseUUID": lease_uuid});
+        if let (Some(target), Some(source)) = (body.as_object_mut(), result.as_object()) {
+            if let Some(error) = source.get("errorCode") {
+                target.insert("errorCode".into(), error.clone());
+            }
+        }
+        self.post(
+            &format!("/agent/database-principals/{job_uuid}/result"),
+            &body,
+            Some(identity),
+        )
+        .await
+    }
+    pub async fn authentication_database_material(
+        &self,
+        job_uuid: &str,
+        lease_uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post(
+            &format!("/authentication/runtime/database-operations/{job_uuid}/material"),
+            &serde_json::json!({"leaseUUID": lease_uuid}),
+            Some(identity),
+        )
+        .await
+    }
+    pub async fn authentication_database_result(
+        &self,
+        job_uuid: &str,
+        lease_uuid: &str,
+        result: &serde_json::Value,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let mut body = serde_json::json!({"leaseUUID": lease_uuid});
+        if let (Some(target), Some(source)) = (body.as_object_mut(), result.as_object()) {
+            for key in ["caPem", "errorCode"] {
+                if let Some(value) = source.get(key) {
+                    target.insert(key.into(), value.clone());
+                }
+            }
+        }
+        self.post(
+            &format!("/authentication/runtime/database-operations/{job_uuid}/result"),
+            &body,
+            Some(identity),
+        )
+        .await
+    }
     pub async fn progress(
         &self,
         body: &ProgressRequest,

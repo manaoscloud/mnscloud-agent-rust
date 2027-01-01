@@ -71,3 +71,18 @@ deviation prevents result files from leaking credentials.
 Database maintenance progress: the root helper optimizes all selected tables in one typed operation,
 so the Agent reports the start and a periodic heartbeat instead of Deno's per-table "Rebuilding"
 progress; the completion still lists every table with its own status, duration and reclaimed bytes.
+
+## Database principals (R5.4b)
+
+`database.principal` carries a lease UUID and one of `create`, `deliver`, or `revoke`. The Agent
+fetches material from `/agent/database-principals/{job}/material`; the helper validates the UUIDs,
+profile and bounded database fields, then uses the fixed DB release
+`scripts/database-principal.py` for create/revoke or the fixed module adapter for delivery. The
+adapter receives a minimal JSON document on stdin. Passwords are never argv, environment, logs,
+progress, errors, or results. Only the documented fixed adapter error codes cross the API boundary.
+
+`mnscloud.database.authentication.principal.v1` follows the same lease-bound material flow at
+`/authentication/runtime/database-operations/{job}/material`, runs the fixed authentication
+adapter, and returns only `caPem` on success or the host-mismatch/generic fixed error code. A
+successful principal result is retried up to twelve times so an already-applied account is never
+retired because result delivery failed.
