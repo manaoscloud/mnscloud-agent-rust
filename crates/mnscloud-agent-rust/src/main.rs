@@ -548,8 +548,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         agent_rust_helper::DEFAULT_SOCKET,
         Duration::from_secs(1800),
     )));
-    if cfg!(target_os = "linux") && !config.shadow_mode && patch::linux_package_manager().is_some()
-    {
+    if cfg!(target_os = "linux") && !config.shadow_mode {
         registry.register(Arc::new(patch::CyberSecurityHandler::new(
             agent_rust_helper::DEFAULT_SOCKET,
             inventory_refresh_tx,
@@ -561,6 +560,14 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         registry.register(Arc::new(patch::CapabilityDeclaration {
             id: "cyber.security.patch.reboot",
             capability: patch::REBOOT_CAPABILITY,
+        }));
+        registry.register(Arc::new(patch::CapabilityDeclaration {
+            id: "security.nftables.manage",
+            capability: agent_rust_handlers_cyber::cyber::NFTABLES_CAPABILITY,
+        }));
+        registry.register(Arc::new(patch::CapabilityDeclaration {
+            id: "security.crowdsec.manage",
+            capability: agent_rust_handlers_cyber::cyber::CROWDSEC_CAPABILITY,
         }));
     }
     if cfg!(target_os = "linux") && !config.shadow_mode {

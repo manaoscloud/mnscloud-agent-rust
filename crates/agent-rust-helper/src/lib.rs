@@ -24,7 +24,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tar::Archive;
 use thiserror::Error;
@@ -128,6 +128,35 @@ pub enum Operation {
         action: CyberSecurityAntivirusAction,
         backend: String,
     },
+    CyberSecurityNftListRuleset,
+    CyberSecurityCrowdSecQuery {
+        query: CrowdSecQuery,
+    },
+    CyberSecurityPackageInstallFixed {
+        family: RepoFamily,
+        package_set: FixedPackageSet,
+    },
+    CyberSecurityRepoKeyInstallPinned {
+        family: RepoFamily,
+    },
+    CyberSecurityPackageMetadataRefresh {
+        family: RepoFamily,
+    },
+    CyberSecurityConfigureLocalApi,
+    CyberSecurityConfigureBouncer {
+        mode: BouncerMode,
+    },
+    CyberSecurityCrowdSecHubUpdate,
+    CyberSecuritySystemdRestartValidate {
+        unit: String,
+    },
+    CyberSecuritySystemdEnableStart {
+        unit: String,
+    },
+    CyberSecurityCrowdSecValidate,
+    CyberSecurityCrowdSecInstallCollection {
+        collection: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +186,38 @@ pub enum CyberSecurityAntivirusAction {
     QuickScan,
     FullScan,
     Install,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CrowdSecQuery {
+    ServiceState,
+    BouncerState,
+    Alerts,
+    Decisions,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoFamily {
+    Debian,
+    Rhel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FixedPackageSet {
+    DebianBase,
+    RhelBase,
+    DebianSecurity,
+    RhelSecurity,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BouncerMode {
+    Nftables,
+    Iptables,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,6 +337,7 @@ pub enum ResultValue {
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
     CyberSecurityAntivirus(CommandStep),
+    CyberSecurityQuery(CommandStep),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -448,6 +510,11 @@ fn bounded_response(response: &Response) -> Response {
                 }
             }
             ResultValue::CyberSecurityAntivirus(step) => {
+                truncate_json_string(&mut step.label);
+                truncate_json_string(&mut step.stdout);
+                truncate_json_string(&mut step.stderr);
+            }
+            ResultValue::CyberSecurityQuery(step) => {
                 truncate_json_string(&mut step.label);
                 truncate_json_string(&mut step.stdout);
                 truncate_json_string(&mut step.stderr);
@@ -722,6 +789,16 @@ async fn execute(
         } => Some(service_lock.clone()),
         Operation::DnsProductUpdate { .. } => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
+        Operation::CyberSecurityPackageInstallFixed { .. }
+        | Operation::CyberSecurityRepoKeyInstallPinned { .. }
+        | Operation::CyberSecurityPackageMetadataRefresh { .. }
+        | Operation::CyberSecurityConfigureLocalApi
+        | Operation::CyberSecurityConfigureBouncer { .. }
+        | Operation::CyberSecurityCrowdSecHubUpdate
+        | Operation::CyberSecuritySystemdEnableStart { .. }
+        | Operation::CyberSecuritySystemdRestartValidate { .. }
+        | Operation::CyberSecurityCrowdSecValidate
+        | Operation::CyberSecurityCrowdSecInstallCollection { .. } => Some(package_lock.clone()),
         _ => None,
     };
     let guard = if let Some(lock) = operation_lock {
@@ -861,6 +938,90 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::CyberSecurityNftListRuleset => {
+                match cyber_security_nft_list(&config, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecQuery { query } => {
+                match cyber_security_crowdsec_query(&config, query, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityPackageInstallFixed {
+                family,
+                package_set,
+            } => {
+                match cyber_security_package_install_fixed(
+                    &config,
+                    &family,
+                    package_set,
+                    operation_deadline,
+                ) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityRepoKeyInstallPinned { family } => {
+                match cyber_security_repo_key_install_pinned(&config, &family, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityPackageMetadataRefresh { family } => {
+                match cyber_security_package_metadata_refresh(&config, family, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityConfigureLocalApi => {
+                match cyber_security_configure_local_api() {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityConfigureBouncer { mode } => {
+                match cyber_security_configure_bouncer(&config, mode, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecHubUpdate => {
+                match cyber_security_crowdsec_hub_update(&config, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecuritySystemdEnableStart { unit } => {
+                match cyber_security_systemd_enable_start(&config, &unit, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecuritySystemdRestartValidate { unit } => {
+                match cyber_security_systemd_restart_validate(&config, &unit, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecValidate => {
+                match cyber_security_crowdsec_validate(&config, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecInstallCollection { collection } => {
+                match cyber_security_crowdsec_install_collection(
+                    &config,
+                    &collection,
+                    operation_deadline,
+                ) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
         }
     })
     .await
@@ -887,6 +1048,20 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
         default.max(Duration::from_secs(120))
     } else if matches!(operation, Operation::CyberSecurityAntivirus { .. }) {
         default.max(Duration::from_secs(9_600))
+    } else if matches!(
+        operation,
+        Operation::CyberSecurityPackageInstallFixed { .. }
+            | Operation::CyberSecurityRepoKeyInstallPinned { .. }
+            | Operation::CyberSecurityPackageMetadataRefresh { .. }
+            | Operation::CyberSecurityConfigureLocalApi
+            | Operation::CyberSecurityConfigureBouncer { .. }
+            | Operation::CyberSecurityCrowdSecHubUpdate
+            | Operation::CyberSecuritySystemdEnableStart { .. }
+            | Operation::CyberSecuritySystemdRestartValidate { .. }
+            | Operation::CyberSecurityCrowdSecValidate
+            | Operation::CyberSecurityCrowdSecInstallCollection { .. }
+    ) {
+        default.max(Duration::from_secs(1_800))
     } else {
         default
     }
@@ -2534,6 +2709,918 @@ fn cyber_security_antivirus(
     })
 }
 
+fn cyber_security_nft_list(
+    config: &HelperConfig,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let program = fixed_executable_path("nft")
+        .ok_or((ErrorCode::NotFound, "nft executable not found".into()))?;
+    let output = run_bounded_until(config, &program, &["list", "ruleset"], deadline, true)?;
+    Ok(CommandStep {
+        label: "nft list ruleset".into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn cyber_security_crowdsec_query(
+    config: &HelperConfig,
+    query: CrowdSecQuery,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let (program, args, label): (PathBuf, Vec<String>, &str) = match query {
+        CrowdSecQuery::ServiceState => (
+            config.systemctl_path.clone(),
+            vec!["is-active".into(), "crowdsec".into()],
+            "crowdsec service state",
+        ),
+        CrowdSecQuery::BouncerState => (
+            config.systemctl_path.clone(),
+            vec!["is-active".into(), "crowdsec-firewall-bouncer".into()],
+            "bouncer service state",
+        ),
+        CrowdSecQuery::Alerts => (
+            fixed_executable_path("cscli")
+                .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?,
+            vec!["alerts".into(), "list".into(), "-o".into(), "json".into()],
+            "crowdsec alerts",
+        ),
+        CrowdSecQuery::Decisions => (
+            fixed_executable_path("cscli")
+                .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?,
+            vec![
+                "decisions".into(),
+                "list".into(),
+                "-o".into(),
+                "json".into(),
+            ],
+            "crowdsec decisions",
+        ),
+    };
+    // Keep the owned executable alive while the command runs; only fixed paths are accepted.
+    let path = program.as_path();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_bounded_until(config, path, &refs, deadline, true)?;
+    Ok(CommandStep {
+        label: label.into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn cyber_security_package_install_fixed(
+    config: &HelperConfig,
+    family: &RepoFamily,
+    package_set: FixedPackageSet,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let packages = fixed_package_names(*family, package_set).ok_or((
+        ErrorCode::InvalidRequest,
+        "package set does not match repository family".into(),
+    ))?;
+    let (program, mut args) = if *family == RepoFamily::Debian {
+        (
+            config.apt_get_path.clone(),
+            vec![
+                "install".into(),
+                "-y".into(),
+                "--no-install-recommends".into(),
+            ],
+        )
+    } else {
+        (
+            if valid_configured_executable(&config.dnf_path) {
+                config.dnf_path.clone()
+            } else {
+                config.yum_path.clone()
+            },
+            vec!["install".into(), "-y".into()],
+        )
+    };
+    args.extend(packages.iter().map(|package| (*package).into()));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_bounded_until(config, &program, &refs, deadline, true)?;
+    Ok(CommandStep {
+        label: "Install CrowdSec packages".into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn fixed_package_names(
+    family: RepoFamily,
+    package_set: FixedPackageSet,
+) -> Option<&'static [&'static str]> {
+    match (family, package_set) {
+        (RepoFamily::Debian, FixedPackageSet::DebianBase) => {
+            Some(&["ca-certificates", "curl", "gnupg", "jq", "nftables"])
+        }
+        (RepoFamily::Rhel, FixedPackageSet::RhelBase) => Some(&[
+            "ca-certificates",
+            "curl",
+            "gnupg2",
+            "jq",
+            "nftables",
+            "dnf-plugins-core",
+        ]),
+        (RepoFamily::Debian, FixedPackageSet::DebianSecurity) => {
+            Some(&["crowdsec", "crowdsec-firewall-bouncer-nftables", "nftables"])
+        }
+        (RepoFamily::Rhel, FixedPackageSet::RhelSecurity) => {
+            Some(&["crowdsec", "crowdsec-firewall-bouncer-iptables", "nftables"])
+        }
+        _ => None,
+    }
+}
+
+const CROWDSEC_REPOSITORY_BASE: &str = "https://packagecloud.io/crowdsec/crowdsec";
+const CROWDSEC_KEY_FINGERPRINTS: [&str; 3] = [
+    "6A89E3C2303A901A889971D3376ED5326E93CD0C",
+    "79B8CC3F94472AC862A8AD8DB06F1981145CE2F2",
+    "9082D8CACBBEB0DAB218BAB04C3D386C3CDF0DB4",
+];
+const CROWDSEC_DEBIAN_REPOSITORY: &str =
+    "deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] https://packagecloud.io/crowdsec/crowdsec/any/ any main\n";
+const CROWDSEC_RHEL_REPOSITORY: &str =
+    "[crowdsec_crowdsec]\nname=crowdsec_crowdsec\nbaseurl=https://packagecloud.io/crowdsec/crowdsec/rpm_any/rpm_any/$basearch\nrepo_gpgcheck=1\ngpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-C822EDD6B39954A1 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-FED78314A2468CCF\nsslverify=1\nmetadata_expire=300\n";
+
+fn repository_content_matches(expected: &str, actual: &str) -> bool {
+    expected == actual
+}
+
+fn command_diagnostic(output: &std::process::Output, secret: Option<&str>) -> String {
+    // Redact before truncating so a cut never leaves part of the secret.
+    let stdout = redact_diagnostic(&String::from_utf8_lossy(&output.stdout), secret);
+    let stderr = redact_diagnostic(&String::from_utf8_lossy(&output.stderr), secret);
+    format!(
+        "stdout: {}; stderr: {}",
+        truncate_output(stdout.as_bytes()),
+        truncate_output(stderr.as_bytes())
+    )
+}
+
+fn redact_diagnostic(value: &str, secret: Option<&str>) -> String {
+    secret
+        .filter(|candidate| !candidate.is_empty())
+        .map_or_else(
+            || value.to_string(),
+            |candidate| value.replace(candidate, "[REDACTED]"),
+        )
+}
+
+fn downloaded_key_fingerprint(
+    config: &HelperConfig,
+    gpg: &Path,
+    key: &Path,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    let output = run_bounded_until(
+        config,
+        gpg,
+        &[
+            "--batch".to_string(),
+            "--show-keys".to_string(),
+            "--with-colons".to_string(),
+            key.to_string_lossy().into_owned(),
+        ],
+        deadline,
+        false,
+    )?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!(
+                "gpg --show-keys failed: {}",
+                command_diagnostic(&output, None)
+            ),
+        ));
+    }
+    let fingerprint = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.split(':').nth(9).filter(|value| !value.is_empty()))
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if !is_pinned_crowdsec_fingerprint(&fingerprint) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "Unexpected CrowdSec repository key fingerprint".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_pinned_crowdsec_fingerprint(fingerprint: &str) -> bool {
+    CROWDSEC_KEY_FINGERPRINTS.contains(&fingerprint)
+}
+
+fn download_pinned_key(
+    config: &HelperConfig,
+    curl: &Path,
+    gpg: &Path,
+    url: &str,
+    destination: &Path,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    let output = run_bounded_until(
+        config,
+        curl,
+        &[
+            "--fail".to_string(),
+            "--silent".to_string(),
+            "--show-error".to_string(),
+            "--proto".to_string(),
+            "=https".to_string(),
+            "--tlsv1.2".to_string(),
+            "--max-filesize".to_string(),
+            "262144".to_string(),
+            "--max-time".to_string(),
+            "30".to_string(),
+            url.to_string(),
+            "--output".to_string(),
+            destination.to_string_lossy().into_owned(),
+        ],
+        deadline,
+        false,
+    )?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            format!(
+                "CrowdSec signing key download failed: {}",
+                command_diagnostic(&output, None)
+            ),
+        ));
+    }
+    downloaded_key_fingerprint(config, gpg, destination, deadline)
+}
+
+fn install_pinned_repository(
+    config: &HelperConfig,
+    family: &RepoFamily,
+    curl: &Path,
+    gpg: &Path,
+    temp: &Path,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    let release = fs::read_to_string(&config.os_release_path).unwrap_or_default();
+    let id = release
+        .lines()
+        .find_map(|line| line.strip_prefix("ID="))
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let version = release
+        .lines()
+        .find_map(|line| line.strip_prefix("VERSION_ID="))
+        .unwrap_or("")
+        .trim_matches('"');
+    let valid = match family {
+        RepoFamily::Debian => matches!(
+            (id.as_str(), version),
+            ("debian", "12" | "13") | ("ubuntu", "22.04" | "24.04")
+        ),
+        RepoFamily::Rhel => matches!(
+            (id.as_str(), version),
+            ("rhel" | "rocky" | "almalinux", "9" | "10")
+        ),
+    };
+    if !valid {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "unsupported distribution for repository setup".into(),
+        ));
+    }
+    let repo_key = temp.join("repository.asc");
+    download_pinned_key(
+        config,
+        curl,
+        gpg,
+        "https://packagecloud.io/crowdsec/crowdsec/gpgkey",
+        &repo_key,
+        deadline,
+    )?;
+    match family {
+        RepoFamily::Debian => {
+            let dir = Path::new("/etc/apt/keyrings");
+            fs::create_dir_all(dir).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            fs::create_dir_all("/etc/apt/sources.list.d")
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let target = dir.join("crowdsec_crowdsec-archive-keyring.gpg");
+            let output = run_bounded_until(
+                config,
+                gpg,
+                &[
+                    "--batch".to_string(),
+                    "--yes".to_string(),
+                    "--dearmor".to_string(),
+                    "--output".to_string(),
+                    target.to_string_lossy().into_owned(),
+                    repo_key.to_string_lossy().into_owned(),
+                ],
+                deadline,
+                false,
+            )?;
+            if !output.status.success() {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "CrowdSec repository key conversion failed: {}",
+                        command_diagnostic(&output, None)
+                    ),
+                ));
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let repository_path = Path::new("/etc/apt/sources.list.d/crowdsec_crowdsec.list");
+            atomic_bytes(repository_path, CROWDSEC_DEBIAN_REPOSITORY.as_bytes())
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let written = fs::read_to_string(repository_path)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if !repository_content_matches(CROWDSEC_DEBIAN_REPOSITORY, &written) {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    "CrowdSec Debian repository file validation failed".into(),
+                ));
+            }
+            fs::set_permissions(
+                "/etc/apt/sources.list.d/crowdsec_crowdsec.list",
+                fs::Permissions::from_mode(0o644),
+            )
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        }
+        RepoFamily::Rhel => {
+            let dir = Path::new("/etc/pki/rpm-gpg");
+            fs::create_dir_all(dir).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            fs::create_dir_all("/etc/yum.repos.d")
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            for (id, name) in [
+                ("C822EDD6B39954A1", "RPM-GPG-KEY-crowdsec-C822EDD6B39954A1"),
+                ("FED78314A2468CCF", "RPM-GPG-KEY-crowdsec-FED78314A2468CCF"),
+            ] {
+                let source = temp.join(format!("{id}.asc"));
+                let url =
+                    format!("{CROWDSEC_REPOSITORY_BASE}/gpgkey/crowdsec-crowdsec-{id}.pub.gpg");
+                download_pinned_key(config, curl, gpg, &url, &source, deadline)?;
+                let target = dir.join(name);
+                fs::copy(&source, &target)
+                    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+                    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            }
+            let repo = CROWDSEC_RHEL_REPOSITORY.as_bytes();
+            let repository_key = Path::new("/etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository");
+            fs::copy(&repo_key, repository_key)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            fs::set_permissions(repository_key, fs::Permissions::from_mode(0o644))
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let repository_path = Path::new("/etc/yum.repos.d/crowdsec_crowdsec.repo");
+            atomic_bytes(repository_path, repo)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let written = fs::read_to_string(repository_path)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if !repository_content_matches(CROWDSEC_RHEL_REPOSITORY, &written) {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    "CrowdSec RHEL repository file validation failed".into(),
+                ));
+            }
+            fs::set_permissions(
+                "/etc/yum.repos.d/crowdsec_crowdsec.repo",
+                fs::Permissions::from_mode(0o644),
+            )
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn cyber_security_package_metadata_refresh(
+    config: &HelperConfig,
+    family: RepoFamily,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let (program, args): (&Path, &[&str]) = match family {
+        RepoFamily::Debian => (
+            &config.apt_get_path,
+            &["-o", "Acquire::ForceIPv4=true", "update", "-y"],
+        ),
+        RepoFamily::Rhel => (
+            if valid_configured_executable(&config.dnf_path) {
+                &config.dnf_path
+            } else {
+                &config.yum_path
+            },
+            &["-y", "makecache"],
+        ),
+    };
+    let output = run_bounded_until(config, program, args, deadline, true)?;
+    Ok(command_step("Refresh package metadata", output))
+}
+
+fn command_step(label: &str, output: std::process::Output) -> CommandStep {
+    CommandStep {
+        label: label.into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    }
+}
+
+fn cyber_security_configure_local_api() -> Result<CommandStep, (ErrorCode, String)> {
+    let path = Path::new("/etc/crowdsec/config.yaml");
+    if !path.is_file() {
+        return Ok(CommandStep {
+            label: "Configure CrowdSec local API".into(),
+            code: 0,
+            stdout: "CrowdSec configuration file not found; package defaults will be used.".into(),
+            stderr: String::new(),
+        });
+    }
+    let content =
+        fs::read_to_string(path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let updated = replace_yaml_value(
+        &content,
+        "listen_uri",
+        "127.0.0.1:8080",
+        "api:\n  server:\n    listen_uri: 127.0.0.1:8080",
+    );
+    atomic_bytes(path, updated.as_bytes())
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let credentials = Path::new("/etc/crowdsec/local_api_credentials.yaml");
+    if credentials.is_file() {
+        let text = fs::read_to_string(credentials)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let changed = replace_yaml_value(
+            &text,
+            "url",
+            "http://127.0.0.1:8080",
+            "url: http://127.0.0.1:8080",
+        );
+        atomic_bytes(credentials, changed.as_bytes())
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    }
+    Ok(CommandStep {
+        label: "Configure CrowdSec local API".into(),
+        code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
+fn replace_yaml_value(content: &str, key: &str, value: &str, suffix: &str) -> String {
+    let mut found = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        if line.trim_start().starts_with(&format!("{key}:")) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            lines.push(format!("{indent}{key}: {value}"));
+            found = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        lines.push(suffix.to_string());
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+fn cyber_security_configure_bouncer(
+    config: &HelperConfig,
+    mode: BouncerMode,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let path = Path::new("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml");
+    if !path.is_file() {
+        return Ok(CommandStep {
+            label: "Configure CrowdSec firewall bouncer".into(),
+            code: 0,
+            stdout: "Bouncer configuration file not found; package defaults will be used.".into(),
+            stderr: String::new(),
+        });
+    }
+    let cscli = fixed_executable_path("cscli")
+        .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?;
+    let host = fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "host".into());
+    let safe_host: String = host
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let host_suffix = if safe_host.is_empty() {
+        "host"
+    } else {
+        &safe_host
+    };
+    let stale_name = format!("mnscloud-firewall-bouncer-{host_suffix}-$(date +%s)");
+    let content =
+        fs::read_to_string(path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut key = content
+        .lines()
+        .find_map(|line| line.strip_prefix("api_key:").map(str::trim))
+        .map(|value| value.trim_matches(['\'', '"']))
+        .filter(|value| !value.is_empty() && *value != "<API_KEY>" && *value != "${API_KEY}")
+        .map(str::to_string);
+    let accepted = key
+        .as_deref()
+        .is_some_and(|value| bouncer_api_key_accepted(config, value, deadline));
+    let list = run_bounded_until(config, &cscli, &["bouncers", "list"], deadline, false)?;
+    let stale_exists = String::from_utf8_lossy(&list.stdout).contains(&stale_name);
+    if !accepted || stale_exists {
+        if stale_exists {
+            let deleted = run_bounded_until(
+                config,
+                &cscli,
+                &["bouncers", "delete", &stale_name],
+                deadline,
+                false,
+            )?;
+            if !deleted.status.success() {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "Unable to remove stale CrowdSec bouncer: {}",
+                        command_diagnostic(&deleted, key.as_deref())
+                    ),
+                ));
+            }
+        }
+        let name = format!(
+            "mnscloud-firewall-bouncer-{host_suffix}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs())
+        );
+        let key_output = run_bounded_until(
+            config,
+            &cscli,
+            &["bouncers", "add", &name, "-o", "raw"],
+            deadline,
+            false,
+        )?;
+        let returned_key = String::from_utf8_lossy(&key_output.stdout)
+            .trim()
+            .to_string();
+        if !key_output.status.success() || returned_key.is_empty() {
+            return Err((
+                ErrorCode::OperationFailed,
+                format!(
+                    "Unable to create CrowdSec bouncer API key: {}",
+                    command_diagnostic(&key_output, Some(&returned_key))
+                ),
+            ));
+        }
+        key = Some(returned_key);
+    }
+    let Some(key) = key else {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Unable to create CrowdSec bouncer API key".into(),
+        ));
+    };
+    let mode_value = match mode {
+        BouncerMode::Nftables => "nftables",
+        BouncerMode::Iptables => "iptables",
+    };
+    let mut updated = replace_yaml_value(
+        &content,
+        "api_url",
+        "http://127.0.0.1:8080",
+        "api_url: http://127.0.0.1:8080",
+    );
+    let key_suffix = format!("api_key: {key}");
+    updated = replace_yaml_value(&updated, "api_key", &key, &key_suffix);
+    updated = replace_yaml_value(&updated, "mode", mode_value, "mode: nftables");
+    atomic_bytes(path, updated.as_bytes())
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    Ok(CommandStep {
+        label: "Configure CrowdSec firewall bouncer".into(),
+        code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
+fn bouncer_api_key_accepted(config: &HelperConfig, key: &str, deadline: Instant) -> bool {
+    let header = config
+        .root_state_dir
+        .join(format!("bouncer-header-{}", uuid::Uuid::new_v4()));
+    let accepted = fs::write(&header, format!("X-Api-Key: {key}\n")).is_ok()
+        && fixed_executable_path("curl").is_some_and(|curl| {
+            let args = vec![
+                "--silent".into(),
+                "--show-error".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                "--write-out".into(),
+                "%{http_code}".into(),
+                "--max-time".into(),
+                "10".into(),
+                "--header".into(),
+                format!("@{}", header.display()),
+                "http://127.0.0.1:8080/v1/decisions?ip=127.0.0.1".into(),
+            ];
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_bounded_until(config, &curl, &refs, deadline, false)
+                .ok()
+                .filter(|output| output.status.success())
+                .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "200")
+        });
+    let _ = fs::remove_file(header);
+    accepted
+}
+
+fn cyber_security_crowdsec_hub_update(
+    config: &HelperConfig,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let program = fixed_executable_path("cscli")
+        .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?;
+    let output = run_bounded_until(config, &program, &["hub", "update"], deadline, false)?;
+    Ok(command_step("Update CrowdSec Hub", output))
+}
+
+fn cyber_security_repo_key_install_pinned(
+    config: &HelperConfig,
+    family: &RepoFamily,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let curl = fixed_executable_path("curl")
+        .ok_or((ErrorCode::NotFound, "curl executable not found".into()))?;
+    let gpg = fixed_executable_path("gpg")
+        .ok_or((ErrorCode::NotFound, "gpg executable not found".into()))?;
+    let temp = config
+        .root_state_dir
+        .join(format!("cyber-key-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let result = install_pinned_repository(config, family, &curl, &gpg, &temp, deadline);
+    let _ = fs::remove_dir_all(&temp);
+    result?;
+    Ok(CommandStep {
+        label: "Add CrowdSec package repository".into(),
+        code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
+fn cyber_security_systemd_enable_start(
+    config: &HelperConfig,
+    unit: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    validate_unit(unit)?;
+    let output = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["enable", "--now", unit],
+        deadline,
+        true,
+    )?;
+    if unit == "crowdsec.service" && output.status.success() {
+        let ready = crowdsec_local_api_ready(config, deadline);
+        if !ready.0 {
+            return Ok(CommandStep {
+                label: format!("Enable {unit}"),
+                code: 1,
+                stdout: ready.1,
+                stderr: "CrowdSec local API did not become ready".into(),
+            });
+        }
+    }
+    Ok(CommandStep {
+        label: format!("Enable {unit}"),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn crowdsec_local_api_ready(config: &HelperConfig, deadline: Instant) -> (bool, String) {
+    let Some(ss) = fixed_executable_path("ss") else {
+        return (false, "ss executable not found".into());
+    };
+    let mut last = String::new();
+    for _ in 0..30 {
+        let attempt_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+        if let Ok(output) = run_bounded_until(config, &ss, &["-lntp"], attempt_deadline, false) {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("127.0.0.1:8080") || text.contains("[::1]:8080") {
+                return (true, truncate_output(&output.stdout));
+            }
+            last = command_diagnostic(&output, None);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    (false, last)
+}
+
+fn cyber_security_systemd_restart_validate(
+    config: &HelperConfig,
+    unit: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    validate_unit(unit)?;
+    let reset = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["reset-failed", unit],
+        deadline,
+        false,
+    )?;
+    if !reset.status.success() && unit != "crowdsec.service" {
+        return Ok(command_step(format!("Restart {unit}").as_str(), reset));
+    }
+    let restart = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["restart", unit],
+        deadline,
+        false,
+    )?;
+    if !restart.status.success() {
+        return Ok(command_step(format!("Restart {unit}").as_str(), restart));
+    }
+    let active = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["is-active", unit],
+        deadline,
+        false,
+    )?;
+    Ok(command_step(format!("Restart {unit}").as_str(), active))
+}
+
+fn cyber_security_crowdsec_validate(
+    config: &HelperConfig,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let program = fixed_executable_path("crowdsec")
+        .ok_or((ErrorCode::NotFound, "crowdsec executable not found".into()))?;
+    let output = run_bounded_until(config, &program, &["-t"], deadline, true)?;
+    Ok(CommandStep {
+        label: "Validate CrowdSec configuration".into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn cyber_security_crowdsec_install_collection(
+    config: &HelperConfig,
+    collection: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !valid_crowdsec_item_name(collection) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec collection name".into(),
+        ));
+    }
+    let program = fixed_executable_path("cscli")
+        .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut code = 0;
+    let mut run = |args: &[&str]| -> Result<Option<serde_json::Value>, (ErrorCode, String)> {
+        let output = run_bounded_until(config, &program, args, deadline, true)?;
+        code = output.status.code().map_or(-1, |value| value);
+        append_bounded_output(&mut stdout, &output.stdout);
+        append_bounded_output(&mut stderr, &output.stderr);
+        if !output.status.success() {
+            return Ok(None);
+        }
+        if args.len() >= 5 && args[1] == "inspect" && args[4] == "json" {
+            let parsed = serde_json::from_slice(&output.stdout).ok();
+            if parsed.is_none() {
+                code = 1;
+            }
+            return Ok(parsed);
+        }
+        Ok(Some(serde_json::Value::Null))
+    };
+
+    if run(&["hub", "update"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    if run(&["collections", "install", collection, "--force"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    let inspect = match run(&["collections", "inspect", collection, "-o", "json"])? {
+        Some(value) => value,
+        None => return Ok(collection_step(collection, code, stdout, stderr)),
+    };
+    for (field, command) in [
+        ("collections", "collections"),
+        ("parsers", "parsers"),
+        ("scenarios", "scenarios"),
+        ("postoverflows", "postoverflows"),
+    ] {
+        let Some(items) = inspect.get(field).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut names: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+        if names.len() > MAX_CROWDSEC_DEPENDENCIES {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("too many CrowdSec {command} dependencies"),
+            ));
+        }
+        names.dedup();
+        for item in names {
+            if !valid_crowdsec_item_name(item) {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    format!("invalid CrowdSec {command} item name"),
+                ));
+            }
+            let item_inspect = match run(&[command, "inspect", item, "-o", "json"])? {
+                Some(value) => value,
+                None => return Ok(collection_step(collection, code, stdout, stderr)),
+            };
+            let installed = item_inspect
+                .get("installed")
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|value| value);
+            let tainted = item_inspect
+                .get("tainted")
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|value| value);
+            if (!installed || tainted) && run(&[command, "install", item, "--force"])?.is_none() {
+                return Ok(collection_step(collection, code, stdout, stderr));
+            }
+        }
+    }
+    if run(&["collections", "install", collection, "--force"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    let final_inspect = match run(&["collections", "inspect", collection, "-o", "json"])? {
+        Some(value) => value,
+        None => return Ok(collection_step(collection, code, stdout, stderr)),
+    };
+    if final_inspect
+        .get("installed")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || final_inspect
+            .get("tainted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        code = 1;
+    }
+    Ok(CommandStep {
+        label: format!("Install CrowdSec collection {collection}"),
+        code,
+        stdout,
+        stderr,
+    })
+}
+
+/// Upper bound of dependencies per hub item type inspected after a collection install.
+const MAX_CROWDSEC_DEPENDENCIES: usize = 64;
+
+fn valid_crowdsec_item_name(value: &str) -> bool {
+    // A leading '-' would be read by cscli as an option, not an item name.
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._/:-".contains(character))
+}
+
+fn append_bounded_output(target: &mut String, bytes: &[u8]) {
+    target.push_str(&truncate_output(bytes));
+    if target.len() > MAX_OUTPUT_BYTES {
+        let boundary = target
+            .char_indices()
+            .take_while(|(index, _)| *index <= MAX_OUTPUT_BYTES)
+            .last()
+            .map_or(0, |(index, _)| index);
+        target.truncate(boundary);
+    }
+}
+
+fn collection_step(collection: &str, code: i32, stdout: String, stderr: String) -> CommandStep {
+    CommandStep {
+        label: format!("Install CrowdSec collection {collection}"),
+        code,
+        stdout,
+        stderr,
+    }
+}
+
 fn updater_restart_failure(
     update_succeeded: bool,
     restart_succeeded: bool,
@@ -3346,6 +4433,32 @@ mod tests {
     }
 
     #[test]
+    fn cyber_package_sets_are_closed_and_family_specific() {
+        assert_eq!(
+            fixed_package_names(RepoFamily::Debian, FixedPackageSet::DebianBase),
+            Some(&["ca-certificates", "curl", "gnupg", "jq", "nftables"][..])
+        );
+        assert_eq!(
+            fixed_package_names(RepoFamily::Rhel, FixedPackageSet::RhelSecurity),
+            Some(&["crowdsec", "crowdsec-firewall-bouncer-iptables", "nftables"][..])
+        );
+        assert_eq!(
+            fixed_package_names(RepoFamily::Debian, FixedPackageSet::RhelBase),
+            None
+        );
+    }
+
+    #[test]
+    fn every_downloaded_crowdsec_key_requires_a_pinned_fingerprint() {
+        assert!(is_pinned_crowdsec_fingerprint(
+            "6A89E3C2303A901A889971D3376ED5326E93CD0C"
+        ));
+        assert!(!is_pinned_crowdsec_fingerprint(
+            "0000000000000000000000000000000000000000"
+        ));
+    }
+
+    #[test]
     fn command_output_is_bounded() {
         let output = truncate_output(&vec![b'x'; MAX_OUTPUT_BYTES + 37]);
         assert_eq!(output.len(), MAX_OUTPUT_BYTES);
@@ -3885,6 +4998,7 @@ mod tests {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn request_limit_is_enforced_before_decode() {
@@ -3898,6 +5012,25 @@ mod framing_tests {
     #[test]
     fn response_limit_is_one_mib() {
         assert_eq!(MAX_RESPONSE_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn bouncer_diagnostics_redact_the_generated_key() {
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1),
+            stdout: b"new-secret-key\n".to_vec(),
+            stderr: b"new-secret-key rejected\n".to_vec(),
+        };
+        let diagnostic = command_diagnostic(&output, Some("new-secret-key"));
+        assert!(!diagnostic.contains("new-secret-key"));
+        assert!(diagnostic.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn repository_constants_are_the_written_files() {
+        assert!(CROWDSEC_DEBIAN_REPOSITORY.ends_with(" any main\n"));
+        assert!(CROWDSEC_RHEL_REPOSITORY.ends_with("metadata_expire=300\n"));
+        assert!(CROWDSEC_RHEL_REPOSITORY.contains("repo_gpgcheck=1\n"));
     }
 
     #[test]
@@ -3996,5 +5129,13 @@ mod framing_tests {
         assert!(error.1.contains("updater service could not be restarted"));
         assert!(updater_restart_failure(false, false).is_none());
         assert!(updater_restart_failure(true, true).is_none());
+    }
+    #[test]
+    fn crowdsec_item_names_reject_option_like_values() {
+        assert!(valid_crowdsec_item_name("crowdsecurity/sshd-logs"));
+        assert!(!valid_crowdsec_item_name("-o"));
+        assert!(!valid_crowdsec_item_name("--force"));
+        assert!(!valid_crowdsec_item_name(""));
+        assert!(!valid_crowdsec_item_name(&"a".repeat(129)));
     }
 }
