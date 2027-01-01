@@ -6963,7 +6963,10 @@ mod framing_tests {
         assert!(open_verified_directory(&dir.path().join("linked")).is_err());
         std::fs::set_permissions(&safe, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
-        nix::unistd::chown(&safe, Some(Uid::from_raw(1)), None).unwrap();
+        if nix::unistd::geteuid().is_root() {
+            nix::unistd::chown(&safe, Some(Uid::from_raw(1)), None).unwrap();
+        }
+        // Unprivileged runs already own `safe` as a non-root user, which must be refused too.
         assert!(open_verified_directory(&safe).is_err());
     }
 

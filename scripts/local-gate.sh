@@ -72,6 +72,15 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 printf 'GATE STEP OK: clippy\n'
 cargo test --locked --workspace
 printf 'GATE STEP OK: tests\n'
+# Mirror the CI step "Tests as an unprivileged user": root-only assumptions must fail here first.
+id tester >/dev/null 2>&1 || useradd --create-home tester
+chmod -R a+rwX /usr/local/cargo /usr/local/rustup
+rm -rf /home/tester/work && mkdir -p /home/tester/work
+tar -C /work --exclude=./target -cf - . | tar -C /home/tester/work -xf -
+chown -R tester /home/tester/work
+su tester -c "cd /home/tester/work && PATH=/usr/local/cargo/bin:\$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup cargo test --locked --workspace"
+rm -rf /home/tester/work
+printf 'GATE STEP OK: tests-unprivileged\n'
 if [[ "$CARGO_DENY_SHA256" == REPLACE_ME ]]; then
   echo "FAIL: set CARGO_DENY_SHA256 in scripts/local-gate.sh before running the gate" >&2
   exit 1
