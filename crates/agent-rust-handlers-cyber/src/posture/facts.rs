@@ -217,16 +217,15 @@ mod tests {
     #[test]
     fn firewall_requires_a_sufficient_input_policy() {
         assert!(!nft_input_sufficient(
-            "table inet filter { chain output { type filter hook output priority 0; } }"
+            "chain input { type filter hook input priority 0; }"
         ));
         assert!(nft_input_sufficient(
-            "chain input { type filter hook input priority 0; policy drop; }"
+            "table inet filter {\n  chain input {\n    type filter hook input priority filter; policy drop;\n  }\n}"
         ));
-        assert!(!iptables_input_sufficient(
-            "-A INPUT -p tcp --dport 22 -j ACCEPT\n"
-        ));
+        assert!(!iptables_input_sufficient("-P INPUT ACCEPT\n"));
         assert!(iptables_input_sufficient(
-            "-P INPUT ACCEPT\n-A INPUT -p tcp --dport 22 -j ACCEPT\n"
+            "-P INPUT ACCEPT\n-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
         ));
+        assert!(iptables_input_sufficient("-P INPUT DROP\n"));
     }
 }

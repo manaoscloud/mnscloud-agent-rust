@@ -113,9 +113,16 @@ pub async fn collect_state(
     state: &ClamState,
 ) -> (AntivirusState, Vec<Threat>) {
     let installed = installed();
-    let service_running = u8::from(facts.active_units.contains("clamav-freshclam"));
+    let service_running = u8::from(
+        installed
+            && (facts.active_units.contains("clamav-freshclam")
+                || process_running("freshclam").await),
+    );
     let realtime = u8::from(
-        facts.active_units.contains("clamav-clamonacc") || facts.active_units.contains("clamonacc"),
+        installed
+            && (facts.active_units.contains("clamav-clamonacc")
+                || facts.active_units.contains("clamonacc")
+                || process_running("clamonacc").await),
     );
     let version = version_output().await;
     let (engine_version, signature_version) = parse_clam_version(&version);
@@ -143,7 +150,11 @@ pub async fn collect_state(
         signature_updated_at: parse_signature_updated_at(&version),
         quick_scan_at: state.quick_scan_at.clone(),
         full_scan_at: state.full_scan_at.clone(),
-        installable: u8::from(memory_ok(false)),
+        installable: u8::from(
+            !installed
+                && memory_ok(false)
+                && super::super::patch::linux_package_manager().is_some(),
+        ),
         note: (!installed).then_some("ClamAV is not installed".into()),
     };
     (state_value, super::state::restore_threats(state))
@@ -157,7 +168,7 @@ fn parse_signature_updated_at(text: &str) -> Option<String> {
     // ClamAV emits an English `ctime` date. Keep the strict format and UTC conversion
     // equivalent to Date.toISOString for the supported output.
     let parts: Vec<&str> = date.split_whitespace().collect();
-    if parts.len() != 6 {
+    if parts.len() != 5 {
         return None;
     }
     let month = [
@@ -180,6 +191,15 @@ fn parse_signature_updated_at(text: &str) -> Option<String> {
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
         time[0], time[1], time[2]
     ))
+}
+
+async fn process_running(name: &str) -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-x", name])
+        .output()
+        .await
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 async fn version_output() -> String {
@@ -402,6 +422,10 @@ mod tests {
         assert_eq!(
             parse_clam_version("ClamAV 1.0.7/27450/Sat Nov  9 08:21:26 2026\n"),
             (Some("1.0.7".into()), Some("27450".into()))
+        );
+        assert_eq!(
+            parse_signature_updated_at("ClamAV 1.0.7/27500/Tue Dec 30 09:31:22 2025\n"),
+            Some("2025-12-30T09:31:22.000Z".into())
         );
         assert_eq!(
             parse_clam_version("ClamAV 1.0.7"),

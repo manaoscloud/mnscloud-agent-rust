@@ -2457,7 +2457,31 @@ fn cyber_security_antivirus(
             return Err((ErrorCode::OperationFailed, "apt-get update failed".into()));
         }
     }
-    let output = run_bounded_until(config, &program, &args, deadline, true)?;
+    let output = if action == CyberSecurityAntivirusAction::Update {
+        let service_active = active_unit(config, "clamav-freshclam");
+        if service_active {
+            let _ = run_bounded_until(
+                config,
+                &config.systemctl_path,
+                &["stop", "clamav-freshclam"],
+                deadline,
+                false,
+            );
+        }
+        let freshclam = run_bounded_until(config, &program, &args, deadline, true);
+        if service_active {
+            let _ = run_bounded_until(
+                config,
+                &config.systemctl_path,
+                &["start", "clamav-freshclam"],
+                deadline,
+                false,
+            );
+        }
+        freshclam?
+    } else {
+        run_bounded_until(config, &program, &args, deadline, true)?
+    };
     if matches!(action, CyberSecurityAntivirusAction::Install)
         && backend != "dpkg"
         && output.status.success()
@@ -2477,8 +2501,12 @@ fn cyber_security_antivirus(
             });
         }
     }
-    if matches!(action, CyberSecurityAntivirusAction::Install) && output.status.success() {
-        let systemctl = validated_configured_path(&config.systemctl_path)?;
+    if matches!(action, CyberSecurityAntivirusAction::Install)
+        && backend != "apk"
+        && output.status.success()
+        && valid_configured_executable(&config.systemctl_path)
+    {
+        let systemctl = config.systemctl_path.clone();
         let _ = run_bounded_until(
             config,
             &systemctl,
