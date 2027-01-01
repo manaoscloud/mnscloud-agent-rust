@@ -500,7 +500,9 @@ pub fn localize_key(protocol: AuthProtocol, password: &str, engine_id: &[u8]) ->
     let password_bytes = password.as_bytes();
     match protocol {
         AuthProtocol::Sha => {
-            let mut hasher = Sha1::new();
+            // SHA-1 is mandated by SNMPv3 USM usmHMAC96SHA key localization (RFC 3414
+            // A.2.2) for device interoperability; it is not used as a general hash.
+            let mut hasher = Sha1::new(); // nosemgrep
             for offset in (0..1_048_576usize).step_by(64) {
                 for (index, byte) in block.iter_mut().enumerate() {
                     *byte = password_bytes[(offset + index) % password_bytes.len()];
@@ -508,7 +510,7 @@ pub fn localize_key(protocol: AuthProtocol, password: &str, engine_id: &[u8]) ->
                 hasher.update(*block);
             }
             let ku = Zeroizing::new(hasher.finalize().to_vec());
-            let mut h = Sha1::new();
+            let mut h = Sha1::new(); // nosemgrep
             h.update(&*ku);
             h.update(engine_id);
             h.update(&*ku);
