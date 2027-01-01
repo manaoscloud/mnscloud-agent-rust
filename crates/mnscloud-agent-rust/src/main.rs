@@ -13,7 +13,7 @@ use agent_rust_handlers_base::{
     LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
-use agent_rust_handlers_cyber::{inventory, patch, posture};
+use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -549,6 +549,10 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         Duration::from_secs(1800),
     )));
     if cfg!(target_os = "linux") && !config.shadow_mode {
+        registry.register(Arc::new(network_device::NetworkDeviceHandler::new(
+            client.clone(),
+            identity.clone(),
+        )));
         registry.register(Arc::new(patch::CyberSecurityHandler::new(
             agent_rust_helper::DEFAULT_SOCKET,
             inventory_refresh_tx,
@@ -1161,7 +1165,15 @@ async fn run_job(
     job: agent_rust_core::LeasedJob,
     inventory_tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let Some(handler) = registry.find(&job.job_type) else {
+    let handler_id = job
+        .action
+        .as_deref()
+        .or(job.command.as_deref())
+        .unwrap_or(&job.job_type);
+    let Some(handler) = registry
+        .find(handler_id)
+        .or_else(|| registry.find(&job.job_type))
+    else {
         client
             .fail(
                 &FailRequest {
@@ -1325,6 +1337,11 @@ async fn run_job(
                                 && matches!(&error, HandlerError::InvalidRequest(_))
                             {
                                 "CYBER_PATCH_INVALID_REQUEST"
+                            } else if cyber_failure
+                                && job.action.as_deref().or(job.command.as_deref())
+                                    == Some(network_device::NETWORK_DEVICE_COMMAND)
+                            {
+                                network_device::NETWORK_DEVICE_FAILURE
                             } else if cyber_failure {
                                 "CYBER_COMMAND_FAILED"
                             } else {

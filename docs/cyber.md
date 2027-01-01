@@ -28,6 +28,27 @@ capability entirely and never collects or uploads inventory.
 
 ## Security posture and ClamAV
 
+## Network device collection
+
+The Linux Agent advertises `cyber.security.network-device.v1` on Linux when it is not in shadow
+mode. The leased command is `cyber.security.network-device.collect`; its lease payload is `{}`.
+For each job the Agent fetches the one-time material from the platform and performs a fixed,
+read-only SNMP GET of the system group and the supported vendor version/model objects. It never
+walks the device and never sends SNMP SET. Results contain `networkDevice`, `deviceUUID`, the four
+system fields, normalized `vendor`, `model`, `version`, `uptimeSeconds`, and `durationMs`.
+
+SNMP v2c and SNMP v3 USM are supported. v3 accepts SHA or SHA-256 authentication and AES-128
+privacy (or no privacy), with RFC 3414 localized keys and the RFC 3826 AES-CFB salt/IV. Requests
+use IPv4 or IPv6 UDP, a three-second timeout, and two attempts. This collector is unprivileged;
+it does not use the root helper and does not require a privileged source port.
+
+The address must be a unicast IP address and the port must be 1–65535. Community strings,
+usernames, passwords, localized keys, and privacy salts are held only in memory. Secret values are
+zeroized where owned by the collector, redacted from `Debug`, excluded from results, and never
+written to logs or files. Material validation errors and SNMP failures are returned with
+`CYBER_NETWORK_DEVICE_FAILED`; non-collector material-fetch failures are prefixed with
+`Network device collection failed:` and capped at 500 characters by the job runner.
+
 ## Cyber security status and installation
 
 ### Profile apply
