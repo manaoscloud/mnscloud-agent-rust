@@ -14,6 +14,12 @@ use agent_rust_handlers_base::{
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
 use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
+use agent_rust_handlers_runtime::database_principal::{
+    self, AuthenticationHelperRequest, DatabasePrincipalStep, PrincipalHelperRequest,
+    AUTHENTICATION_DATABASE_CAPABILITY, AUTHENTICATION_DATABASE_JOB_TYPE,
+    DATABASE_PRINCIPAL_CAPABILITY, DATABASE_PRINCIPAL_JOB_TYPE,
+    MODULE_DATABASE_CREDENTIAL_CAPABILITY,
+};
 use agent_rust_handlers_runtime::{
     collect_openvault_status, parse_runtime_reconcile_job, parse_schema_reconcile_job,
     product_spec, select_maintenance_tables, RuntimeProduct, DATABASE_SCHEMA_RECONCILE_CAPABILITY,
@@ -115,6 +121,189 @@ struct DatabaseSchemaHandler {
 }
 struct DatabaseMaintenanceHandler {
     helper: agent_rust_core::helper_client::HelperClient,
+}
+
+struct DatabasePrincipalHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    client: ProtocolClient,
+    identity: StoredIdentity,
+    capability: &'static str,
+}
+
+struct AuthenticationDatabaseHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    client: ProtocolClient,
+    identity: StoredIdentity,
+}
+
+fn database_principal_capability(db_ready: bool, module_ready: bool) -> Option<&'static str> {
+    if db_ready {
+        Some(DATABASE_PRINCIPAL_CAPABILITY)
+    } else if module_ready {
+        Some(MODULE_DATABASE_CREDENTIAL_CAPABILITY)
+    } else {
+        None
+    }
+}
+
+async fn report_principal_result(
+    client: &ProtocolClient,
+    identity: &StoredIdentity,
+    job: &HandlerJob,
+    lease: &str,
+    result: Value,
+    retry_success: bool,
+) {
+    for _ in 0..if retry_success { 12 } else { 1 } {
+        if client
+            .database_principal_result(&job.job_uuid, lease, &result, identity)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for DatabasePrincipalHandler {
+    fn id(&self) -> &'static str {
+        DATABASE_PRINCIPAL_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        self.capability
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        _progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let client = self.client.clone();
+        let identity = self.identity.clone();
+        Box::pin(async move {
+            let (lease, step) =
+                match database_principal::parse_principal_job(&job.job_uuid, &job.payload) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(serde_json::json!({"__reported":true})),
+                };
+            let generic = if step == DatabasePrincipalStep::Deliver {
+                "MODULE_DATABASE_CREDENTIAL_FAILED"
+            } else {
+                "DATABASE_PRINCIPAL_PROVISION_FAILED"
+            };
+            let material = client
+                .database_principal_material(&job.job_uuid, &lease, &identity)
+                .await
+                .ok()
+                .and_then(|v| v.get("data").cloned());
+            let result = if let Some(material) = material {
+                if material.get("step").and_then(Value::as_str) != Some(step.as_str())
+                    || database_principal::validate_material(&material, step).is_err()
+                {
+                    serde_json::json!({"errorCode":generic})
+                } else {
+                    let response = helper
+                        .call_with_timeout(
+                            agent_rust_helper::Operation::DatabasePrincipal {
+                                request: PrincipalHelperRequest {
+                                    job_uuid: job.job_uuid.clone(),
+                                    step,
+                                    material,
+                                },
+                            },
+                            Duration::from_secs(905),
+                        )
+                        .await;
+                    match response {
+                        Ok(response) => match response.result {
+                            Some(agent_rust_helper::ResultValue::DatabasePrincipal(value)) => value,
+                            _ => serde_json::json!({"errorCode":generic}),
+                        },
+                        Err(_) => serde_json::json!({"errorCode":generic}),
+                    }
+                }
+            } else {
+                serde_json::json!({"errorCode":generic})
+            };
+            let retry_success = result.get("errorCode").is_none();
+            report_principal_result(&client, &identity, &job, &lease, result, retry_success).await;
+            Ok(serde_json::json!({"__reported":true}))
+        })
+    }
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for AuthenticationDatabaseHandler {
+    fn id(&self) -> &'static str {
+        AUTHENTICATION_DATABASE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        AUTHENTICATION_DATABASE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        _progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let client = self.client.clone();
+        let identity = self.identity.clone();
+        Box::pin(async move {
+            let lease = job
+                .payload
+                .get("leaseUUID")
+                .and_then(Value::as_str)
+                .filter(|v| database_principal::valid_uuid(v))
+                .unwrap_or_default()
+                .to_owned();
+            if !database_principal::valid_uuid(&job.job_uuid) || lease.is_empty() {
+                return Ok(serde_json::json!({"__reported":true}));
+            }
+            let material = client
+                .authentication_database_material(&job.job_uuid, &lease, &identity)
+                .await
+                .ok()
+                .and_then(|v| v.get("data").cloned());
+            let result = if let Some(material) = material {
+                if database_principal::validate_authentication_material(&material).is_err() {
+                    serde_json::json!({"errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"})
+                } else {
+                    match helper
+                        .call_with_timeout(
+                            agent_rust_helper::Operation::AuthenticationDatabasePrincipal {
+                                request: AuthenticationHelperRequest {
+                                    job_uuid: job.job_uuid.clone(),
+                                    material,
+                                },
+                            },
+                            Duration::from_secs(185),
+                        )
+                        .await
+                    {
+                        Ok(response) => match response.result {
+                            Some(
+                                agent_rust_helper::ResultValue::AuthenticationDatabasePrincipal(
+                                    value,
+                                ),
+                            ) => value,
+                            _ => serde_json::json!({
+                                "errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"
+                            }),
+                        },
+                        Err(_) => serde_json::json!({
+                            "errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"
+                        }),
+                    }
+                }
+            } else {
+                serde_json::json!({"errorCode":"AUTHENTICATION_DATABASE_PROVISION_FAILED"})
+            };
+            let _ = client
+                .authentication_database_result(&job.job_uuid, &lease, &result, &identity)
+                .await;
+            Ok(serde_json::json!({"__reported":true}))
+        })
+    }
 }
 
 impl agent_rust_handlers_base::CapabilityHandler for DatabaseSchemaHandler {
@@ -1066,6 +1255,54 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                     agent_rust_helper::DEFAULT_SOCKET,
                     Duration::from_secs(6 * 3_600 + 300),
                 ),
+            }));
+        }
+        let db_ready = verified_capability_file(
+            std::path::Path::new("/opt/mnscloud/mnscloud-db/scripts/reconcile-database-schema.py"),
+            true,
+        ) && verified_capability_file(
+            std::path::Path::new("/etc/mnscloud/db.env"),
+            false,
+        );
+        let module_ready = std::process::Command::new("/usr/bin/python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && agent_rust_handlers_runtime::database_principal::MODULE_ADAPTERS
+                .iter()
+                .any(|(_, repo, adapter, env)| {
+                    verified_capability_file(&std::path::Path::new(repo).join(adapter), false)
+                        && verified_capability_file(std::path::Path::new(env), false)
+                });
+        if db_ready || module_ready {
+            registry.register(Arc::new(DatabasePrincipalHandler {
+                helper: agent_rust_core::helper_client::HelperClient::new(
+                    agent_rust_helper::DEFAULT_SOCKET,
+                    Duration::from_secs(905),
+                ),
+                client: client.clone(),
+                identity: identity.clone(),
+                capability: database_principal_capability(db_ready, module_ready)
+                    .expect("handler registration requires a ready database capability"),
+            }));
+        }
+        if module_ready {
+            registry.register(Arc::new(patch::CapabilityDeclaration {
+                id: MODULE_DATABASE_CREDENTIAL_CAPABILITY,
+                capability: MODULE_DATABASE_CREDENTIAL_CAPABILITY,
+            }));
+        }
+        if db_ready {
+            registry.register(Arc::new(AuthenticationDatabaseHandler {
+                helper: agent_rust_core::helper_client::HelperClient::new(
+                    agent_rust_helper::DEFAULT_SOCKET,
+                    Duration::from_secs(185),
+                ),
+                client: client.clone(),
+                identity: identity.clone(),
             }));
         }
     }
@@ -2045,6 +2282,12 @@ async fn run_job(
     }
     match outcome {
         Ok(value) => {
+            if (job.job_type == DATABASE_PRINCIPAL_JOB_TYPE
+                || job.job_type == AUTHENTICATION_DATABASE_JOB_TYPE)
+                && value.get("__reported").and_then(Value::as_bool) == Some(true)
+            {
+                return Ok(stopping);
+            }
             let reboot_scheduled = job.job_type == "cyber.security"
                 && value.get("rebootScheduled").and_then(Value::as_bool) == Some(true);
             if job.job_type == "linux.package.install" {
@@ -2419,6 +2662,19 @@ mod tests {
         assert!(!registry.capabilities().iter().any(|capability| capability
             .starts_with("mnscloud.")
             && capability.ends_with(".update")));
+    }
+
+    #[test]
+    fn database_capabilities_are_independent() {
+        assert_eq!(
+            database_principal_capability(true, false),
+            Some(DATABASE_PRINCIPAL_CAPABILITY)
+        );
+        assert_eq!(
+            database_principal_capability(false, true),
+            Some(MODULE_DATABASE_CREDENTIAL_CAPABILITY)
+        );
+        assert_eq!(database_principal_capability(false, false), None);
     }
 
     #[test]

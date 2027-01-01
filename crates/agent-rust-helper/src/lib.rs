@@ -1,5 +1,8 @@
 //! Typed privileged root helper for the unprivileged agent.
 
+use agent_rust_handlers_runtime::database_principal::{
+    AuthenticationHelperRequest, PrincipalHelperRequest,
+};
 use agent_rust_handlers_runtime::{
     alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
     ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
@@ -22,13 +25,14 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Cursor,
     io::{self, Read, Seek, Write},
-    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
@@ -56,6 +60,7 @@ pub const DATABASE_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(6 * 3_600
 const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+pub const MAX_ADAPTER_INPUT_BYTES: usize = 64 * 1024;
 pub const FILESYSTEM_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const FILESYSTEM_TRANSFER_CHUNK_BYTES: u64 = 64 * 1024;
 const RUNTIME_RECONCILE_TIMEOUT: Duration = Duration::from_secs(900);
@@ -174,6 +179,12 @@ pub enum Operation {
     },
     TableMaintenance {
         request: TableMaintenanceRequest,
+    },
+    DatabasePrincipal {
+        request: PrincipalHelperRequest,
+    },
+    AuthenticationDatabasePrincipal {
+        request: AuthenticationHelperRequest,
     },
     LogsRefresh,
     CyberSecurity {
@@ -424,6 +435,8 @@ pub enum ResultValue {
     DiskCheck(agent_rust_handlers_runtime::DiskCheck),
     Housekeeping(Option<agent_rust_handlers_runtime::HousekeepingReport>),
     RuntimeReconcile(serde_json::Value),
+    DatabasePrincipal(serde_json::Value),
+    AuthenticationDatabasePrincipal(serde_json::Value),
     LogsRefresh(bool),
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
@@ -609,6 +622,8 @@ fn bounded_response(response: &Response) -> Response {
                 }
             }
             ResultValue::RuntimeReconcile(_) => {}
+            ResultValue::DatabasePrincipal(_) | ResultValue::AuthenticationDatabasePrincipal(_) => {
+            }
             ResultValue::LogsRefresh(_) => {}
             ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
@@ -908,6 +923,8 @@ async fn execute(
         | Operation::SchemaReleasePrepare { .. }
         | Operation::SchemaReconcile { .. }
         | Operation::TableMaintenance { .. }
+        | Operation::DatabasePrincipal { .. }
+        | Operation::AuthenticationDatabasePrincipal { .. }
         | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
@@ -1131,6 +1148,18 @@ async fn execute(
                     Err((code, message)) => Response::error(code, message),
                 }
             }
+            Operation::DatabasePrincipal { request } => {
+                match database_principal(&config, &request, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::DatabasePrincipal(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::AuthenticationDatabasePrincipal { request } => {
+                match authentication_database_principal(&config, &request, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::AuthenticationDatabasePrincipal(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
             Operation::LogsRefresh => match logs_refresh(&config, operation_deadline) {
                 Ok(v) => Response::ok(ResultValue::LogsRefresh(v)),
                 Err((c, m)) => Response::error(c, m),
@@ -1336,6 +1365,8 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::RuntimeReconcile { .. }
             | Operation::SchemaReleasePrepare { .. }
             | Operation::SchemaReconcile { .. }
+            | Operation::DatabasePrincipal { .. }
+            | Operation::AuthenticationDatabasePrincipal { .. }
     ) {
         DNS_UPDATE_TIMEOUT.max(default)
     } else if matches!(operation, Operation::TableMaintenance { .. }) {
@@ -2657,10 +2688,9 @@ fn product_update(
         checkout_result?;
     }
     let (checkout, script) = open_verified_product_script(spec)?;
-    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
     if (product == RuntimeProduct::Webapps || alias_webapp(product).is_some())
         && request.app_artifact_sha256.is_some()
-        && !fs::read_to_string(&proc_path)
+        && !fs::read_to_string(spec.update_script)
             .map(|source| source.contains("--app-sha256"))
             .unwrap_or(false)
     {
@@ -2927,6 +2957,12 @@ fn prepare_reconcile_release(
     deadline: Instant,
     release_suffix: Option<&str>,
 ) -> Result<PathBuf, (ErrorCode, String)> {
+    if !agent_rust_handlers_runtime::database_principal::valid_release_tag(release_tag) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid database release tag".into(),
+        ));
+    }
     let repo = Path::new(product.repo);
     let _checkout = open_verified_directory(repo)?;
     canonical_origin_for_checkout(repo, &format!("{}.git", product.origin))?;
@@ -3063,6 +3099,26 @@ fn prepare_reconcile_release(
     let adapter = release_path.join(product.adapter);
     drop(open_reconcile_adapter(&adapter)?);
     Ok(release_path.to_owned())
+}
+
+fn verify_release_schema(release: &Path, expected_sha256: &str) -> Result<(), (ErrorCode, String)> {
+    verify_schema_digest(&release.join("sql/clouddb-schema.sql"), expected_sha256)
+}
+
+fn verify_schema_digest(schema: &Path, expected_sha256: &str) -> Result<(), (ErrorCode, String)> {
+    let bytes = read_verified_file(schema, 32 * 1024 * 1024).map_err(|_| {
+        (
+            ErrorCode::VerificationFailed,
+            "DB release schema is unavailable".into(),
+        )
+    })?;
+    if agent_rust_handlers_runtime::sha256_hex(&bytes) != expected_sha256.to_ascii_lowercase() {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "DB release schema digest mismatch.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reconcile_command_deadline(operation_deadline: Instant) -> Instant {
@@ -3426,6 +3482,212 @@ fn remove_verified_tree(directory: &OwnedFd, path: &Path) -> Result<(), ()> {
     Ok(())
 }
 
+fn adapter_result(
+    output: Result<std::process::Output, (ErrorCode, String)>,
+    generic: &'static str,
+) -> serde_json::Value {
+    let Ok(output) = output else {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    };
+    if output.stdout.len() > 70_000 || !output.status.success() {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    };
+    let Some(object) = value.as_object() else {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    };
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "ok" | "errorCode" | "caPem"))
+        || object.get("ok").and_then(Value::as_bool).is_none()
+        || object
+            .get("errorCode")
+            .is_some_and(|code| code.as_str().is_none_or(|value| value.len() > 128))
+    {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    }
+    let ok = object["ok"].as_bool().unwrap_or(false);
+    if (ok && object.contains_key("errorCode")) || (!ok && object.contains_key("caPem")) {
+        return serde_json::json!({"ok": false, "errorCode": generic});
+    }
+    let mut result = serde_json::Map::new();
+    result.insert("ok".into(), object["ok"].clone());
+    if let Some(code) = object.get("errorCode").and_then(Value::as_str) {
+        result.insert(
+            "errorCode".into(),
+            Value::String(code.chars().take(128).collect()),
+        );
+    }
+    if let Some(ca_pem) = object.get("caPem") {
+        let Some(ca_pem) = ca_pem.as_str() else {
+            return serde_json::json!({"ok": false, "errorCode": generic});
+        };
+        if ca_pem.len() > 70_000
+            || !ca_pem.starts_with("-----BEGIN CERTIFICATE-----")
+            || !ca_pem.trim_end().ends_with("-----END CERTIFICATE-----")
+        {
+            return serde_json::json!({"ok": false, "errorCode": generic});
+        }
+        result.insert("caPem".into(), Value::String(ca_pem.to_owned()));
+    }
+    Value::Object(result)
+}
+
+fn database_principal(
+    config: &HelperConfig,
+    request: &PrincipalHelperRequest,
+    deadline: Instant,
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    use agent_rust_handlers_runtime::database_principal::{
+        database_adapter_input, forwarded_error_code, module_adapter_input, validate_material,
+        DatabasePrincipalStep, MODULE_ADAPTERS,
+    };
+    if !agent_rust_handlers_runtime::database_principal::valid_uuid(&request.job_uuid) {
+        return Err((ErrorCode::InvalidRequest, "invalid job UUID".into()));
+    }
+    validate_material(&request.material, request.step)
+        .map_err(|message| (ErrorCode::InvalidRequest, message.into()))?;
+    if request.material.get("step").and_then(Value::as_str) != Some(request.step.as_str()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "principal material step changed".into(),
+        ));
+    }
+    let (script, input, timeout) = if request.step == DatabasePrincipalStep::Deliver {
+        let profile = request
+            .material
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some((_, repo, adapter, env)) = MODULE_ADAPTERS
+            .iter()
+            .find(|(name, _, _, _)| *name == profile)
+        else {
+            return Ok(
+                serde_json::json!({"ok":false,"errorCode":"MODULE_DATABASE_MODULE_UNAVAILABLE"}),
+            );
+        };
+        let path = Path::new(repo).join(adapter);
+        if open_verified_regular_file(&path).is_err()
+            || open_verified_regular_file(Path::new(env)).is_err()
+        {
+            return Ok(
+                serde_json::json!({"ok":false,"errorCode":"MODULE_DATABASE_MODULE_UNAVAILABLE"}),
+            );
+        }
+        (
+            path,
+            module_adapter_input(&request.material),
+            Duration::from_secs(900),
+        )
+    } else {
+        let tag = request
+            .material
+            .get("dbReleaseTag")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let digest = request
+            .material
+            .get("schemaSha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let product = agent_rust_handlers_runtime::RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-db",
+            origin: "https://github.com/manaoscloud/mnscloud-db",
+            adapter: "scripts/database-principal.py",
+            env_path: agent_rust_handlers_runtime::DATABASE_ENV_PATH,
+            resources: &[],
+        };
+        let release = prepare_reconcile_release(config, &product, tag, deadline, Some(digest))?;
+        verify_release_schema(&release, digest)?;
+        (
+            release.join("scripts/database-principal.py"),
+            database_adapter_input(&request.material, request.step),
+            Duration::from_secs(180),
+        )
+    };
+    let script_file = open_verified_regular_file(&script)?;
+    let bytes = serde_json::to_vec(&input)
+        .map_err(|error| (ErrorCode::InvalidRequest, error.to_string()))?;
+    let output = run_bounded_until_in_dir_with_stdin(
+        config,
+        Path::new("/usr/bin/python3"),
+        &[script.as_os_str()],
+        deadline.min(Instant::now() + timeout),
+        Some("/"),
+        &bytes,
+    );
+    let mut bytes = bytes;
+    bytes.fill(0);
+    drop(script_file);
+    let value = adapter_result(output, forwarded_error_code(request.step, None));
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code =
+            forwarded_error_code(request.step, value.get("errorCode").and_then(Value::as_str));
+        return Ok(serde_json::json!({"ok":false,"errorCode":code}));
+    }
+    Ok(serde_json::json!({"ok":true}))
+}
+
+fn authentication_database_principal(
+    config: &HelperConfig,
+    request: &AuthenticationHelperRequest,
+    deadline: Instant,
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let _job_uuid = uuid::Uuid::parse_str(&request.job_uuid)
+        .map_err(|_| (ErrorCode::InvalidRequest, "invalid job UUID".into()))?;
+    if !agent_rust_handlers_runtime::database_principal::valid_uuid(&request.job_uuid) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid authentication material".into(),
+        ));
+    }
+    agent_rust_handlers_runtime::database_principal::validate_authentication_material(
+        &request.material,
+    )
+    .map_err(|message| (ErrorCode::InvalidRequest, message.into()))?;
+    let tag = request.material["dbReleaseTag"]
+        .as_str()
+        .unwrap_or_default();
+    let digest = request.material["schemaSha256"]
+        .as_str()
+        .unwrap_or_default();
+    let product = agent_rust_handlers_runtime::RuntimeReconcileProduct {
+        repo: "/opt/mnscloud/mnscloud-db",
+        origin: "https://github.com/manaoscloud/mnscloud-db",
+        adapter: "scripts/authentication-principal.py",
+        env_path: agent_rust_handlers_runtime::DATABASE_ENV_PATH,
+        resources: &[],
+    };
+    let release = prepare_reconcile_release(config, &product, tag, deadline, Some(digest))?;
+    verify_release_schema(&release, digest)?;
+    let script = release.join("scripts/authentication-principal.py");
+    let script_file = open_verified_regular_file(&script)?;
+    let bytes = serde_json::to_vec(&request.material)
+        .map_err(|error| (ErrorCode::InvalidRequest, error.to_string()))?;
+    let output = run_bounded_until_in_dir_with_stdin(
+        config,
+        Path::new("/usr/bin/python3"),
+        &[script.as_os_str()],
+        deadline.min(Instant::now() + Duration::from_secs(180)),
+        Some("/"),
+        &bytes,
+    );
+    let mut bytes = bytes;
+    bytes.fill(0);
+    drop(script_file);
+    let value = adapter_result(output, "AUTHENTICATION_DATABASE_PROVISION_FAILED");
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(value)
+    } else {
+        Ok(
+            serde_json::json!({"ok":false,"errorCode":if value.get("errorCode").and_then(Value::as_str)==Some("AUTHENTICATION_DATABASE_HOST_MISMATCH") { "AUTHENTICATION_DATABASE_HOST_MISMATCH" } else { "AUTHENTICATION_DATABASE_PROVISION_FAILED" }}),
+        )
+    }
+}
+
 fn schema_reconcile(
     config: &HelperConfig,
     request: &SchemaReconcileRequest,
@@ -3467,38 +3729,22 @@ fn schema_reconcile(
             deadline,
             Some(&request.schema_sha256),
         )?;
-        let schema = release.join("sql/clouddb-schema.sql");
-        let bytes = read_verified_file(&schema, 32 * 1024 * 1024).map_err(|_| {
-            (
-                ErrorCode::VerificationFailed,
-                "DB release schema is unavailable".into(),
-            )
-        })?;
-        if bytes.len() > 32 * 1024 * 1024
-            || agent_rust_handlers_runtime::sha256_hex(&bytes) != request.schema_sha256
-        {
-            return Err((
-                ErrorCode::VerificationFailed,
-                "DB release schema digest mismatch.".into(),
-            ));
-        }
+        verify_release_schema(&release, &request.schema_sha256)?;
         release_directory = Some(release);
     } else {
         let checkout = open_verified_directory(Path::new("/opt/mnscloud/mnscloud-db"))?;
         drop(checkout);
         let schema = Path::new("/opt/mnscloud/mnscloud-db/sql/clouddb-schema.sql");
-        let bytes = read_verified_file(schema, 32 * 1024 * 1024).map_err(|_| {
+        verify_schema_digest(schema, &request.schema_sha256).map_err(|(_, message)| {
             (
                 ErrorCode::VerificationFailed,
-                "DB checkout schema is unavailable".into(),
+                if message == "DB release schema is unavailable" {
+                    "DB checkout schema is unavailable".into()
+                } else {
+                    message
+                },
             )
         })?;
-        if agent_rust_handlers_runtime::sha256_hex(&bytes) != request.schema_sha256 {
-            return Err((
-                ErrorCode::VerificationFailed,
-                "DB checkout schema digest mismatch.".into(),
-            ));
-        }
     }
     let base_directory = release_directory
         .as_deref()
@@ -7182,6 +7428,27 @@ fn run_bounded_until_in_dir(
         package_environment,
         current_dir,
         &[],
+        None,
+    )
+}
+
+fn run_bounded_until_in_dir_with_stdin(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    current_dir: Option<&str>,
+    input: &[u8],
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir_with_env_inner(
+        config,
+        program,
+        args,
+        deadline,
+        false,
+        current_dir,
+        &[],
+        Some(input),
     )
 }
 
@@ -7202,9 +7469,11 @@ fn run_bounded_until_in_dir_with_env(
         package_environment,
         current_dir,
         environment,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // internal runner shared by the typed wrappers above
 fn run_bounded_until_in_dir_with_env_inner(
     _config: &HelperConfig,
     program: &Path,
@@ -7213,7 +7482,14 @@ fn run_bounded_until_in_dir_with_env_inner(
     package_environment: bool,
     current_dir: Option<&str>,
     environment: &[(&str, &str)],
+    stdin: Option<&[u8]>,
 ) -> Result<std::process::Output, (ErrorCode, String)> {
+    if stdin.is_some_and(|input| input.len() > MAX_ADAPTER_INPUT_BYTES) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "adapter input exceeds the size limit".into(),
+        ));
+    }
     let mut command = Command::new(program);
     command
         .args(args)
@@ -7241,6 +7517,9 @@ fn run_bounded_until_in_dir_with_env_inner(
         .env("HOME", GIT_HOME)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
     command.process_group(0);
     // ETXTBSY ("Text file busy") is transient: another thread may have forked
     // while the executable was still open for writing (e.g. a package manager
@@ -7261,6 +7540,21 @@ fn run_bounded_until_in_dir_with_env_inner(
         }
     };
     let pid = child.id();
+    if let Some(input) = stdin {
+        let Some(mut writer) = child.stdin.take() else {
+            terminate_process_group(&mut child, pid);
+            return Err((
+                ErrorCode::OperationFailed,
+                "child stdin was not piped".into(),
+            ));
+        };
+        // Do not write synchronously: a child may fill stdout/stderr before it reads stdin.
+        // The main thread continues draining both output pipes and enforcing `deadline`.
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = writer.write_all(&input);
+        });
+    }
     let Some(stdout) = child.stdout.take() else {
         terminate_process_group(&mut child, pid);
         return Err((
@@ -7629,6 +7923,47 @@ mod tests {
         assert_eq!(output.stderr.len(), MAX_OUTPUT_BYTES);
         assert!(output.stdout.iter().all(|byte| *byte == b'x'));
         assert!(output.stderr.iter().all(|byte| *byte == b'y'));
+    }
+
+    #[test]
+    fn bounded_command_writes_stdin_while_draining_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("stdin-after-output.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\000' x\ncat >/dev/null\nprintf ok\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let input = vec![b'z'; 64 * 1024];
+        let output = run_bounded_until_in_dir_with_stdin(
+            &test_config(temp.path()),
+            Path::new("/bin/sh"),
+            &[script.as_os_str()],
+            Instant::now() + Duration::from_secs(5),
+            Some("/"),
+            &input,
+        )
+        .unwrap();
+        assert_eq!(output.stdout.last(), Some(&b'k'));
+    }
+
+    #[test]
+    fn adapter_result_rejects_untyped_or_unexpected_output() {
+        let status = Command::new("/bin/true").status().unwrap();
+        let output = Ok(std::process::Output {
+            status,
+            stdout: br#"{"ok":[]}"#.to_vec(),
+            stderr: Vec::new(),
+        });
+        assert_eq!(adapter_result(output, "GENERIC")["ok"], false);
+        let status = Command::new("/bin/true").status().unwrap();
+        let output = Ok(std::process::Output {
+            status,
+            stdout: br#"{"ok":true,"extra":1}"#.to_vec(),
+            stderr: Vec::new(),
+        });
+        assert_eq!(adapter_result(output, "GENERIC")["errorCode"], "GENERIC");
     }
 
     #[test]

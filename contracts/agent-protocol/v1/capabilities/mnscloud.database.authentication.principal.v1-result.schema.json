@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"caPem":{"type":"string","maxLength":70000},"errorCode":{"enum":["AUTHENTICATION_DATABASE_HOST_MISMATCH","AUTHENTICATION_DATABASE_PROVISION_FAILED"]}},"additionalProperties":false}
