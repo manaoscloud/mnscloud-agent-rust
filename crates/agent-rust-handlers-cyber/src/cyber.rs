@@ -5,7 +5,7 @@ use agent_rust_helper::{
     BouncerMode, CrowdSecQuery, FixedPackageSet, Operation, RepoFamily, ResultValue,
 };
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, sync::Arc, time::Duration};
+use std::{collections::HashSet, fs, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::process::Command;
 
 pub const STATUS_COMMAND: &str = "cyber.security.status";
@@ -15,6 +15,42 @@ pub const NFTABLES_CAPABILITY: &str = "security.nftables.manage";
 pub const CROWDSEC_CAPABILITY: &str = "security.crowdsec.manage";
 const UNSUPPORTED: &str = "Unsupported Linux distribution for automatic install: ";
 const CYBER_COMMAND_FAILED: &str = "CYBER_COMMAND_FAILED";
+
+/// Future returned by [`ApplyHelper`] calls.
+pub type ApplyHelperFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<agent_rust_helper::Response, String>> + Send + 'a>>;
+
+/// Helper calls used by profile apply and status, injectable in tests.
+pub trait ApplyHelper: Send + Sync {
+    fn call_with_timeout(&self, operation: Operation, timeout: Duration) -> ApplyHelperFuture<'_>;
+    fn call(&self, operation: Operation) -> ApplyHelperFuture<'_>;
+}
+
+impl ApplyHelper for HelperClient {
+    fn call_with_timeout(&self, operation: Operation, timeout: Duration) -> ApplyHelperFuture<'_> {
+        Box::pin(async move {
+            HelperClient::call_with_timeout(self, operation, timeout)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+    fn call(&self, operation: Operation) -> ApplyHelperFuture<'_> {
+        Box::pin(async move {
+            HelperClient::call(self, operation)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+impl<T: ApplyHelper + ?Sized> ApplyHelper for &T {
+    fn call_with_timeout(&self, operation: Operation, timeout: Duration) -> ApplyHelperFuture<'_> {
+        (**self).call_with_timeout(operation, timeout)
+    }
+    fn call(&self, operation: Operation) -> ApplyHelperFuture<'_> {
+        (**self).call(operation)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlanStep {
@@ -54,7 +90,7 @@ pub async fn execute(
     progress: Arc<dyn ProgressReporter>,
 ) -> Result<Value, HandlerError> {
     match action {
-        STATUS_COMMAND => status(helper).await,
+        STATUS_COMMAND => status(&helper).await,
         INSTALL_COMMAND => install(payload, helper, progress).await,
         PROFILE_APPLY_COMMAND => apply_profile(payload, helper, progress).await,
         _ => Err(HandlerError::Message(
@@ -63,9 +99,9 @@ pub async fn execute(
     }
 }
 
-async fn apply_profile(
+async fn apply_profile<H: ApplyHelper>(
     payload: Value,
-    helper: HelperClient,
+    helper: H,
     progress: Arc<dyn ProgressReporter>,
 ) -> Result<Value, HandlerError> {
     let timeout_ms = payload
@@ -173,8 +209,7 @@ async fn apply_profile(
     }
     let write_result = write_artifacts(&helper, &artifacts, timeout).await;
     if let Err(error) = write_result {
-        restore_artifacts(&helper, &backups, timeout).await;
-        return Err(error);
+        return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await);
     }
     let policy_artifacts = artifacts
         .iter()
@@ -186,42 +221,67 @@ async fn apply_profile(
     {
         Ok(response) => response,
         Err(error) => {
-            restore_artifacts(&helper, &backups, timeout).await;
-            return Err(HandlerError::Coded {
-                code: CYBER_COMMAND_FAILED.into(),
-                message: error.to_string(),
-            });
+            return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await);
         }
     };
     let mut steps = Vec::new();
     if let Some(ResultValue::CyberSecurityQuery(step)) = validation.result {
         steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
         if step.code != 0 {
-            restore_artifacts(&helper, &backups, timeout).await;
-            return Err(HandlerError::Coded {
-                code: CYBER_COMMAND_FAILED.into(),
-                message: "CrowdSec policy validation failed".into(),
-            });
+            return Err(rollback_failure(
+                &helper,
+                &backups,
+                timeout,
+                "CrowdSec policy validation failed",
+            )
+            .await);
         }
     } else {
-        restore_artifacts(&helper, &backups, timeout).await;
-        return Err(HandlerError::Coded {
-            code: CYBER_COMMAND_FAILED.into(),
-            message: "CrowdSec policy validation returned no result".into(),
-        });
+        return Err(rollback_failure(
+            &helper,
+            &backups,
+            timeout,
+            "CrowdSec policy validation returned no result",
+        )
+        .await);
     }
     let hub = helper
         .call_with_timeout(
             Operation::CyberSecurityCrowdSecHubUpdate,
             timeout.min(Duration::from_secs(75)),
         )
-        .await
-        .map_err(|error| HandlerError::Coded {
-            code: CYBER_COMMAND_FAILED.into(),
-            message: error.to_string(),
-        })?;
-    if let Some(ResultValue::CyberSecurityQuery(step)) = hub.result {
-        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+        .await;
+    let hub_step = match hub {
+        Ok(response) => match response.result {
+            Some(ResultValue::CyberSecurityQuery(step)) => step,
+            None => {
+                return Err(rollback_failure(
+                    &helper,
+                    &backups,
+                    timeout,
+                    "CrowdSec Hub update returned no result",
+                )
+                .await)
+            }
+            Some(_) => {
+                return Err(rollback_failure(
+                    &helper,
+                    &backups,
+                    timeout,
+                    "CrowdSec Hub update returned an invalid result",
+                )
+                .await)
+            }
+        },
+        Err(error) => {
+            return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
+        }
+    };
+    steps.push(json!({"label": hub_step.label, "code": hub_step.code, "stdout": hub_step.stdout, "stderr": hub_step.stderr}));
+    if hub_step.code != 0 {
+        return Err(
+            rollback_failure(&helper, &backups, timeout, "CrowdSec Hub update failed").await,
+        );
     }
     let mut installed_collections = Vec::new();
     for collection in &collections {
@@ -232,22 +292,46 @@ async fn apply_profile(
                 },
                 Duration::from_secs(60),
             )
-            .await
-            .map_err(|error| HandlerError::Coded {
-                code: CYBER_COMMAND_FAILED.into(),
-                message: error.to_string(),
-            })?;
-        if let Some(ResultValue::CyberSecurityQuery(step)) = response.result {
-            let ok = step.code == 0;
-            steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
-            if !ok {
-                return Err(HandlerError::Coded {
-                    code: CYBER_COMMAND_FAILED.into(),
-                    message: format!("CrowdSec collection install failed: {collection}"),
-                });
+            .await;
+        let step = match response {
+            Ok(response) => match response.result {
+                Some(ResultValue::CyberSecurityQuery(step)) => step,
+                None => {
+                    return Err(rollback_failure(
+                        &helper,
+                        &backups,
+                        timeout,
+                        &format!("CrowdSec collection install returned no result: {collection}"),
+                    )
+                    .await)
+                }
+                Some(_) => {
+                    return Err(rollback_failure(
+                        &helper,
+                        &backups,
+                        timeout,
+                        &format!(
+                            "CrowdSec collection install returned an invalid result: {collection}"
+                        ),
+                    )
+                    .await)
+                }
+            },
+            Err(error) => {
+                return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
             }
-            installed_collections.push(collection.clone());
+        };
+        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+        if step.code != 0 {
+            return Err(rollback_failure(
+                &helper,
+                &backups,
+                timeout,
+                &format!("CrowdSec collection install failed: {collection}"),
+            )
+            .await);
         }
+        installed_collections.push(collection.clone());
     }
     let reload = helper
         .call_with_timeout(
@@ -256,27 +340,54 @@ async fn apply_profile(
             },
             Duration::from_secs(90),
         )
-        .await
-        .map_err(|error| HandlerError::Coded {
-            code: CYBER_COMMAND_FAILED.into(),
-            message: error.to_string(),
-        })?;
-    if let Some(ResultValue::CyberSecurityQuery(step)) = reload.result {
-        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
-        if step.code != 0 {
-            return Err(HandlerError::Coded {
-                code: CYBER_COMMAND_FAILED.into(),
-                message: "CrowdSec reload failed".into(),
-            });
+        .await;
+    let reload_step = match reload {
+        Ok(response) => match response.result {
+            Some(ResultValue::CyberSecurityQuery(step)) => step,
+            None => {
+                return Err(rollback_failure(
+                    &helper,
+                    &backups,
+                    timeout,
+                    "CrowdSec reload returned no result",
+                )
+                .await)
+            }
+            Some(_) => {
+                return Err(rollback_failure(
+                    &helper,
+                    &backups,
+                    timeout,
+                    "CrowdSec reload returned an invalid result",
+                )
+                .await)
+            }
+        },
+        Err(error) => {
+            return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
         }
+    };
+    steps.push(json!({"label": reload_step.label, "code": reload_step.code, "stdout": reload_step.stdout, "stderr": reload_step.stderr}));
+    if reload_step.code != 0 {
+        return Err(rollback_failure(&helper, &backups, timeout, "CrowdSec reload failed").await);
     }
-    let mut lists = apply_blocklist(&blocklist, bouncer_enabled, &helper, timeout).await?;
+    let mut lists = match apply_blocklist(&blocklist, bouncer_enabled, &helper, timeout).await {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
+        }
+    };
     if let Some(object) = lists.as_object_mut() {
         object.insert("allowlistCount".into(), json!(allowlist.len()));
         object.insert("trustedNetworksCount".into(), json!(trusted.len()));
         object.insert("unsupported".into(), unsupported.clone());
     }
-    let status = status(helper.clone()).await?;
+    let status = match status(&helper).await {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(rollback_failure(&helper, &backups, timeout, &error.to_string()).await)
+        }
+    };
     let mut output = status.as_object().cloned().unwrap_or_default();
     output.extend([
         ("profileName".into(), json!(profile_name)),
@@ -308,8 +419,8 @@ async fn apply_profile(
     Ok(Value::Object(output))
 }
 
-async fn write_artifacts(
-    helper: &HelperClient,
+async fn write_artifacts<H: ApplyHelper>(
+    helper: &H,
     artifacts: &[(String, Option<String>)],
     timeout: Duration,
 ) -> Result<(), HandlerError> {
@@ -345,11 +456,12 @@ async fn write_artifacts(
     Ok(())
 }
 
-async fn restore_artifacts(
-    helper: &HelperClient,
+async fn restore_artifacts<H: ApplyHelper>(
+    helper: &H,
     backups: &[(String, Option<String>)],
     timeout: Duration,
-) {
+) -> Result<(), String> {
+    let mut errors = Vec::new();
     for (path, content) in backups {
         let operation = match content {
             Some(content) => Operation::CyberSecurityCrowdSecWriteOwnedFile {
@@ -358,14 +470,117 @@ async fn restore_artifacts(
             },
             None => Operation::CyberSecurityCrowdSecRemoveOwnedFile { path: path.clone() },
         };
-        let _ = helper.call_with_timeout(operation, timeout).await;
+        match helper.call_with_timeout(operation, timeout).await {
+            Ok(response) => match response.result {
+                Some(ResultValue::CyberSecurityQuery(step)) if step.code == 0 => {}
+                Some(ResultValue::CyberSecurityQuery(step)) => {
+                    errors.push(format!("{path}: restore exited with code {}", step.code))
+                }
+                Some(_) | None => errors.push(format!("{path}: restore returned no result")),
+            },
+            Err(error) => errors.push(format!("{path}: {error}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
-async fn apply_blocklist(
+async fn rollback_failure<H: ApplyHelper>(
+    helper: &H,
+    backups: &[(String, Option<String>)],
+    timeout: Duration,
+    original: &str,
+) -> HandlerError {
+    let restore = restore_artifacts(helper, backups, timeout).await;
+    let diagnostics = collect_apply_diagnostics(helper, timeout).await;
+    let mut message = original.to_owned();
+    if let Err(error) = restore {
+        message.push_str(&format!("; rollback failed: {error}"));
+    }
+    if !diagnostics.is_empty() {
+        message.push_str(&format!("; diagnostics: {diagnostics}"));
+    }
+    HandlerError::Coded {
+        code: CYBER_COMMAND_FAILED.into(),
+        message,
+    }
+}
+
+async fn collect_apply_diagnostics<H: ApplyHelper>(helper: &H, timeout: Duration) -> String {
+    let mut parts = Vec::new();
+    for unit in ["crowdsec-firewall-bouncer.service", "crowdsec.service"] {
+        if let Ok(response) = helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecJournalTail {
+                    unit: unit.into(),
+                    lines: if unit.starts_with("crowdsec-firewall") {
+                        40
+                    } else {
+                        80
+                    },
+                },
+                timeout.min(Duration::from_secs(20)),
+            )
+            .await
+        {
+            if let Some(ResultValue::CyberSecurityQuery(step)) = response.result {
+                if !step.stdout.trim().is_empty() || !step.stderr.trim().is_empty() {
+                    let output = format!("{}\n{}", step.stdout, step.stderr);
+                    let excerpt = diagnostic_excerpt(&output, 2000);
+                    parts.push(format!("{unit}: {excerpt}"));
+                }
+            }
+        }
+    }
+    for query in [CrowdSecQuery::BouncerState, CrowdSecQuery::ServiceState] {
+        if let Ok(response) = helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecQuery { query },
+                timeout.min(Duration::from_secs(20)),
+            )
+            .await
+        {
+            if let Some(ResultValue::CyberSecurityQuery(step)) = response.result {
+                parts.push(format!(
+                    "{:?}: {}",
+                    query,
+                    diagnostic_excerpt(&step.stdout, 500)
+                ));
+            }
+        }
+    }
+    parts.join(" | ")
+}
+
+fn diagnostic_excerpt(value: &str, limit: usize) -> String {
+    let redacted = value
+        .lines()
+        .map(|line| {
+            if let Some(prefix) = line.find("api_key:") {
+                format!("{}api_key: [REDACTED]", &line[..prefix])
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    redacted
+        .chars()
+        .rev()
+        .take(limit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+async fn apply_blocklist<H: ApplyHelper>(
     blocklist: &[Value],
     enabled: bool,
-    helper: &HelperClient,
+    helper: &H,
     timeout: Duration,
 ) -> Result<Value, HandlerError> {
     if !enabled {
@@ -509,7 +724,7 @@ pub fn valid_collection_name(value: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || "._/:-".contains(character))
 }
 
-async fn status(helper: HelperClient) -> Result<Value, HandlerError> {
+async fn status<H: ApplyHelper>(helper: &H) -> Result<Value, HandlerError> {
     let nft = super::patch::find_executable_path("nft").is_some();
     let crowdsec = super::patch::find_executable_path("crowdsec").is_some();
     let cscli = super::patch::find_executable_path("cscli").is_some();
@@ -576,7 +791,7 @@ async fn status(helper: HelperClient) -> Result<Value, HandlerError> {
     Ok(result)
 }
 
-async fn query_text(helper: &HelperClient, query: CrowdSecQuery) -> String {
+async fn query_text<H: ApplyHelper>(helper: &H, query: CrowdSecQuery) -> String {
     match helper
         .call(Operation::CyberSecurityCrowdSecQuery { query })
         .await
@@ -1076,7 +1291,7 @@ async fn install(
             .await,
     )
     .await?;
-    let status = status(helper).await?;
+    let status = status(&helper).await?;
     Ok(build_install_completion(
         status,
         &os_id,

@@ -8,7 +8,10 @@ use nix::{
     sys::signal::{killpg, Signal},
     unistd::{fchown, Gid, Pid, Uid},
 };
-use rustix::fs::{fstat, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, CWD};
+use rustix::fs::{
+    fchmod, fstat, fsync, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, CWD,
+};
+use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,7 +22,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -3809,71 +3812,91 @@ fn cyber_security_crowdsec_write_owned_file(
     let parent = target
         .parent()
         .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
-    secure_crowdsec_parent(parent)?;
-    let temp = parent.join(format!(
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let target_name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, target_name)?;
+    let temp_name = format!(
         ".mnscloud-write-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |value| value.as_nanos())
-    ));
+    );
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)
-            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let fd = openat(
+            &parent_fd,
+            temp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let mut file = File::from(fd);
         file.write_all(content.as_bytes())
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         file.sync_all()
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         fchown(&file, Some(Uid::from_raw(0)), Some(Gid::from_raw(0)))
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o644))
+        fchmod(&file, Mode::from_raw_mode(0o644))
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         file.sync_all()
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        fs::rename(&temp, target).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        let directory =
-            File::open(parent).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-        directory
-            .sync_all()
+        renameat(&parent_fd, temp_name.as_str(), &parent_fd, target_name)
             .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fsync(&parent_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
         Ok(crowdsec_file_step(
             "Write CrowdSec managed file",
             0,
             String::new(),
         ))
     })();
-    let _ = fs::remove_file(&temp);
+    let _ = unlinkat(&parent_fd, temp_name.as_str(), AtFlags::empty());
     result
 }
 
-fn secure_crowdsec_parent(parent: &Path) -> Result<(), (ErrorCode, String)> {
-    let mut current = PathBuf::new();
+fn secure_crowdsec_parent(parent: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut directory = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     for component in parent.components() {
         match component {
-            Component::RootDir => current.push("/"),
+            Component::RootDir => {}
             Component::Normal(name) => {
-                current.push(name);
-                if !current.exists() {
-                    fs::create_dir(&current)
-                        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-                }
-                let metadata = fs::symlink_metadata(&current)
-                    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != 0 {
+                let next = match openat(
+                    &directory,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => {
+                        mkdirat(&directory, name, Mode::from_raw_mode(0o755))
+                            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                        openat(
+                            &directory,
+                            name,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                            Mode::empty(),
+                        )
+                        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?
+                    }
+                    Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+                };
+                let metadata =
+                    fstat(&next).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                if metadata.st_uid != 0 || (metadata.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                     return Err((
                         ErrorCode::OperationFailed,
                         "CrowdSec parent directory is not a root-owned real directory".into(),
                     ));
                 }
-                fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                    .open(&current)
-                    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                directory = next;
             }
             _ => {
                 return Err((
@@ -3883,7 +3906,26 @@ fn secure_crowdsec_parent(parent: &Path) -> Result<(), (ErrorCode, String)> {
             }
         }
     }
-    Ok(())
+    Ok(directory)
+}
+
+fn validate_crowdsec_target(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+) -> Result<(), (ErrorCode, String)> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(metadata)
+            if metadata.st_uid == 0 && (metadata.st_mode & libc::S_IFMT) == libc::S_IFREG =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err((
+            ErrorCode::OperationFailed,
+            "CrowdSec managed file is not a root-owned regular file".into(),
+        )),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
+    }
 }
 
 fn cyber_security_crowdsec_read_owned_file(path: &str) -> Result<CommandStep, (ErrorCode, String)> {
@@ -3893,29 +3935,42 @@ fn cyber_security_crowdsec_read_owned_file(path: &str) -> Result<CommandStep, (E
             "CrowdSec path is not allowlisted".into(),
         ));
     }
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.uid() != 0 {
-            return Err((
-                ErrorCode::OperationFailed,
-                "CrowdSec managed file is not a root-owned regular file".into(),
-            ));
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, name)?;
+    let fd = match openat(
+        &parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return Ok(CommandStep {
+                label: "Read CrowdSec managed file".into(),
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         }
-    }
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(CommandStep {
-            label: "Read CrowdSec managed file".into(),
-            code: 0,
-            stdout: content,
-            stderr: String::new(),
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CommandStep {
-            label: "Read CrowdSec managed file".into(),
-            code: 1,
-            stdout: String::new(),
-            stderr: String::new(),
-        }),
-        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
-    }
+        Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+    };
+    let mut file = File::from(fd);
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    Ok(CommandStep {
+        label: "Read CrowdSec managed file".into(),
+        code: 0,
+        stdout: content,
+        stderr: String::new(),
+    })
 }
 
 fn cyber_security_crowdsec_remove_owned_file(
@@ -3928,24 +3983,21 @@ fn cyber_security_crowdsec_remove_owned_file(
         ));
     }
     let target = Path::new(path);
-    if let Some(parent) = target.parent() {
-        secure_crowdsec_parent(parent)?;
-    }
-    if let Ok(metadata) = fs::symlink_metadata(target) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.uid() != 0 {
-            return Err((
-                ErrorCode::OperationFailed,
-                "CrowdSec managed file is not a root-owned regular file".into(),
-            ));
-        }
-    }
-    match fs::remove_file(path) {
+    let parent = target
+        .parent()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, name)?;
+    match unlinkat(&parent_fd, name, AtFlags::empty()) {
         Ok(()) => Ok(crowdsec_file_step(
             "Remove CrowdSec managed file",
             0,
             String::new(),
         )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(crowdsec_file_step(
+        Err(Errno::NOENT) => Ok(crowdsec_file_step(
             "Remove CrowdSec managed file",
             0,
             String::new(),
@@ -3954,22 +4006,25 @@ fn cyber_security_crowdsec_remove_owned_file(
     }
 }
 
+#[cfg(test)]
 fn valid_crowdsec_network(value: &str, cidr: bool) -> bool {
+    normalize_crowdsec_network(value, cidr).is_some()
+}
+
+fn normalize_crowdsec_network(value: &str, cidr: bool) -> Option<String> {
     if value.is_empty()
         || value.len() > 64
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.' | b'/'))
     {
-        return false;
+        return None;
     }
     let mut parts = value.split('/');
-    let Some(address) = parts.next() else {
-        return false;
-    };
+    let address = parts.next()?;
     let prefix = parts.next();
     if parts.next().is_some() {
-        return false;
+        return None;
     }
     let ipv4 = valid_crowdsec_ipv4(address);
     let ipv6 = !ipv4
@@ -3980,18 +4035,23 @@ fn valid_crowdsec_network(value: &str, cidr: bool) -> bool {
                 || (group.len() <= 4 && group.bytes().all(|byte| byte.is_ascii_hexdigit()))
         });
     if !ipv4 && !ipv6 {
-        return false;
+        return None;
     }
     match prefix {
-        None => !cidr,
+        None if !cidr => Some(address.to_ascii_lowercase()),
         Some(prefix) => {
-            cidr && !prefix.is_empty()
-                && prefix.len() <= 3
-                && prefix.bytes().all(|byte| byte.is_ascii_digit())
-                && prefix
-                    .parse::<u16>()
-                    .is_ok_and(|number| number <= if ipv4 { 32 } else { 128 })
+            if !cidr
+                || prefix.is_empty()
+                || prefix.len() > 3
+                || !prefix.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let number = prefix.parse::<u16>().ok()?;
+            (number <= if ipv4 { 32 } else { 128 })
+                .then(|| format!("{}/{}", address.to_ascii_lowercase(), number))
         }
+        _ => None,
     }
 }
 
@@ -4003,6 +4063,7 @@ fn valid_crowdsec_ipv4(value: &str) -> bool {
                 && part.len() <= 3
                 && part.bytes().all(|byte| byte.is_ascii_digit())
                 && part.parse::<u16>().is_ok_and(|number| number <= 255)
+                && (part.len() == 1 || !part.starts_with('0'))
         })
 }
 
@@ -4064,10 +4125,13 @@ fn cyber_security_crowdsec_decision_add(
     reason: &str,
     deadline: Instant,
 ) -> Result<CommandStep, (ErrorCode, String)> {
-    if !valid_crowdsec_network(value, cidr)
-        || !valid_crowdsec_duration(duration)
-        || reason != "mnscloud-list"
-    {
+    let Some(value) = normalize_crowdsec_network(value, cidr) else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec decision".into(),
+        ));
+    };
+    if !valid_crowdsec_duration(duration) || reason != "mnscloud-list" {
         return Err((
             ErrorCode::InvalidRequest,
             "invalid CrowdSec decision".into(),
@@ -4078,7 +4142,7 @@ fn cyber_security_crowdsec_decision_add(
         "decisions".into(),
         "add".into(),
         kind.into(),
-        value.into(),
+        value,
         "--duration".into(),
         duration.into(),
         "--type".into(),

@@ -372,7 +372,9 @@ pub fn blocklist_duration(expires: Option<&str>, now: i64) -> Option<String> {
     let Some(expires) = expires else {
         return Some(DEFAULT_DURATION.into());
     };
-    let parsed = chrono_like_timestamp(expires)?;
+    let Some(parsed) = chrono_like_timestamp(expires) else {
+        return Some(DEFAULT_DURATION.into());
+    };
     let hours = (parsed - now + 3_599_999) / 3_600_000;
     if hours <= 0 {
         None
@@ -382,13 +384,63 @@ pub fn blocklist_duration(expires: Option<&str>, now: i64) -> Option<String> {
 }
 
 fn chrono_like_timestamp(value: &str) -> Option<i64> {
-    let text = value.strip_suffix('Z').unwrap_or(value);
-    let (date, time) = text.split_once('T')?;
-    let mut d = date.split('-').map(|v| v.parse::<i64>().ok());
-    let (year, month, day) = (d.next()??, d.next()??, d.next()??);
-    let mut t = time.split(':').map(|v| v.parse::<i64>().ok());
-    let (hour, minute) = (t.next()??, t.next()??);
-    let second = t.next().flatten().unwrap_or(0);
+    let (date, time_and_zone) = value.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year = parse_fixed(date_parts.next()?, 4)?;
+    let month = parse_fixed(date_parts.next()?, 2)?;
+    let day = parse_fixed(date_parts.next()?, 2)?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let (time, zone) = if let Some(time) = time_and_zone.strip_suffix('Z') {
+        (time, 0_i64)
+    } else if time_and_zone.len() > 1 {
+        let index = time_and_zone[1..].find(['+', '-']).map(|index| index + 1)?;
+        let (time, offset) = time_and_zone.split_at(index);
+        let sign = if offset.starts_with('+') { 1 } else { -1 };
+        let offset = &offset[1..];
+        let (hours, minutes) = if let Some((hours, minutes)) = offset.split_once(':') {
+            (parse_fixed(hours, 2)?, parse_fixed(minutes, 2)?)
+        } else if offset.len() == 4 {
+            (parse_fixed(&offset[..2], 2)?, parse_fixed(&offset[2..], 2)?)
+        } else {
+            return None;
+        };
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        (time, sign * (hours * 3_600_000 + minutes * 60_000))
+    } else {
+        (time_and_zone, 0_i64)
+    };
+    let mut time_parts = time.split(':');
+    let hour = parse_fixed(time_parts.next()?, 2)?;
+    let minute = parse_fixed(time_parts.next()?, 2)?;
+    let seconds = time_parts.next().unwrap_or("00");
+    let (second_text, fraction) = seconds.split_once('.').map_or((seconds, ""), |parts| parts);
+    let second = parse_fixed(second_text, 2)?;
+    if hour > 23 || minute > 59 || second > 59 || time_parts.next().is_some() {
+        return None;
+    }
+    let millis = if fraction.is_empty() {
+        0
+    } else {
+        if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let truncated = &fraction[..fraction.len().min(3)];
+        parse_fixed(truncated, truncated.len())?
+            * 10_i64.pow(3_u32.saturating_sub(truncated.len() as u32))
+    };
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let year_of_era = y - era * 400;
@@ -396,7 +448,13 @@ fn chrono_like_timestamp(value: &str) -> Option<i64> {
     let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000)
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + millis - zone)
+}
+
+fn parse_fixed(value: &str, width: usize) -> Option<i64> {
+    (value.len() == width && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
 }
 
 pub fn managed_decisions(items: &[Value]) -> Vec<(u64, String)> {
@@ -482,6 +540,7 @@ mod tests {
     #[test]
     fn networks_and_whitelist_are_safe() {
         assert!(network(&json!("203.0.113.7")).is_some());
+        assert!(network(&json!("203.0.113.007")).is_none());
         assert!(network(&json!("10.0.0.0/40")).is_none());
         assert!(whitelist_content(&[json!("203.0.113.7")], &[]).is_some());
         assert_eq!(
@@ -491,6 +550,26 @@ mod tests {
         assert!(network(&json!("1.2.3.4/24/1")).is_none());
         assert!(network(&json!("1.2.3.4\nname: y")).is_none());
         assert!(network(&json!("1.2.3.4".repeat(17))).is_none());
+    }
+
+    #[test]
+    fn blocklist_dates_match_iso8601_calendar_and_offsets() {
+        assert_eq!(
+            blocklist_duration(Some("1970-01-01T01:00:00+01:00"), 0),
+            None
+        );
+        assert_eq!(
+            blocklist_duration(Some("1970-01-01T00:00:00.500Z"), 0),
+            Some("1h".into())
+        );
+        assert_eq!(
+            blocklist_duration(Some("2023-02-29T00:00:00Z"), 0),
+            Some(DEFAULT_DURATION.into())
+        );
+        assert_eq!(
+            blocklist_duration(Some("2024-02-29T00:00:00Z"), 0),
+            Some(DEFAULT_DURATION.into())
+        );
     }
 
     #[test]
