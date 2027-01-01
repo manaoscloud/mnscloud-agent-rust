@@ -15,8 +15,10 @@ use agent_rust_handlers_base::{
 };
 use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
 use agent_rust_handlers_runtime::{
-    collect_openvault_status, parse_runtime_reconcile_job, product_spec, RuntimeProduct,
-    RUNTIME_RECONCILE_CAPABILITY, RUNTIME_RECONCILE_JOB_TYPE,
+    collect_openvault_status, parse_runtime_reconcile_job, parse_schema_reconcile_job,
+    product_spec, select_maintenance_tables, RuntimeProduct, DATABASE_SCHEMA_RECONCILE_CAPABILITY,
+    DATABASE_SCHEMA_RECONCILE_JOB_TYPE, DATABASE_TABLE_MAINTENANCE_CAPABILITY,
+    DATABASE_TABLE_MAINTENANCE_JOB_TYPE, RUNTIME_RECONCILE_CAPABILITY, RUNTIME_RECONCILE_JOB_TYPE,
 };
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -75,6 +77,167 @@ fn runtime_reconcile_available() -> bool {
 
 struct RuntimeReconcileHandler {
     helper: agent_rust_core::helper_client::HelperClient,
+}
+
+struct DatabaseSchemaHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+struct DatabaseMaintenanceHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for DatabaseSchemaHandler {
+    fn id(&self) -> &'static str {
+        DATABASE_SCHEMA_RECONCILE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        DATABASE_SCHEMA_RECONCILE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let mut payload = job.payload.clone();
+            if let Value::Object(object) = &mut payload {
+                if let Some(value) = &job.stage {
+                    object.insert("stage".into(), Value::String(value.clone()));
+                }
+                if let Some(value) = &job.schema_sha256 {
+                    object.insert("schemaSha256".into(), Value::String(value.clone()));
+                }
+                if let Some(value) = &job.db_release_tag {
+                    object.insert("dbReleaseTag".into(), Value::String(value.clone()));
+                }
+                if let Some(value) = &job.secret_delivery {
+                    object.insert("secretDelivery".into(), value.clone());
+                }
+                if let Some(value) = &job.scopes_json {
+                    object.insert("scopesJson".into(), Value::String(value.clone()));
+                }
+            }
+            let request =
+                parse_schema_reconcile_job(&payload, &job.job_uuid).map_err(|message| {
+                    HandlerError::Coded {
+                        code: "SCHEMA_RECONCILE_FAILED".into(),
+                        message,
+                    }
+                })?;
+            progress
+                .report("running", 10, Some("Schema reconcile started."))
+                .await?;
+            let helper_future = helper.call_with_timeout(
+                agent_rust_helper::Operation::SchemaReconcile { request },
+                Duration::from_secs(3_660),
+            );
+            tokio::pin!(helper_future);
+            let heartbeat = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    progress
+                        .report("running", 40, Some("Schema reconcile is still running."))
+                        .await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), HandlerError>(())
+            };
+            tokio::pin!(heartbeat);
+            let response = tokio::select! {
+                result = &mut helper_future => result.map_err(|error| HandlerError::Coded { code: "SCHEMA_RECONCILE_FAILED".into(), message: error.to_string() })?,
+                result = &mut heartbeat => { result?; unreachable!("progress heartbeat only completes on cancellation") }
+            };
+            match response.result {
+                Some(agent_rust_helper::ResultValue::RuntimeReconcile(value)) => Ok(value),
+                _ => Err(HandlerError::Coded {
+                    code: "SCHEMA_RECONCILE_FAILED".into(),
+                    message: "helper returned an unexpected schema reconcile result".into(),
+                }),
+            }
+        })
+    }
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for DatabaseMaintenanceHandler {
+    fn id(&self) -> &'static str {
+        DATABASE_TABLE_MAINTENANCE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        DATABASE_TABLE_MAINTENANCE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let action = job.action.as_deref().unwrap_or("inspect");
+            if action != "inspect" && action != "optimize" {
+                return Err(HandlerError::Coded {
+                    code: "DATABASE_MAINTENANCE_FAILED".into(),
+                    message: "Unsupported database maintenance action.".into(),
+                });
+            }
+            let tables = select_maintenance_tables(
+                job.payload
+                    .as_object()
+                    .and_then(|object| object.get("tables")),
+            )
+            .map_err(|message| HandlerError::Coded {
+                code: "DATABASE_MAINTENANCE_FAILED".into(),
+                message,
+            })?;
+            let request = agent_rust_handlers_runtime::TableMaintenanceRequest {
+                action: action.into(),
+                tables,
+                job_uuid: job.job_uuid,
+            };
+            progress
+                .report("inspect", 5, Some("Database maintenance started."))
+                .await?;
+            let helper_future = helper.call_with_timeout(
+                agent_rust_helper::Operation::TableMaintenance { request },
+                Duration::from_secs(21_630),
+            );
+            tokio::pin!(helper_future);
+            let heartbeat = async {
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    progress
+                        .report(
+                            "optimize",
+                            10,
+                            Some("Database maintenance is still running."),
+                        )
+                        .await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), HandlerError>(())
+            };
+            tokio::pin!(heartbeat);
+            let response = tokio::select! {
+                result = &mut helper_future => result.map_err(|error| {
+                    let message = error.to_string();
+                    let code = if message.contains("DatabaseMaintenanceNothingOptimized") { "DATABASE_MAINTENANCE_NOTHING_OPTIMIZED" } else { "DATABASE_MAINTENANCE_FAILED" };
+                    HandlerError::Coded { code: code.into(), message }
+                })?,
+                result = &mut heartbeat => { result?; unreachable!("progress heartbeat only completes on cancellation") }
+            };
+            match response.result {
+                Some(agent_rust_helper::ResultValue::RuntimeReconcile(value)) => Ok(value),
+                _ => Err(HandlerError::Coded {
+                    code: "DATABASE_MAINTENANCE_FAILED".into(),
+                    message: "helper returned an unexpected table maintenance result".into(),
+                }),
+            }
+        })
+    }
 }
 
 fn enrich_runtime_reconcile_result(
@@ -843,6 +1006,27 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 Duration::from_secs(930),
             ),
         }));
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode {
+        if fs::metadata("/opt/mnscloud/mnscloud-db/scripts/reconcile-database-schema.py").is_ok() {
+            registry.register(Arc::new(DatabaseSchemaHandler {
+                helper: agent_rust_core::helper_client::HelperClient::new(
+                    agent_rust_helper::DEFAULT_SOCKET,
+                    Duration::from_secs(3_660),
+                ),
+            }));
+        }
+        if fs::metadata("/etc/mnscloud/db-migration.env").is_ok()
+            && (fs::metadata("/usr/bin/mariadb").is_ok()
+                || fs::metadata("/usr/local/bin/mariadb").is_ok())
+        {
+            registry.register(Arc::new(DatabaseMaintenanceHandler {
+                helper: agent_rust_core::helper_client::HelperClient::new(
+                    agent_rust_helper::DEFAULT_SOCKET,
+                    Duration::from_secs(21_630),
+                ),
+            }));
+        }
     }
     registry.register(Arc::new(LogsConfigRefreshHandler));
     let journal_available = cfg!(target_os = "linux")
@@ -1786,6 +1970,11 @@ async fn run_job(
             target_ref: job.target_ref.clone(),
             target_version: job.target_version.clone(),
             target_build_ref: job.target_build_ref.clone(),
+            stage: job.stage.clone(),
+            schema_sha256: job.schema_sha256.clone(),
+            scopes_json: job.scopes_json.clone(),
+            db_release_tag: job.db_release_tag.clone(),
+            secret_delivery: job.secret_delivery.clone(),
         },
         reporter,
     );

@@ -236,6 +236,11 @@ pub struct HandlerJob {
     pub target_ref: Option<String>,
     pub target_version: Option<String>,
     pub target_build_ref: Option<String>,
+    pub stage: Option<String>,
+    pub schema_sha256: Option<String>,
+    pub scopes_json: Option<String>,
+    pub db_release_tag: Option<String>,
+    pub secret_delivery: Option<Value>,
 }
 pub trait ProgressReporter: Send + Sync {
     fn report(&self, step: &str, percent: u8, message: Option<&str>) -> HandlerFuture;

@@ -52,3 +52,10 @@ Before any privileged Git command, the helper opens the checkout `.git` director
 allowlist-only INI parser. Includes, filters, executable Git extensions, and `.git/info/attributes`
 entries defining `filter=` are refused. Git is also run with system/global configuration disabled,
 hooks disabled, and file transport enabled only for the already-validated private bundle.
+
+R5.4a adds `database.schema.reconcile` and `database.table.maintenance`. Schema jobs accept only
+the two local env paths used by Deno; OpenVault delivery is explicitly refused. The helper uses
+fixed database adapters and never returns `MYSQL_PWD`, env-file contents, or secret-bearing
+command errors. Table maintenance uses the closed seven-table allowlist, fixed `mariadb` argv,
+the 1.2x rebuild disk guard, and reports `DATABASE_MAINTENANCE_NOTHING_OPTIMIZED` when an
+optimize request cannot optimize any discovered table.

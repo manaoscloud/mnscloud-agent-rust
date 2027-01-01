@@ -1,0 +1,1 @@
+{"stage":"plan","schemaSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scopes":["schema-reconcile"],"dbReleaseTag":"v0.1.1","clusterKey":"primary","migrationEnvPath":"/etc/mnscloud/db-migration.env"}

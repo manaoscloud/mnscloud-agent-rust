@@ -192,6 +192,16 @@ pub struct LeasedJob {
     pub target_version: Option<String>,
     #[serde(rename = "targetBuildRef", skip_serializing_if = "Option::is_none")]
     pub target_build_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(rename = "schemaSha256", skip_serializing_if = "Option::is_none")]
+    pub schema_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes_json: Option<String>,
+    #[serde(rename = "dbReleaseTag", skip_serializing_if = "Option::is_none")]
+    pub db_release_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_delivery: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

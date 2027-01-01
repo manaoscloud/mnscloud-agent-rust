@@ -1,9 +1,11 @@
 //! Typed privileged root helper for the unprivileged agent.
 
-use agent_rust_handlers_runtime::RuntimeReconcileRequest;
 use agent_rust_handlers_runtime::{
     alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
     ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
+};
+use agent_rust_handlers_runtime::{
+    RuntimeReconcileRequest, SchemaReconcileRequest, TableMaintenanceRequest,
 };
 use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
@@ -67,6 +69,7 @@ pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
 ];
 pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
 const GIT_PATH: &str = "/usr/bin/git";
+const SCHEMA_RECONCILE_RESOURCES: &[&str] = &["mariadb.server"];
 const GIT_HOME: &str = "/run/mnscloud-agent-rust-git-home";
 const AGENT_STATE_PREFIXES: &[&str] = &[
     "/var/lib/mnscloud/agent-rust/",
@@ -161,6 +164,15 @@ pub enum Operation {
     },
     RuntimeReconcile {
         request: RuntimeReconcileRequest,
+    },
+    SchemaReleasePrepare {
+        request: SchemaReconcileRequest,
+    },
+    SchemaReconcile {
+        request: SchemaReconcileRequest,
+    },
+    TableMaintenance {
+        request: TableMaintenanceRequest,
     },
     LogsRefresh,
     CyberSecurity {
@@ -437,6 +449,7 @@ pub enum ErrorCode {
     RollbackUnavailable,
     OperationFailed,
     Timeout,
+    DatabaseMaintenanceNothingOptimized,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -891,6 +904,9 @@ async fn execute(
         | Operation::RuntimeDiskCheck { .. }
         | Operation::RuntimeHousekeeping { .. }
         | Operation::RuntimeReconcile { .. }
+        | Operation::SchemaReleasePrepare { .. }
+        | Operation::SchemaReconcile { .. }
+        | Operation::TableMaintenance { .. }
         | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
@@ -1101,6 +1117,19 @@ async fn execute(
                     Err((code, message)) => Response::error(code, message),
                 }
             }
+            Operation::SchemaReleasePrepare { request }
+            | Operation::SchemaReconcile { request } => {
+                match schema_reconcile(&config, &request, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::RuntimeReconcile(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::TableMaintenance { request } => {
+                match table_maintenance(&config, &request, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::RuntimeReconcile(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
             Operation::LogsRefresh => match logs_refresh(&config, operation_deadline) {
                 Ok(v) => Response::ok(ResultValue::LogsRefresh(v)),
                 Err((c, m)) => Response::error(c, m),
@@ -1304,6 +1333,9 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::ProductUpdate { .. }
             | Operation::RuntimeDiskCheck { .. }
             | Operation::RuntimeReconcile { .. }
+            | Operation::SchemaReleasePrepare { .. }
+            | Operation::SchemaReconcile { .. }
+            | Operation::TableMaintenance { .. }
     ) {
         DNS_UPDATE_TIMEOUT.max(default)
     } else if matches!(operation, Operation::RuntimeHousekeeping { .. }) {
@@ -2841,6 +2873,7 @@ fn prepare_reconcile_release(
     product: &agent_rust_handlers_runtime::RuntimeReconcileProduct,
     release_tag: &str,
     deadline: Instant,
+    release_suffix: Option<&str>,
 ) -> Result<PathBuf, (ErrorCode, String)> {
     let repo = Path::new(product.repo);
     let _checkout = open_verified_directory(repo)?;
@@ -2906,7 +2939,7 @@ fn prepare_reconcile_release(
         "{}-releases/{}-{}",
         product.repo,
         release_tag,
-        &commit[..12]
+        release_suffix.unwrap_or(&commit[..12])
     );
     let release_path = Path::new(&release_dir);
     let release_root = release_path
@@ -3043,7 +3076,8 @@ fn runtime_reconcile(
             ),
         ));
     }
-    let release = prepare_reconcile_release(config, registry, &request.release_tag, deadline)?;
+    let release =
+        prepare_reconcile_release(config, registry, &request.release_tag, deadline, None)?;
     let root = Path::new("/run/mnscloud-agent-rust-reconcile");
     let root_fd = open_or_create_root_directory(root)?;
     let work = root.join(uuid::Uuid::new_v4().to_string());
@@ -3117,6 +3151,454 @@ fn runtime_reconcile(
 fn free_bytes(path: &str) -> Option<u64> {
     let value = statvfs(path).ok()?;
     value.blocks_available().checked_mul(value.block_size())
+}
+
+fn schema_release_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let Some((tag, digest)) = name.split_once('-') else {
+        return false;
+    };
+    tag.starts_with('v')
+        && tag[1..].split('.').count() == 3
+        && tag[1..]
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn schema_backup_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let suffix = name.strip_prefix("schema-reconcile-").unwrap_or("");
+    (8..=64).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn prune_schema_artifacts(
+    config: &HelperConfig,
+    repo: &Path,
+    backups: &Path,
+    current_release: Option<&Path>,
+    current_backup: &Path,
+    now: SystemTime,
+) -> Vec<PathBuf> {
+    let keep_current = |path: &Path| {
+        current_release.is_some_and(|current| current == path) || current_backup == path
+    };
+    let repo_text = repo.to_string_lossy().into_owned();
+    let run_git = |args: &[&str]| {
+        run_bounded_until_in_dir(
+            config,
+            Path::new(GIT_PATH),
+            &git_args(args, false),
+            Instant::now() + Duration::from_secs(120),
+            false,
+            Some(repo_text.as_str()),
+        )
+        .is_ok_and(|output| output.status.success())
+    };
+    let release_parent = repo.with_file_name(format!("{}-releases", repo.display()));
+    let mut removed = prune_artifact_dirs(
+        &release_parent,
+        schema_release_name,
+        5,
+        now,
+        &keep_current,
+        |path| {
+            let path_text = path.to_string_lossy().into_owned();
+            run_git(&["worktree", "remove", "--force", &path_text])
+        },
+    );
+    if !removed.is_empty() {
+        let _ = run_git(&["worktree", "prune"]);
+    }
+    removed.extend(prune_artifact_dirs(
+        backups,
+        schema_backup_name,
+        10,
+        now,
+        &keep_current,
+        |path| fs::remove_dir_all(path).is_ok(),
+    ));
+    removed
+}
+
+fn prune_artifact_dirs(
+    parent: &Path,
+    matcher: fn(&Path) -> bool,
+    keep: usize,
+    now: SystemTime,
+    keep_current: &dyn Fn(&Path) -> bool,
+    mut remove_dir: impl FnMut(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut entries = fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (entry.path(), modified)
+        })
+        .filter(|(path, _)| matcher(path))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    let mut removed = Vec::new();
+    for (path, modified) in entries.into_iter().skip(keep) {
+        if keep_current(&path) {
+            continue;
+        }
+        let old_enough = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > Duration::from_secs(3 * 86_400));
+        if old_enough && remove_dir(&path) {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+fn schema_reconcile(
+    config: &HelperConfig,
+    request: &SchemaReconcileRequest,
+    deadline: Instant,
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    if request.env_path != agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH
+        && request.env_path != agent_rust_handlers_runtime::DATABASE_ENV_PATH
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Migration env path is not allowlisted.".into(),
+        ));
+    }
+    let mut release_directory = None;
+    if let Some(tag) = &request.db_release_tag {
+        let product = agent_rust_handlers_runtime::RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-db",
+            origin: "https://github.com/manaoscloud/mnscloud-db",
+            adapter: "scripts/reconcile-database-schema.py",
+            env_path: agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH,
+            resources: SCHEMA_RECONCILE_RESOURCES,
+        };
+        let release = prepare_reconcile_release(
+            config,
+            &product,
+            tag,
+            deadline,
+            Some(&request.schema_sha256),
+        )?;
+        let schema = release.join("sql/clouddb-schema.sql");
+        let bytes = fs::read(&schema).map_err(|_| {
+            (
+                ErrorCode::VerificationFailed,
+                "DB release schema is unavailable".into(),
+            )
+        })?;
+        if bytes.len() > 32 * 1024 * 1024
+            || agent_rust_handlers_runtime::sha256_hex(&bytes) != request.schema_sha256
+        {
+            return Err((
+                ErrorCode::VerificationFailed,
+                "DB release schema digest mismatch.".into(),
+            ));
+        }
+        release_directory = Some(release);
+    }
+    let base_directory = release_directory
+        .as_deref()
+        .unwrap_or(Path::new("/opt/mnscloud/mnscloud-db"));
+    let script = base_directory.join("scripts/reconcile-database-schema.py");
+    validate_root_regular_file(&script)?;
+    let plan_dir = PathBuf::from(format!(
+        "/var/backups/schema-reconcile-{}",
+        request.schema_sha256.to_ascii_lowercase()
+    ));
+    fs::create_dir_all(&plan_dir).map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "Unable to create schema reconcile work directory.".into(),
+        )
+    })?;
+    fs::set_permissions(&plan_dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "Unable to secure schema reconcile work directory.".into(),
+        )
+    })?;
+    let plan_path = plan_dir.join("plan.json");
+    let result_path = plan_dir.join(format!("result-{}.json", request.job_uuid));
+    if request.stage == "plan" {
+        let _ = fs::remove_file(&plan_path);
+    }
+    if request.stage == "apply" && !plan_path.is_file() {
+        return Err((ErrorCode::OperationFailed, format!("Reviewed plan is missing at {}; queue and complete a plan stage for this schema SHA first.", plan_path.display())));
+    }
+    let args = vec![
+        script.as_os_str().to_owned(),
+        "--stage".into(),
+        request.stage.clone().into(),
+        "--scope".into(),
+        request.scopes[0].clone().into(),
+        "--env".into(),
+        request.env_path.clone().into(),
+        "--expected-schema-sha256".into(),
+        request.schema_sha256.clone().into(),
+        "--job-uuid".into(),
+        request.job_uuid.clone().into(),
+        "--plan".into(),
+        plan_path.as_os_str().to_owned(),
+        "--result-json".into(),
+        result_path.as_os_str().to_owned(),
+    ];
+    let output = run_bounded_until_in_dir(
+        config,
+        Path::new("/usr/bin/python3"),
+        &args,
+        deadline,
+        false,
+        Some(
+            base_directory
+                .to_str()
+                .unwrap_or("/opt/mnscloud/mnscloud-db"),
+        ),
+    )?;
+    let stdout = truncate_output(&output.stdout);
+    if !output.status.success() {
+        let mut message = format!(
+            "Schema reconcile {} exited with code {}.",
+            request.stage,
+            output.status.code().unwrap_or(-1)
+        );
+        if !stdout.is_empty() {
+            message.push_str(&format!("\nstdout:\n{stdout}"));
+        }
+        let stderr = truncate_output(&output.stderr);
+        if !stderr.is_empty() {
+            message.push_str(&format!("\nstderr:\n{stderr}"));
+        }
+        return Err((ErrorCode::OperationFailed, message));
+    }
+    let mut result = serde_json::json!({"stage": request.stage, "schemaSha256": request.schema_sha256,
+        "scopes": request.scopes, "status": "ok", "dbReleaseTag": request.db_release_tag,
+        "clusterKey": request.cluster_key, "stdout": stdout});
+    if let Ok(bytes) = fs::read(&result_path) {
+        if let Ok(serde_json::Value::Object(extra)) =
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            if let serde_json::Value::Object(base) = &mut result {
+                base.extend(extra);
+            }
+        }
+    }
+    let _ = prune_schema_artifacts(
+        config,
+        Path::new("/opt/mnscloud/mnscloud-db"),
+        Path::new("/var/backups"),
+        release_directory.as_deref(),
+        &plan_dir,
+        SystemTime::now(),
+    );
+    Ok(result)
+}
+
+fn table_maintenance(
+    config: &HelperConfig,
+    request: &TableMaintenanceRequest,
+    deadline: Instant,
+) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let env_text = fs::read_to_string(agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH)
+        .map_err(|_| (ErrorCode::NotFound, "migration env is unavailable".into()))?;
+    let (password, database) = agent_rust_handlers_runtime::parse_maintenance_env(&env_text)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let mariadb = ["/usr/bin/mariadb", "/usr/local/bin/mariadb"]
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_file())
+        .ok_or_else(|| (ErrorCode::NotFound, "mariadb is unavailable".into()))?;
+    let run_sql =
+        |sql: String, timeout: Duration| -> Result<Vec<Vec<String>>, (ErrorCode, String)> {
+            let args = [
+                "-uroot",
+                "--protocol=socket",
+                "-N",
+                "--batch",
+                "--raw",
+                &database,
+                "-e",
+                &sql,
+            ];
+            let env = [("MYSQL_PWD", password.as_str())];
+            let output = run_bounded_until_in_dir_with_env(
+                config,
+                mariadb,
+                &args,
+                deadline.min(Instant::now() + timeout),
+                false,
+                None,
+                &env,
+            )?;
+            if !output.status.success() {
+                let diagnostic = truncate_output(&output.stderr);
+                return Err((
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "mariadb exited with code {}: {diagnostic}",
+                        output.status.code().unwrap_or(-1)
+                    ),
+                ));
+            }
+            Ok(agent_rust_handlers_runtime::parse_batch_rows(
+                &String::from_utf8_lossy(&output.stdout),
+            ))
+        };
+    let rows = run_sql("SELECT @@datadir".into(), Duration::from_secs(60))?;
+    let datadir = rows
+        .first()
+        .and_then(|row| row.first())
+        .cloned()
+        .unwrap_or_default();
+    let quoted = request
+        .tables
+        .iter()
+        .map(|table| format!("'{table}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let stats = run_sql(format!("SELECT TABLE_NAME, IFNULL(TABLE_ROWS,0), IFNULL(DATA_LENGTH,0), IFNULL(INDEX_LENGTH,0), IFNULL(DATA_FREE,0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({quoted})"), Duration::from_secs(120))?;
+    let mut results = Vec::new();
+    for row in stats {
+        let table = row.first().cloned().unwrap_or_default();
+        let data = row.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let index = row.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let file = Path::new(&datadir)
+            .join(&database)
+            .join(format!("{table}.ibd"));
+        let size = fs::metadata(file).ok().map(|meta| meta.len());
+        let status = if request.action == "inspect" {
+            "inspected"
+        } else {
+            "pending"
+        };
+        results.push(serde_json::json!({"table": table, "estimatedRows": row.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), "dataBytes": data, "indexBytes": index, "reclaimableBytes": row.get(4).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), "fileBytes": size, "status": status}));
+    }
+    let free_before = run_df(config, &datadir, deadline)?;
+    if request.action == "optimize" {
+        for item in &mut results {
+            let table = item["table"].as_str().unwrap_or_default().to_owned();
+            let size = item["fileBytes"].as_u64().unwrap_or_else(|| {
+                item["dataBytes"].as_u64().unwrap_or(0) + item["indexBytes"].as_u64().unwrap_or(0)
+            });
+            let free = run_df(config, &datadir, deadline)?;
+            if !agent_rust_handlers_runtime::has_rebuild_disk_space(free, size as f64) {
+                item["status"] = "skipped".into();
+                item["message"] =
+                    format!("Not enough free disk: {free} bytes free, {size} bytes table.").into();
+                continue;
+            }
+            let started = Instant::now();
+            let rows = match run_sql(
+                format!("OPTIMIZE TABLE `{database}`.`{table}`"),
+                config.operation_timeout.max(Duration::from_secs(6 * 3_600)),
+            ) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    item["status"] = "failed".into();
+                    item["message"] = error.1.chars().take(500).collect::<String>().into();
+                    item["durationMs"] = serde_json::json!(started.elapsed().as_millis() as u64);
+                    continue;
+                }
+            };
+            let (ok, message) = agent_rust_handlers_runtime::optimize_succeeded(&rows);
+            item["status"] = if ok { "optimized" } else { "failed" }.into();
+            item["message"] = message.into();
+            let after = fs::metadata(
+                Path::new(&datadir)
+                    .join(&database)
+                    .join(format!("{table}.ibd")),
+            )
+            .ok()
+            .map(|meta| meta.len());
+            item["fileBytesAfter"] = after.map_or(serde_json::Value::Null, serde_json::Value::from);
+            item["reclaimedBytes"] = after.map_or(serde_json::Value::Null, |after| {
+                serde_json::json!(size.saturating_sub(after))
+            });
+            item["durationMs"] = serde_json::json!(started.elapsed().as_millis() as u64);
+        }
+    }
+    let optimized = results
+        .iter()
+        .filter(|item| item["status"] == "optimized")
+        .count();
+    if request.action == "optimize" && !results.is_empty() && optimized == 0 {
+        let reasons = results
+            .iter()
+            .map(|item| {
+                format!(
+                    "{}: {}",
+                    item["table"].as_str().unwrap_or("unknown"),
+                    item["message"]
+                        .as_str()
+                        .unwrap_or_else(|| item["status"].as_str().unwrap_or("unknown"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err((
+            ErrorCode::DatabaseMaintenanceNothingOptimized,
+            reasons.chars().take(2_000).collect(),
+        ));
+    }
+    let free_after = run_df(config, &datadir, deadline)?;
+    let total = results
+        .iter()
+        .map(|item| item["reclaimedBytes"].as_u64().unwrap_or(0))
+        .sum::<u64>();
+    Ok(
+        serde_json::json!({"action": request.action, "database": database, "datadir": datadir,
+        "freeBytesBefore": finite_json_number(free_before), "freeBytesAfter": finite_json_number(free_after),
+        "totalReclaimedBytes": total, "tables": results}),
+    )
+}
+
+fn run_df(
+    config: &HelperConfig,
+    datadir: &str,
+    deadline: Instant,
+) -> Result<f64, (ErrorCode, String)> {
+    let output = match run_bounded_until_in_dir(
+        config,
+        Path::new("/usr/bin/df"),
+        &["-B1", "--output=avail", datadir],
+        deadline.min(Instant::now() + Duration::from_secs(30)),
+        false,
+        None,
+    ) {
+        Ok(output) => output,
+        Err(_) => return Ok(f64::NAN),
+    };
+    if !output.status.success() {
+        return Ok(f64::NAN);
+    }
+    Ok(agent_rust_handlers_runtime::parse_maintenance_df_available(
+        &String::from_utf8_lossy(&output.stdout),
+    ))
+}
+
+fn finite_json_number(value: f64) -> serde_json::Value {
+    if value.is_finite() {
+        serde_json::json!(value as u64)
+    } else {
+        serde_json::Value::Null
+    }
 }
 
 fn open_verified_runtime_script(
