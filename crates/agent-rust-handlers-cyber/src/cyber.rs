@@ -442,6 +442,18 @@ async fn install(
     run_step(
         progress.as_ref(),
         &mut steps,
+        "Validate CrowdSec configuration",
+        helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecValidate,
+                Duration::from_millis(timeout),
+            )
+            .await,
+    )
+    .await?;
+    run_step(
+        progress.as_ref(),
+        &mut steps,
         "Restart CrowdSec",
         helper
             .call_with_timeout(

@@ -24,7 +24,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tar::Archive;
 use thiserror::Error;
@@ -2842,6 +2842,30 @@ const CROWDSEC_KEY_FINGERPRINTS: [&str; 3] = [
     "79B8CC3F94472AC862A8AD8DB06F1981145CE2F2",
     "9082D8CACBBEB0DAB218BAB04C3D386C3CDF0DB4",
 ];
+const CROWDSEC_DEBIAN_REPOSITORY: &str =
+    "deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] https://packagecloud.io/crowdsec/crowdsec/any/ any main\n";
+const CROWDSEC_RHEL_REPOSITORY: &str =
+    "[crowdsec_crowdsec]\nname=crowdsec_crowdsec\nbaseurl=https://packagecloud.io/crowdsec/crowdsec/rpm_any/rpm_any/$basearch\nrepo_gpgcheck=1\ngpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-C822EDD6B39954A1 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-FED78314A2468CCF\nsslverify=1\nmetadata_expire=300\n";
+
+fn command_diagnostic(output: &std::process::Output, secret: Option<&str>) -> String {
+    // Redact before truncating so a cut never leaves part of the secret.
+    let stdout = redact_diagnostic(&String::from_utf8_lossy(&output.stdout), secret);
+    let stderr = redact_diagnostic(&String::from_utf8_lossy(&output.stderr), secret);
+    format!(
+        "stdout: {}; stderr: {}",
+        truncate_output(stdout.as_bytes()),
+        truncate_output(stderr.as_bytes())
+    )
+}
+
+fn redact_diagnostic(value: &str, secret: Option<&str>) -> String {
+    secret
+        .filter(|candidate| !candidate.is_empty())
+        .map_or_else(
+            || value.to_string(),
+            |candidate| value.replace(candidate, "[REDACTED]"),
+        )
+}
 
 fn downloaded_key_fingerprint(
     config: &HelperConfig,
@@ -2861,6 +2885,15 @@ fn downloaded_key_fingerprint(
         deadline,
         false,
     )?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!(
+                "gpg --show-keys failed: {}",
+                command_diagnostic(&output, None)
+            ),
+        ));
+    }
     let fingerprint = String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| line.split(':').nth(9).filter(|value| !value.is_empty()))
@@ -2911,7 +2944,10 @@ fn download_pinned_key(
     if !output.status.success() {
         return Err((
             ErrorCode::OperationFailed,
-            "CrowdSec signing key download failed".into(),
+            format!(
+                "CrowdSec signing key download failed: {}",
+                command_diagnostic(&output, None)
+            ),
         ));
     }
     downloaded_key_fingerprint(config, gpg, destination, deadline)
@@ -2988,12 +3024,25 @@ fn install_pinned_repository(
             if !output.status.success() {
                 return Err((
                     ErrorCode::OperationFailed,
-                    "CrowdSec repository key conversion failed".into(),
+                    format!(
+                        "CrowdSec repository key conversion failed: {}",
+                        command_diagnostic(&output, None)
+                    ),
                 ));
             }
             fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            atomic_bytes(Path::new("/etc/apt/sources.list.d/crowdsec_crowdsec.list"), b"deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] https://packagecloud.io/crowdsec/crowdsec/any/ any main\n").map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let repository_path = Path::new("/etc/apt/sources.list.d/crowdsec_crowdsec.list");
+            atomic_bytes(repository_path, CROWDSEC_DEBIAN_REPOSITORY.as_bytes())
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let written = fs::read_to_string(repository_path)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if written != CROWDSEC_DEBIAN_REPOSITORY {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    "CrowdSec Debian repository file validation failed".into(),
+                ));
+            }
             fs::set_permissions(
                 "/etc/apt/sources.list.d/crowdsec_crowdsec.list",
                 fs::Permissions::from_mode(0o644),
@@ -3021,14 +3070,23 @@ fn install_pinned_repository(
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
                     .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
             }
-            let repo = b"[crowdsec_crowdsec]\nname=crowdsec_crowdsec\nbaseurl=https://packagecloud.io/crowdsec/crowdsec/rpm_any/rpm_any/$basearch\nrepo_gpgcheck=1\ngpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-C822EDD6B39954A1 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-FED78314A2468CCF\nsslverify=1\nmetadata_expire=300\n";
+            let repo = CROWDSEC_RHEL_REPOSITORY.as_bytes();
             let repository_key = Path::new("/etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository");
             fs::copy(&repo_key, repository_key)
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
             fs::set_permissions(repository_key, fs::Permissions::from_mode(0o644))
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            atomic_bytes(Path::new("/etc/yum.repos.d/crowdsec_crowdsec.repo"), repo)
+            let repository_path = Path::new("/etc/yum.repos.d/crowdsec_crowdsec.repo");
+            atomic_bytes(repository_path, repo)
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let written = fs::read_to_string(repository_path)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if written != CROWDSEC_RHEL_REPOSITORY {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    "CrowdSec RHEL repository file validation failed".into(),
+                ));
+            }
             fs::set_permissions(
                 "/etc/yum.repos.d/crowdsec_crowdsec.repo",
                 fs::Permissions::from_mode(0o644),
@@ -3152,44 +3210,77 @@ fn cyber_security_configure_bouncer(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let name = format!(
-        "mnscloud-firewall-bouncer-{}",
-        if safe_host.is_empty() {
-            "host"
-        } else {
-            &safe_host
-        }
-    );
-    let key_output = run_bounded_until(
-        config,
-        &cscli,
-        &[
-            "bouncers".to_string(),
-            "add".to_string(),
-            name,
-            "-o".to_string(),
-            "raw".to_string(),
-        ],
-        deadline,
-        false,
-    )?;
-    if !key_output.status.success() {
-        return Err((
-            ErrorCode::OperationFailed,
-            "Unable to create CrowdSec bouncer API key".into(),
-        ));
-    }
-    let key = String::from_utf8_lossy(&key_output.stdout)
-        .trim()
-        .to_string();
-    if key.is_empty() {
-        return Err((
-            ErrorCode::OperationFailed,
-            "Unable to create CrowdSec bouncer API key".into(),
-        ));
-    }
+    let host_suffix = if safe_host.is_empty() {
+        "host"
+    } else {
+        &safe_host
+    };
+    let stale_name = format!("mnscloud-firewall-bouncer-{host_suffix}-$(date +%s)");
     let content =
         fs::read_to_string(path).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut key = content
+        .lines()
+        .find_map(|line| line.strip_prefix("api_key:").map(str::trim))
+        .map(|value| value.trim_matches(['\'', '"']))
+        .filter(|value| !value.is_empty() && *value != "<API_KEY>" && *value != "${API_KEY}")
+        .map(str::to_string);
+    let accepted = key
+        .as_deref()
+        .is_some_and(|value| bouncer_api_key_accepted(config, value, deadline));
+    let list = run_bounded_until(config, &cscli, &["bouncers", "list"], deadline, false)?;
+    let stale_exists = String::from_utf8_lossy(&list.stdout).contains(&stale_name);
+    if !accepted || stale_exists {
+        if stale_exists {
+            let deleted = run_bounded_until(
+                config,
+                &cscli,
+                &["bouncers", "delete", &stale_name],
+                deadline,
+                false,
+            )?;
+            if !deleted.status.success() {
+                return Err((
+                    ErrorCode::OperationFailed,
+                    format!(
+                        "Unable to remove stale CrowdSec bouncer: {}",
+                        command_diagnostic(&deleted, key.as_deref())
+                    ),
+                ));
+            }
+        }
+        let name = format!(
+            "mnscloud-firewall-bouncer-{host_suffix}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs())
+        );
+        let key_output = run_bounded_until(
+            config,
+            &cscli,
+            &["bouncers", "add", &name, "-o", "raw"],
+            deadline,
+            false,
+        )?;
+        let returned_key = String::from_utf8_lossy(&key_output.stdout)
+            .trim()
+            .to_string();
+        if !key_output.status.success() || returned_key.is_empty() {
+            return Err((
+                ErrorCode::OperationFailed,
+                format!(
+                    "Unable to create CrowdSec bouncer API key: {}",
+                    command_diagnostic(&key_output, Some(&returned_key))
+                ),
+            ));
+        }
+        key = Some(returned_key);
+    }
+    let Some(key) = key else {
+        return Err((
+            ErrorCode::OperationFailed,
+            "Unable to create CrowdSec bouncer API key".into(),
+        ));
+    };
     let mode_value = match mode {
         BouncerMode::Nftables => "nftables",
         BouncerMode::Iptables => "iptables",
@@ -3211,6 +3302,35 @@ fn cyber_security_configure_bouncer(
         stdout: String::new(),
         stderr: String::new(),
     })
+}
+
+fn bouncer_api_key_accepted(config: &HelperConfig, key: &str, deadline: Instant) -> bool {
+    let header = config
+        .root_state_dir
+        .join(format!("bouncer-header-{}", uuid::Uuid::new_v4()));
+    let accepted = fs::write(&header, format!("X-Api-Key: {key}\n")).is_ok()
+        && fixed_executable_path("curl").is_some_and(|curl| {
+            let args = vec![
+                "--silent".into(),
+                "--show-error".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                "--write-out".into(),
+                "%{http_code}".into(),
+                "--max-time".into(),
+                "10".into(),
+                "--header".into(),
+                format!("@{}", header.display()),
+                "http://127.0.0.1:8080/v1/decisions?ip=127.0.0.1".into(),
+            ];
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_bounded_until(config, &curl, &refs, deadline, false)
+                .ok()
+                .filter(|output| output.status.success())
+                .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "200")
+        });
+    let _ = fs::remove_file(header);
+    accepted
 }
 
 fn cyber_security_crowdsec_hub_update(
@@ -3260,12 +3380,45 @@ fn cyber_security_systemd_enable_start(
         deadline,
         true,
     )?;
+    if unit == "crowdsec.service" && output.status.success() {
+        let ready = crowdsec_local_api_ready(config, deadline);
+        if !ready.0 {
+            return Ok(CommandStep {
+                label: format!("Enable {unit}"),
+                code: 1,
+                stdout: ready.1,
+                stderr: "CrowdSec local API did not become ready".into(),
+            });
+        }
+    }
     Ok(CommandStep {
         label: format!("Enable {unit}"),
         code: output.status.code().unwrap_or(-1),
         stdout: truncate_output(&output.stdout),
         stderr: truncate_output(&output.stderr),
     })
+}
+
+fn crowdsec_local_api_ready(config: &HelperConfig, deadline: Instant) -> (bool, String) {
+    let Some(ss) = fixed_executable_path("ss") else {
+        return (false, "ss executable not found".into());
+    };
+    let mut last = String::new();
+    for _ in 0..30 {
+        let attempt_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+        if let Ok(output) = run_bounded_until(config, &ss, &["-lntp"], attempt_deadline, false) {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("127.0.0.1:8080") || text.contains("[::1]:8080") {
+                return (true, truncate_output(&output.stdout));
+            }
+            last = command_diagnostic(&output, None);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    (false, last)
 }
 
 fn cyber_security_systemd_restart_validate(
@@ -4728,6 +4881,7 @@ mod tests {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn request_limit_is_enforced_before_decode() {
@@ -4741,6 +4895,25 @@ mod framing_tests {
     #[test]
     fn response_limit_is_one_mib() {
         assert_eq!(MAX_RESPONSE_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn bouncer_diagnostics_redact_the_generated_key() {
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1),
+            stdout: b"new-secret-key\n".to_vec(),
+            stderr: b"new-secret-key rejected\n".to_vec(),
+        };
+        let diagnostic = command_diagnostic(&output, Some("new-secret-key"));
+        assert!(!diagnostic.contains("new-secret-key"));
+        assert!(diagnostic.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn repository_constants_are_the_written_files() {
+        assert!(CROWDSEC_DEBIAN_REPOSITORY.ends_with(" any main\n"));
+        assert!(CROWDSEC_RHEL_REPOSITORY.ends_with("metadata_expire=300\n"));
+        assert!(CROWDSEC_RHEL_REPOSITORY.contains("repo_gpgcheck=1\n"));
     }
 
     #[test]
