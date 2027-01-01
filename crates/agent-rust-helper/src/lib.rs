@@ -2847,6 +2847,10 @@ const CROWDSEC_DEBIAN_REPOSITORY: &str =
 const CROWDSEC_RHEL_REPOSITORY: &str =
     "[crowdsec_crowdsec]\nname=crowdsec_crowdsec\nbaseurl=https://packagecloud.io/crowdsec/crowdsec/rpm_any/rpm_any/$basearch\nrepo_gpgcheck=1\ngpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-repository file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-C822EDD6B39954A1 file:///etc/pki/rpm-gpg/RPM-GPG-KEY-crowdsec-FED78314A2468CCF\nsslverify=1\nmetadata_expire=300\n";
 
+fn repository_content_matches(expected: &str, actual: &str) -> bool {
+    expected == actual
+}
+
 fn command_diagnostic(output: &std::process::Output, secret: Option<&str>) -> String {
     // Redact before truncating so a cut never leaves part of the secret.
     let stdout = redact_diagnostic(&String::from_utf8_lossy(&output.stdout), secret);
@@ -3037,7 +3041,7 @@ fn install_pinned_repository(
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
             let written = fs::read_to_string(repository_path)
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            if written != CROWDSEC_DEBIAN_REPOSITORY {
+            if !repository_content_matches(CROWDSEC_DEBIAN_REPOSITORY, &written) {
                 return Err((
                     ErrorCode::OperationFailed,
                     "CrowdSec Debian repository file validation failed".into(),
@@ -3081,7 +3085,7 @@ fn install_pinned_repository(
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
             let written = fs::read_to_string(repository_path)
                 .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            if written != CROWDSEC_RHEL_REPOSITORY {
+            if !repository_content_matches(CROWDSEC_RHEL_REPOSITORY, &written) {
                 return Err((
                     ErrorCode::OperationFailed,
                     "CrowdSec RHEL repository file validation failed".into(),
@@ -3477,11 +3481,7 @@ fn cyber_security_crowdsec_install_collection(
     collection: &str,
     deadline: Instant,
 ) -> Result<CommandStep, (ErrorCode, String)> {
-    if collection.is_empty()
-        || !collection
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/:-".contains(c))
-    {
+    if !valid_crowdsec_item_name(collection) {
         return Err((
             ErrorCode::InvalidRequest,
             "invalid CrowdSec collection name".into(),
@@ -3489,19 +3489,122 @@ fn cyber_security_crowdsec_install_collection(
     }
     let program = fixed_executable_path("cscli")
         .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?;
-    let output = run_bounded_until(
-        config,
-        &program,
-        &["collections", "install", collection, "--force"],
-        deadline,
-        true,
-    )?;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut code = 0;
+    let mut run = |args: &[&str]| -> Result<Option<serde_json::Value>, (ErrorCode, String)> {
+        let output = run_bounded_until(config, &program, args, deadline, true)?;
+        code = output.status.code().map_or(-1, |value| value);
+        append_bounded_output(&mut stdout, &output.stdout);
+        append_bounded_output(&mut stderr, &output.stderr);
+        if !output.status.success() {
+            return Ok(None);
+        }
+        if args.len() >= 5 && args[1] == "inspect" && args[4] == "json" {
+            let parsed = serde_json::from_slice(&output.stdout).ok();
+            if parsed.is_none() {
+                code = 1;
+            }
+            return Ok(parsed);
+        }
+        Ok(Some(serde_json::Value::Null))
+    };
+
+    if run(&["hub", "update"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    if run(&["collections", "install", collection, "--force"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    let inspect = match run(&["collections", "inspect", collection, "-o", "json"])? {
+        Some(value) => value,
+        None => return Ok(collection_step(collection, code, stdout, stderr)),
+    };
+    for (field, command) in [
+        ("collections", "collections"),
+        ("parsers", "parsers"),
+        ("scenarios", "scenarios"),
+        ("postoverflows", "postoverflows"),
+    ] {
+        let Some(items) = inspect.get(field).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in items.iter().filter_map(serde_json::Value::as_str) {
+            if !valid_crowdsec_item_name(item) {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    format!("invalid CrowdSec {command} item name"),
+                ));
+            }
+            let item_inspect = match run(&[command, "inspect", item, "-o", "json"])? {
+                Some(value) => value,
+                None => return Ok(collection_step(collection, code, stdout, stderr)),
+            };
+            let installed = item_inspect
+                .get("installed")
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|value| value);
+            let tainted = item_inspect
+                .get("tainted")
+                .and_then(serde_json::Value::as_bool)
+                .is_some_and(|value| value);
+            if (!installed || tainted) && run(&[command, "install", item, "--force"])?.is_none() {
+                return Ok(collection_step(collection, code, stdout, stderr));
+            }
+        }
+    }
+    if run(&["collections", "install", collection, "--force"])?.is_none() {
+        return Ok(collection_step(collection, code, stdout, stderr));
+    }
+    let final_inspect = match run(&["collections", "inspect", collection, "-o", "json"])? {
+        Some(value) => value,
+        None => return Ok(collection_step(collection, code, stdout, stderr)),
+    };
+    if final_inspect
+        .get("installed")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || final_inspect
+            .get("tainted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        code = 1;
+    }
     Ok(CommandStep {
         label: format!("Install CrowdSec collection {collection}"),
-        code: output.status.code().unwrap_or(-1),
-        stdout: truncate_output(&output.stdout),
-        stderr: truncate_output(&output.stderr),
+        code,
+        stdout,
+        stderr,
     })
+}
+
+fn valid_crowdsec_item_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._/:-".contains(character))
+}
+
+fn append_bounded_output(target: &mut String, bytes: &[u8]) {
+    target.push_str(&truncate_output(bytes));
+    if target.len() > MAX_OUTPUT_BYTES {
+        let boundary = target
+            .char_indices()
+            .take_while(|(index, _)| *index <= MAX_OUTPUT_BYTES)
+            .last()
+            .map_or(0, |(index, _)| index);
+        target.truncate(boundary);
+    }
+}
+
+fn collection_step(collection: &str, code: i32, stdout: String, stderr: String) -> CommandStep {
+    CommandStep {
+        label: format!("Install CrowdSec collection {collection}"),
+        code,
+        stdout,
+        stderr,
+    }
 }
 
 fn updater_restart_failure(

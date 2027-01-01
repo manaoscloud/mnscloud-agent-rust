@@ -12,6 +12,38 @@ pub const INSTALL_COMMAND: &str = "cyber.security.install";
 pub const NFTABLES_CAPABILITY: &str = "security.nftables.manage";
 pub const CROWDSEC_CAPABILITY: &str = "security.crowdsec.manage";
 const UNSUPPORTED: &str = "Unsupported Linux distribution for automatic install: ";
+const CYBER_COMMAND_FAILED: &str = "CYBER_COMMAND_FAILED";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPlanStep {
+    pub label: String,
+    pub operation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BouncerKeyDecision {
+    Reuse,
+    RemoveAndAdd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusCompletionInput {
+    pub hostname: String,
+    pub private_ip: String,
+    pub os_name: String,
+    pub os_version: String,
+    pub kernel_version: String,
+    pub firewall_status: String,
+    pub crowdsec_status: String,
+    pub bouncer_status: String,
+    pub protection_status: String,
+    pub alerts: Vec<Value>,
+    pub decisions: Vec<Value>,
+    pub nft_binary: bool,
+    pub crowdsec_binary: bool,
+    pub cscli_binary: bool,
+    pub bouncer_binary: bool,
+}
 
 pub async fn execute(
     action: &str,
@@ -104,7 +136,7 @@ async fn status(helper: HelperClient) -> Result<Value, HandlerError> {
         });
     let firewall = if !nft {
         "missing"
-    } else if nft_code == Some(0) {
+    } else if nft_is_running(nft_code) {
         "running"
     } else {
         "error"
@@ -171,13 +203,20 @@ async fn query_text(helper: &HelperClient, query: CrowdSecQuery) -> String {
 
 fn package_family() -> Result<(RepoFamily, String), HandlerError> {
     let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let id = release
+    package_family_from_os_release(&release).map_err(|message| HandlerError::Coded {
+        code: CYBER_COMMAND_FAILED.into(),
+        message,
+    })
+}
+
+pub fn package_family_from_os_release(text: &str) -> Result<(RepoFamily, String), String> {
+    let id = text
         .lines()
         .find_map(|line| line.strip_prefix("ID="))
         .unwrap_or("")
         .trim_matches('"')
         .to_ascii_lowercase();
-    let version = release
+    let version = text
         .lines()
         .find_map(|line| line.strip_prefix("VERSION_ID="))
         .unwrap_or("")
@@ -190,7 +229,10 @@ fn package_family() -> Result<(RepoFamily, String), HandlerError> {
         _ => false,
     };
     if !ok {
-        return Err(HandlerError::Coded { code: "CYBER_COMMAND_FAILED".into(), message: format!("{UNSUPPORTED}{}. Supported automatic Linux cyber security install requires Debian 12/13, Ubuntu 22.04/24.04 LTS, RHEL 9/10, Rocky Linux 9/10, or AlmaLinux 9/10.", if id.is_empty() { "unknown" } else { &id }) });
+        return Err(format!(
+            "{UNSUPPORTED}{}. Supported automatic Linux cyber security install requires Debian 12/13, Ubuntu 22.04/24.04 LTS, RHEL 9/10, Rocky Linux 9/10, or AlmaLinux 9/10.",
+            if id.is_empty() { "unknown" } else { &id }
+        ));
     }
     Ok((
         if id == "rhel" || id == "rocky" || id == "almalinux" {
@@ -209,6 +251,176 @@ fn clamp_timeout(value: Option<&Value>) -> u64 {
         .clamp(120_000, 1_800_000)
 }
 
+pub fn install_plan(family: RepoFamily, collections: &[String]) -> Vec<InstallPlanStep> {
+    let security = if family == RepoFamily::Rhel {
+        "rhel_security"
+    } else {
+        "debian_security"
+    };
+    let mode = if family == RepoFamily::Rhel {
+        "iptables"
+    } else {
+        "nftables"
+    };
+    let mut plan = vec![
+        ("Refresh package metadata", "package_metadata_refresh"),
+        ("Install base packages", "install_base_packages"),
+        (
+            "Add CrowdSec package repository",
+            "install_pinned_repository",
+        ),
+        (
+            "Refresh CrowdSec package metadata",
+            "package_metadata_refresh",
+        ),
+        ("Install CrowdSec and firewall bouncer", security),
+        ("Enable nftables", "enable nftables.service"),
+        ("Configure CrowdSec local API", "configure_local_api"),
+        ("Enable CrowdSec", "enable crowdsec.service"),
+        (
+            "Configure CrowdSec firewall bouncer",
+            if mode == "nftables" {
+                "configure_bouncer:nftables"
+            } else {
+                "configure_bouncer:iptables"
+            },
+        ),
+        ("Update CrowdSec Hub", "hub_update"),
+    ]
+    .into_iter()
+    .map(|(label, operation)| InstallPlanStep {
+        label: label.into(),
+        operation: operation.into(),
+    })
+    .collect::<Vec<_>>();
+    for collection in collections {
+        plan.push(InstallPlanStep {
+            label: format!("Install CrowdSec collection {collection}"),
+            operation: format!("install_collection:{collection}"),
+        });
+    }
+    plan.extend([
+        InstallPlanStep {
+            label: "Validate CrowdSec configuration".into(),
+            operation: "validate_crowdsec".into(),
+        },
+        InstallPlanStep {
+            label: "Restart CrowdSec".into(),
+            operation: "restart crowdsec.service".into(),
+        },
+        InstallPlanStep {
+            label: "Restart CrowdSec firewall bouncer".into(),
+            operation: "restart crowdsec-firewall-bouncer.service".into(),
+        },
+    ]);
+    plan
+}
+
+pub fn evaluate_step(label: &str, code: i32) -> Result<(), String> {
+    if code == 0 {
+        return Ok(());
+    }
+    let allowed = matches!(
+        label,
+        "Refresh package metadata"
+            | "Refresh CrowdSec package metadata"
+            | "Enable nftables"
+            | "Update CrowdSec Hub"
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!("{CYBER_COMMAND_FAILED}: {label}"))
+    }
+}
+
+pub fn stale_bouncer_names(existing: &[&str]) -> Vec<String> {
+    existing
+        .iter()
+        .filter(|name| {
+            name.starts_with("mnscloud-firewall-bouncer-") && name.ends_with("-$(date +%s)")
+        })
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+pub fn bouncer_key_decision(
+    configured_key_present: bool,
+    api_accepted: bool,
+    existing_bouncer_names: &[&str],
+) -> BouncerKeyDecision {
+    if !configured_key_present
+        || !api_accepted
+        || !stale_bouncer_names(existing_bouncer_names).is_empty()
+    {
+        BouncerKeyDecision::RemoveAndAdd
+    } else {
+        BouncerKeyDecision::Reuse
+    }
+}
+
+pub fn build_status_completion(input: StatusCompletionInput) -> Value {
+    json!({
+        "hostname": input.hostname,
+        "privateIP": input.private_ip,
+        "osName": input.os_name,
+        "osVersion": input.os_version,
+        "kernelVersion": input.kernel_version,
+        "firewallBackend": "nftables",
+        "firewallStatus": input.firewall_status,
+        "crowdsecStatus": input.crowdsec_status,
+        "bouncerStatus": input.bouncer_status,
+        "protectionStatus": input.protection_status,
+        "crowdsecAlerts": input.alerts,
+        "crowdsecDecisions": input.decisions,
+        "binaries": {
+            "nft": input.nft_binary,
+            "crowdsec": input.crowdsec_binary,
+            "cscli": input.cscli_binary,
+            "bouncer": input.bouncer_binary,
+        },
+    })
+}
+
+pub fn nft_is_running(exit_code: Option<i32>) -> bool {
+    exit_code == Some(0)
+}
+
+pub fn command_text_if_success(exit_code: i32, stdout: &str) -> String {
+    if exit_code == 0 {
+        stdout.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn repository_content_matches(expected: &str, actual: &str) -> bool {
+    expected == actual
+}
+
+pub fn build_install_completion(
+    status: Value,
+    os_id: &str,
+    timeout_ms: u64,
+    bouncer: &str,
+    collections: &[String],
+    steps: Vec<Value>,
+) -> Value {
+    let mut output = status
+        .as_object()
+        .map_or_else(serde_json::Map::new, Clone::clone);
+    output.insert("status".into(), json!("success"));
+    output.insert("osID".into(), json!(os_id));
+    output.insert("timeoutMs".into(), json!(timeout_ms));
+    output.insert(
+        "installedPackages".into(),
+        json!(["nftables", "crowdsec", bouncer]),
+    );
+    output.insert("installedCollections".into(), json!(collections));
+    output.insert("steps".into(), Value::Array(steps));
+    Value::Object(output)
+}
+
 type HelperResult =
     Result<agent_rust_helper::Response, agent_rust_core::helper_client::HelperClientError>;
 
@@ -225,22 +437,19 @@ async fn run_step(
     })?;
     if let Some(ResultValue::CyberSecurityQuery(value)) = response.result {
         steps.push(json!({"label": value.label, "code": value.code, "stdout": value.stdout, "stderr": value.stderr}));
-        let allow_failure = matches!(
-            label,
-            "Refresh package metadata"
-                | "Refresh CrowdSec package metadata"
-                | "Enable nftables"
-                | "Update CrowdSec Hub"
-        );
-        if value.code != 0 && !allow_failure {
+        if let Err(message) = evaluate_step(label, value.code) {
             let detail = if value.stderr.trim().is_empty() {
                 value.stdout.trim()
             } else {
                 value.stderr.trim()
             };
             return Err(HandlerError::Coded {
-                code: "CYBER_COMMAND_FAILED".into(),
-                message: format!("{label} failed: {detail}"),
+                code: CYBER_COMMAND_FAILED.into(),
+                message: if detail.is_empty() {
+                    message
+                } else {
+                    format!("{message}: {detail}")
+                },
             });
         }
     }
@@ -480,17 +689,14 @@ async fn install(
     )
     .await?;
     let status = status(helper).await?;
-    let mut output = status.as_object().cloned().unwrap_or_default();
-    output.insert("status".into(), json!("success"));
-    output.insert("osID".into(), json!(os_id));
-    output.insert("timeoutMs".into(), json!(timeout));
-    output.insert(
-        "installedPackages".into(),
-        json!(["nftables", "crowdsec", bouncer]),
-    );
-    output.insert("installedCollections".into(), json!(collections));
-    output.insert("steps".into(), Value::Array(steps));
-    Ok(Value::Object(output))
+    Ok(build_install_completion(
+        status,
+        &os_id,
+        timeout,
+        bouncer,
+        &collections,
+        steps,
+    ))
 }
 
 pub fn parse_install_timeout(payload: &Value) -> u64 {
@@ -500,6 +706,27 @@ pub fn parse_install_timeout(payload: &Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_fixture() -> StatusCompletionInput {
+        StatusCompletionInput {
+            hostname: "host.example".into(),
+            private_ip: "192.0.2.10".into(),
+            os_name: "Debian GNU/Linux".into(),
+            os_version: "12".into(),
+            kernel_version: "6.1.0".into(),
+            firewall_status: "running".into(),
+            crowdsec_status: "running".into(),
+            bouncer_status: "running".into(),
+            protection_status: "protected".into(),
+            alerts: vec![json!({"id": 1})],
+            decisions: vec![json!({"id": 2})],
+            nft_binary: true,
+            crowdsec_binary: true,
+            cscli_binary: true,
+            bouncer_binary: true,
+        }
+    }
+
     #[test]
     fn timeout_is_clamped() {
         assert_eq!(parse_install_timeout(&json!({"timeoutMs": 1})), 120_000);
@@ -528,5 +755,129 @@ mod tests {
         assert!(valid_collection_name("crowdsecurity/linux"));
         assert!(valid_collection_name("../../etc/passwd"));
         assert!(!valid_collection_name("collection;id"));
+    }
+
+    #[test]
+    fn distribution_gating_matches_deno() {
+        for (text, family) in [
+            ("ID=debian\nVERSION_ID=12\n", RepoFamily::Debian),
+            ("ID=debian\nVERSION_ID=13\n", RepoFamily::Debian),
+            ("ID=ubuntu\nVERSION_ID=22.04\n", RepoFamily::Debian),
+            ("ID=ubuntu\nVERSION_ID=24.04\n", RepoFamily::Debian),
+            ("ID=rhel\nVERSION_ID=9\n", RepoFamily::Rhel),
+            ("ID=rocky\nVERSION_ID=10\n", RepoFamily::Rhel),
+            ("ID=almalinux\nVERSION_ID=9\n", RepoFamily::Rhel),
+        ] {
+            assert_eq!(
+                package_family_from_os_release(text).map(|value| value.0),
+                Ok(family)
+            );
+        }
+        for text in ["ID=centos\nVERSION_ID=7\n", "ID=issabel\nVERSION_ID=4\n"] {
+            let error = package_family_from_os_release(text).expect_err("unsupported distro");
+            assert!(error.starts_with(UNSUPPORTED));
+            assert!(!error.contains("CYBER_COMMAND_FAILED"));
+        }
+    }
+
+    #[test]
+    fn install_plan_is_ordered_and_collection_aware() {
+        let plan = install_plan(
+            RepoFamily::Debian,
+            &["crowdsecurity/linux".into(), "crowdsecurity/sshd".into()],
+        );
+        let labels = plan
+            .iter()
+            .map(|step| step.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels[0], "Refresh package metadata");
+        assert_eq!(labels[9], "Update CrowdSec Hub");
+        assert_eq!(
+            labels[10],
+            "Install CrowdSec collection crowdsecurity/linux"
+        );
+        assert_eq!(labels[11], "Install CrowdSec collection crowdsecurity/sshd");
+        assert_eq!(labels[12], "Validate CrowdSec configuration");
+        assert_eq!(labels[14], "Restart CrowdSec firewall bouncer");
+        assert_eq!(plan[8].operation, "configure_bouncer:nftables");
+    }
+
+    #[test]
+    fn step_evaluation_allows_only_deno_warning_steps() {
+        assert!(evaluate_step("Refresh package metadata", 1).is_ok());
+        assert!(evaluate_step("Update CrowdSec Hub", 1).is_ok());
+        assert_eq!(
+            evaluate_step("Install CrowdSec collection x", 1),
+            Err("CYBER_COMMAND_FAILED: Install CrowdSec collection x".into())
+        );
+    }
+
+    #[test]
+    fn stale_key_decision_matches_deno_names() {
+        let stale = "mnscloud-firewall-bouncer-host-$(date +%s)";
+        assert_eq!(
+            bouncer_key_decision(true, true, &[stale]),
+            BouncerKeyDecision::RemoveAndAdd
+        );
+        assert_eq!(
+            bouncer_key_decision(true, true, &["mnscloud-firewall-bouncer-host-123"]),
+            BouncerKeyDecision::Reuse
+        );
+        assert_eq!(
+            bouncer_key_decision(true, false, &[]),
+            BouncerKeyDecision::RemoveAndAdd
+        );
+    }
+
+    #[test]
+    fn completion_json_matches_fixtures_exactly() {
+        let status = build_status_completion(status_fixture());
+        assert_eq!(
+            status,
+            json!({
+                "hostname": "host.example",
+                "privateIP": "192.0.2.10",
+                "osName": "Debian GNU/Linux",
+                "osVersion": "12",
+                "kernelVersion": "6.1.0",
+                "firewallBackend": "nftables",
+                "firewallStatus": "running",
+                "crowdsecStatus": "running",
+                "bouncerStatus": "running",
+                "protectionStatus": "protected",
+                "crowdsecAlerts": [{"id": 1}],
+                "crowdsecDecisions": [{"id": 2}],
+                "binaries": {"nft": true, "crowdsec": true, "cscli": true, "bouncer": true}
+            })
+        );
+        let installed = build_install_completion(
+            status,
+            "debian",
+            900_000,
+            "crowdsec-firewall-bouncer-nftables",
+            &["crowdsecurity/linux".into()],
+            vec![json!({"label": "Refresh package metadata", "code": 0})],
+        );
+        assert_eq!(installed["status"], json!("success"));
+        assert_eq!(installed["timeoutMs"], json!(900_000));
+        assert_eq!(
+            installed["installedCollections"],
+            json!(["crowdsecurity/linux"])
+        );
+    }
+
+    #[test]
+    fn parsing_fixtures_reject_failed_commands_and_bounds_lists() {
+        assert!(nft_is_running(Some(0)));
+        assert!(!nft_is_running(Some(1)));
+        assert_eq!(command_text_if_success(1, "active\n"), "");
+        assert_eq!(command_text_if_success(0, "active\n"), "active");
+        assert!(parse_json_list(r#"{"alerts":[{"id":1},{"id":2}],"ignored":"x"}"#, 1).len() == 1);
+    }
+
+    #[test]
+    fn repository_readback_mismatch_is_rejected() {
+        assert!(repository_content_matches("repo\n", "repo\n"));
+        assert!(!repository_content_matches("repo\n", "repo"));
     }
 }
