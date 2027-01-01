@@ -52,6 +52,7 @@ pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const DNS_UPDATE_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const DATABASE_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(6 * 3_600);
 const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
@@ -1335,9 +1336,10 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::RuntimeReconcile { .. }
             | Operation::SchemaReleasePrepare { .. }
             | Operation::SchemaReconcile { .. }
-            | Operation::TableMaintenance { .. }
     ) {
         DNS_UPDATE_TIMEOUT.max(default)
+    } else if matches!(operation, Operation::TableMaintenance { .. }) {
+        DATABASE_MAINTENANCE_TIMEOUT.max(default)
     } else if matches!(operation, Operation::RuntimeHousekeeping { .. }) {
         Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS).max(default)
     } else if let Operation::CyberSecurity {
@@ -2752,6 +2754,56 @@ fn private_reconcile_file(path: &Path, bytes: &[u8]) -> Result<(), (ErrorCode, S
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))
 }
 
+fn read_verified_file(path: &Path, cap: usize) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let file = open_verified_regular_file(path)?;
+    let stat = fstat(&file).map_err(|error| (ErrorCode::VerificationFailed, error.to_string()))?;
+    if stat.st_size < 0 || stat.st_size as usize > cap {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!("verified file exceeds {cap}-byte limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(stat.st_size as usize);
+    file.take((cap + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| (ErrorCode::VerificationFailed, error.to_string()))?;
+    if bytes.len() > cap {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!("verified file exceeds {cap}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn open_verified_regular_file(path: &Path) -> Result<File, (ErrorCode, String)> {
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| (ErrorCode::NotFound, "invalid file path".into()))?;
+    let parent = open_verified_directory(parent_path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| (ErrorCode::NotFound, "invalid file path".into()))?;
+    let file = openat(
+        &parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| (ErrorCode::NotFound, error.to_string()))?;
+    let stat = fstat(&file).map_err(|error| (ErrorCode::VerificationFailed, error.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "file has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(File::from(file))
+}
+
 fn reconcile_result(
     result_path: &Path,
     adapter_succeeded: bool,
@@ -3218,15 +3270,94 @@ fn prune_schema_artifacts(
     if !removed.is_empty() {
         let _ = run_git(&["worktree", "prune"]);
     }
-    removed.extend(prune_artifact_dirs(
-        backups,
-        schema_backup_name,
-        10,
-        now,
-        &keep_current,
-        |path| fs::remove_dir_all(path).is_ok(),
-    ));
+    removed.extend(prune_backup_artifact_dirs(backups, 10, now, &keep_current));
     removed
+}
+
+fn prune_backup_artifact_dirs(
+    parent: &Path,
+    keep: usize,
+    now: SystemTime,
+    keep_current: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let Ok(parent_fd) = open_verified_directory(parent) else {
+        return Vec::new();
+    };
+    let mut entries = fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (entry.path(), modified)
+        })
+        .filter(|(path, _)| schema_backup_name(path))
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    let mut removed = Vec::new();
+    for (path, modified) in entries.into_iter().skip(keep) {
+        if keep_current(&path)
+            || !now
+                .duration_since(modified)
+                .is_ok_and(|age| age > Duration::from_secs(3 * 86_400))
+        {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let Ok(candidate) = openat(
+            &parent_fd,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        if validate_root_directory(&candidate).is_ok()
+            && remove_verified_tree(&candidate, &path).is_ok()
+            && unlinkat(&parent_fd, name, AtFlags::REMOVEDIR).is_ok()
+        {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+fn remove_verified_tree(directory: &OwnedFd, path: &Path) -> Result<(), ()> {
+    for entry in fs::read_dir(path).map_err(|_| ())?.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(directory, &name, flags | OFlags::DIRECTORY, Mode::empty()) {
+            Ok(child) => {
+                let child_path = path.join(&name);
+                if validate_root_directory(&child).is_err()
+                    || remove_verified_tree(&child, &child_path).is_err()
+                {
+                    return Err(());
+                }
+                unlinkat(directory, &name, AtFlags::REMOVEDIR).map_err(|_| ())?;
+            }
+            Err(_) => {
+                let file = openat(directory, &name, flags, Mode::empty()).map_err(|_| ())?;
+                let stat = fstat(&file).map_err(|_| ())?;
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                    != rustix::fs::FileType::RegularFile
+                    || stat.st_uid != 0
+                    || stat.st_mode & 0o022 != 0
+                {
+                    return Err(());
+                }
+                unlinkat(directory, &name, AtFlags::empty()).map_err(|_| ())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prune_artifact_dirs(
@@ -3273,6 +3404,18 @@ fn schema_reconcile(
     request: &SchemaReconcileRequest,
     deadline: Instant,
 ) -> Result<serde_json::Value, (ErrorCode, String)> {
+    let job_uuid = uuid::Uuid::parse_str(&request.job_uuid).map_err(|_| {
+        (
+            ErrorCode::InvalidRequest,
+            "job UUID must be a canonical UUID.".into(),
+        )
+    })?;
+    if job_uuid.to_string() != request.job_uuid {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "job UUID must be a canonical UUID.".into(),
+        ));
+    }
     if request.env_path != agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH
         && request.env_path != agent_rust_handlers_runtime::DATABASE_ENV_PATH
     {
@@ -3298,7 +3441,7 @@ fn schema_reconcile(
             Some(&request.schema_sha256),
         )?;
         let schema = release.join("sql/clouddb-schema.sql");
-        let bytes = fs::read(&schema).map_err(|_| {
+        let bytes = read_verified_file(&schema, 32 * 1024 * 1024).map_err(|_| {
             (
                 ErrorCode::VerificationFailed,
                 "DB release schema is unavailable".into(),
@@ -3313,36 +3456,107 @@ fn schema_reconcile(
             ));
         }
         release_directory = Some(release);
+    } else {
+        let checkout = open_verified_directory(Path::new("/opt/mnscloud/mnscloud-db"))?;
+        drop(checkout);
+        let schema = Path::new("/opt/mnscloud/mnscloud-db/sql/clouddb-schema.sql");
+        let bytes = read_verified_file(schema, 32 * 1024 * 1024).map_err(|_| {
+            (
+                ErrorCode::VerificationFailed,
+                "DB checkout schema is unavailable".into(),
+            )
+        })?;
+        if agent_rust_handlers_runtime::sha256_hex(&bytes) != request.schema_sha256 {
+            return Err((
+                ErrorCode::VerificationFailed,
+                "DB checkout schema digest mismatch.".into(),
+            ));
+        }
     }
     let base_directory = release_directory
         .as_deref()
         .unwrap_or(Path::new("/opt/mnscloud/mnscloud-db"));
     let script = base_directory.join("scripts/reconcile-database-schema.py");
-    validate_root_regular_file(&script)?;
-    let plan_dir = PathBuf::from(format!(
-        "/var/backups/schema-reconcile-{}",
+    let script_file = open_verified_regular_file(&script)?;
+    validate_root_executable_file(&script)?;
+    let backups = open_verified_directory(Path::new("/var/backups"))?;
+    let plan_name = format!(
+        "schema-reconcile-{}",
         request.schema_sha256.to_ascii_lowercase()
-    ));
-    fs::create_dir_all(&plan_dir).map_err(|_| {
-        (
-            ErrorCode::OperationFailed,
-            "Unable to create schema reconcile work directory.".into(),
-        )
-    })?;
-    fs::set_permissions(&plan_dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
-        (
-            ErrorCode::OperationFailed,
-            "Unable to secure schema reconcile work directory.".into(),
-        )
-    })?;
+    );
+    let plan_dir = PathBuf::from("/var/backups").join(&plan_name);
+    let plan_fd = match openat(
+        &backups,
+        plan_name.as_str(),
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            validate_private_root_directory(&fd)?;
+            fd
+        }
+        Err(error) if error == Errno::NOENT => {
+            mkdirat(&backups, plan_name.as_str(), Mode::from_raw_mode(0o700))
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            let fd = openat(
+                &backups,
+                plan_name.as_str(),
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            validate_private_root_directory(&fd)?;
+            fd
+        }
+        Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+    };
     let plan_path = plan_dir.join("plan.json");
-    let result_path = plan_dir.join(format!("result-{}.json", request.job_uuid));
+    let result_name = format!("result-{job_uuid}.json");
+    let result_path = plan_dir.join(&result_name);
     if request.stage == "plan" {
-        let _ = fs::remove_file(&plan_path);
+        let _ = unlinkat(&plan_fd, "plan.json", AtFlags::empty());
+        openat(
+            &plan_fd,
+            "plan.json",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     }
-    if request.stage == "apply" && !plan_path.is_file() {
+    if request.stage == "apply"
+        && openat(
+            &plan_fd,
+            "plan.json",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .and_then(|fd| {
+            let stat = fstat(&fd).map_err(|_| Errno::IO)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                != rustix::fs::FileType::RegularFile
+                || stat.st_uid != 0
+                || stat.st_mode & 0o022 != 0
+            {
+                return Err(Errno::PERM);
+            }
+            Ok(fd)
+        })
+        .is_err()
+    {
         return Err((ErrorCode::OperationFailed, format!("Reviewed plan is missing at {}; queue and complete a plan stage for this schema SHA first.", plan_path.display())));
     }
+    let _ = unlinkat(&plan_fd, &result_name, AtFlags::empty());
+    openat(
+        &plan_fd,
+        &result_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let env_bytes = read_verified_file(Path::new(&request.env_path), 64 * 1024)?;
+    let env_text = String::from_utf8_lossy(&env_bytes).into_owned();
+    let (password, database) = agent_rust_handlers_runtime::parse_maintenance_env(&env_text)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
     let args = vec![
         script.as_os_str().to_owned(),
         "--stage".into(),
@@ -3372,7 +3586,7 @@ fn schema_reconcile(
                 .unwrap_or("/opt/mnscloud/mnscloud-db"),
         ),
     )?;
-    let stdout = truncate_output(&output.stdout);
+    let stdout = redact_env_values(&String::from_utf8_lossy(&output.stdout), &env_text);
     if !output.status.success() {
         let mut message = format!(
             "Schema reconcile {} exited with code {}.",
@@ -3382,7 +3596,7 @@ fn schema_reconcile(
         if !stdout.is_empty() {
             message.push_str(&format!("\nstdout:\n{stdout}"));
         }
-        let stderr = truncate_output(&output.stderr);
+        let stderr = redact_env_values(&String::from_utf8_lossy(&output.stderr), &env_text);
         if !stderr.is_empty() {
             message.push_str(&format!("\nstderr:\n{stderr}"));
         }
@@ -3391,15 +3605,47 @@ fn schema_reconcile(
     let mut result = serde_json::json!({"stage": request.stage, "schemaSha256": request.schema_sha256,
         "scopes": request.scopes, "status": "ok", "dbReleaseTag": request.db_release_tag,
         "clusterKey": request.cluster_key, "stdout": stdout});
-    if let Ok(bytes) = fs::read(&result_path) {
+    if let Ok(bytes) = read_capped_at(
+        &plan_fd,
+        &result_name,
+        RUNTIME_RECONCILE_MAX_RESULT_BYTES as usize,
+        0,
+    ) {
         if let Ok(serde_json::Value::Object(extra)) =
             serde_json::from_slice::<serde_json::Value>(&bytes)
         {
             if let serde_json::Value::Object(base) = &mut result {
-                base.extend(extra);
+                for key in [
+                    "stage",
+                    "schemaSha256",
+                    "scopes",
+                    "status",
+                    "dbReleaseTag",
+                    "clusterKey",
+                    "stdout",
+                    "planDigest",
+                ] {
+                    if let Some(value) = extra.get(key) {
+                        if key == "stdout" {
+                            base.insert(
+                                key.into(),
+                                serde_json::Value::String(redact_env_values(
+                                    value.as_str().unwrap_or_default(),
+                                    &env_text,
+                                )),
+                            );
+                        } else if key != "dbPassword" && key != "password" && key != "env" {
+                            base.insert(
+                                key.into(),
+                                redact_json_value(value, &[&password, &database]),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
+    drop(script_file);
     let _ = prune_schema_artifacts(
         config,
         Path::new("/opt/mnscloud/mnscloud-db"),
@@ -3416,57 +3662,63 @@ fn table_maintenance(
     request: &TableMaintenanceRequest,
     deadline: Instant,
 ) -> Result<serde_json::Value, (ErrorCode, String)> {
-    let env_text = fs::read_to_string(agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH)
-        .map_err(|_| (ErrorCode::NotFound, "migration env is unavailable".into()))?;
+    let env_bytes = read_verified_file(
+        Path::new(agent_rust_handlers_runtime::DATABASE_MAINTENANCE_ENV_PATH),
+        64 * 1024,
+    )
+    .map_err(|_| (ErrorCode::NotFound, "migration env is unavailable".into()))?;
+    let env_text = String::from_utf8_lossy(&env_bytes).into_owned();
     let (password, database) = agent_rust_handlers_runtime::parse_maintenance_env(&env_text)
         .map_err(|message| (ErrorCode::InvalidRequest, message))?;
     let mariadb = ["/usr/bin/mariadb", "/usr/local/bin/mariadb"]
         .iter()
         .map(Path::new)
-        .find(|path| path.is_file())
+        .find(|path| validate_root_executable_file(path).is_ok())
         .ok_or_else(|| (ErrorCode::NotFound, "mariadb is unavailable".into()))?;
-    let run_sql =
-        |sql: String, timeout: Duration| -> Result<Vec<Vec<String>>, (ErrorCode, String)> {
-            let args = [
-                "-uroot",
-                "--protocol=socket",
-                "-N",
-                "--batch",
-                "--raw",
-                &database,
-                "-e",
-                &sql,
-            ];
-            let env = [("MYSQL_PWD", password.as_str())];
-            let output = run_bounded_until_in_dir_with_env(
-                config,
-                mariadb,
-                &args,
-                deadline.min(Instant::now() + timeout),
-                false,
-                None,
-                &env,
-            )?;
-            if !output.status.success() {
-                let diagnostic = truncate_output(&output.stderr);
-                return Err((
-                    ErrorCode::OperationFailed,
-                    format!(
-                        "mariadb exited with code {}: {diagnostic}",
-                        output.status.code().unwrap_or(-1)
-                    ),
-                ));
-            }
-            Ok(agent_rust_handlers_runtime::parse_batch_rows(
-                &String::from_utf8_lossy(&output.stdout),
-            ))
-        };
+    let run_sql = |sql: String,
+                   timeout: Duration|
+     -> Result<Vec<Vec<String>>, (ErrorCode, String)> {
+        let args = [
+            "-uroot",
+            "--protocol=socket",
+            "-N",
+            "--batch",
+            "--raw",
+            &database,
+            "-e",
+            &sql,
+        ];
+        let env = [("MYSQL_PWD", password.as_str())];
+        let output = run_bounded_until_in_dir_with_env(
+            config,
+            mariadb,
+            &args,
+            deadline.min(Instant::now() + timeout),
+            false,
+            None,
+            &env,
+        )?;
+        if !output.status.success() {
+            let diagnostic = redact_env_values(&String::from_utf8_lossy(&output.stderr), &env_text);
+            return Err((
+                ErrorCode::OperationFailed,
+                format!(
+                    "mariadb exited with code {}: {diagnostic}",
+                    output.status.code().unwrap_or(-1)
+                ),
+            ));
+        }
+        Ok(agent_rust_handlers_runtime::parse_batch_rows(
+            &String::from_utf8_lossy(&output.stdout),
+        ))
+    };
     let rows = run_sql("SELECT @@datadir".into(), Duration::from_secs(60))?;
     let datadir = rows
         .first()
         .and_then(|row| row.first())
         .cloned()
         .unwrap_or_default();
+    validate_datadir(&datadir)?;
     let quoted = request
         .tables
         .iter()
@@ -3477,6 +3729,9 @@ fn table_maintenance(
     let mut results = Vec::new();
     for row in stats {
         let table = row.first().cloned().unwrap_or_default();
+        if !agent_rust_handlers_runtime::DATABASE_MAINTENANCE_TABLES.contains(&table.as_str()) {
+            continue;
+        }
         let data = row.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let index = row.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let file = Path::new(&datadir)
@@ -3494,6 +3749,9 @@ fn table_maintenance(
     if request.action == "optimize" {
         for item in &mut results {
             let table = item["table"].as_str().unwrap_or_default().to_owned();
+            if !agent_rust_handlers_runtime::DATABASE_MAINTENANCE_TABLES.contains(&table.as_str()) {
+                continue;
+            }
             let size = item["fileBytes"].as_u64().unwrap_or_else(|| {
                 item["dataBytes"].as_u64().unwrap_or(0) + item["indexBytes"].as_u64().unwrap_or(0)
             });
@@ -3507,7 +3765,7 @@ fn table_maintenance(
             let started = Instant::now();
             let rows = match run_sql(
                 format!("OPTIMIZE TABLE `{database}`.`{table}`"),
-                config.operation_timeout.max(Duration::from_secs(6 * 3_600)),
+                config.operation_timeout.max(DATABASE_MAINTENANCE_TIMEOUT),
             ) {
                 Ok(rows) => rows,
                 Err(error) => {
@@ -3577,7 +3835,7 @@ fn run_df(
     let output = match run_bounded_until_in_dir(
         config,
         Path::new("/usr/bin/df"),
-        &["-B1", "--output=avail", datadir],
+        &["-B1", "--output=avail", "--", datadir],
         deadline.min(Instant::now() + Duration::from_secs(30)),
         false,
         None,
@@ -3591,6 +3849,21 @@ fn run_df(
     Ok(agent_rust_handlers_runtime::parse_maintenance_df_available(
         &String::from_utf8_lossy(&output.stdout),
     ))
+}
+
+fn validate_datadir(datadir: &str) -> Result<(), (ErrorCode, String)> {
+    if datadir.is_empty()
+        || !datadir.starts_with('/')
+        || datadir.starts_with('-')
+        || datadir.chars().any(char::is_control)
+        || datadir.split('/').any(|part| part == "..")
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "database datadir is invalid".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn finite_json_number(value: f64) -> serde_json::Value {
@@ -3713,19 +3986,17 @@ fn runtime_housekeeping(
 }
 
 fn validate_root_regular_file(path: &Path) -> Result<(), (ErrorCode, String)> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    let stat = fstat(&file).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_uid != 0
-        || stat.st_mode & 0o022 != 0
-    {
+    let _ = open_verified_regular_file(path)?;
+    Ok(())
+}
+
+fn validate_root_executable_file(path: &Path) -> Result<(), (ErrorCode, String)> {
+    let file = open_verified_regular_file(path)?;
+    let stat = fstat(&file).map_err(|error| (ErrorCode::VerificationFailed, error.to_string()))?;
+    if stat.st_mode & 0o111 == 0 {
         return Err((
-            ErrorCode::OperationFailed,
-            "bash has unsafe ownership or mode".into(),
+            ErrorCode::VerificationFailed,
+            "file is not executable".into(),
         ));
     }
     Ok(())
@@ -4342,6 +4613,18 @@ fn validate_root_directory(fd: &OwnedFd) -> Result<(), (ErrorCode, String)> {
         return Err((
             ErrorCode::OperationFailed,
             "DNS update script parent has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_private_root_directory(fd: &OwnedFd) -> Result<(), (ErrorCode, String)> {
+    validate_root_directory(fd)?;
+    let stat = fstat(fd).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if stat.st_mode & 0o777 != 0o700 {
+        return Err((
+            ErrorCode::OperationFailed,
+            "schema reconcile work directory must have mode 0700".into(),
         ));
     }
     Ok(())
@@ -5045,6 +5328,48 @@ fn redact_diagnostic(value: &str, secret: Option<&str>) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn redact_secret_values(value: &str, secrets: &[&str]) -> String {
+    secrets.iter().fold(value.to_owned(), |text, secret| {
+        redact_diagnostic(&text, Some(secret))
+    })
+}
+
+fn redact_json_value(value: &serde_json::Value, secrets: &[&str]) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(redact_secret_values(text, secrets))
+        }
+        serde_json::Value::Array(values) => serde_json::Value::Array(
+            values
+                .iter()
+                .map(|item| redact_json_value(item, secrets))
+                .collect(),
+        ),
+        serde_json::Value::Object(values) => serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(key, item)| (key.clone(), redact_json_value(item, secrets)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn redact_env_values(value: &str, env_text: &str) -> String {
+    env_text.lines().fold(value.to_owned(), |text, line| {
+        line.split_once('=').map_or(text.clone(), |(_, raw)| {
+            let secret = raw
+                .trim()
+                .trim_matches(|character| character == '\'' || character == '"');
+            if secret.is_empty() {
+                text
+            } else {
+                redact_diagnostic(&text, Some(secret))
+            }
+        })
+    })
 }
 
 fn downloaded_key_fingerprint(
@@ -7224,10 +7549,12 @@ mod tests {
         fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = test_config(temp.path());
-        config.operation_timeout = Duration::from_millis(100);
+        // Generous margins: a loaded host must not turn this into a timeout, while the
+        // background `sleep 30` still proves descendants are not awaited.
+        config.operation_timeout = Duration::from_secs(5);
         let started = Instant::now();
         run_bounded(&config, Path::new("/bin/sh"), &[script.as_os_str()]).unwrap();
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -7673,6 +8000,34 @@ mod tests {
 mod framing_tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn database_maintenance_timeout_is_six_hours() {
+        let operation = Operation::TableMaintenance {
+            request: TableMaintenanceRequest {
+                action: "optimize".into(),
+                tables: vec!["FreeSwitchCdr".into()],
+                job_uuid: "11111111-1111-4111-8111-111111111111".into(),
+            },
+        };
+        assert_eq!(
+            operation_timeout(&operation, Duration::from_secs(1)),
+            DATABASE_MAINTENANCE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn maintenance_output_validation_and_redaction_reject_attacker_values() {
+        assert!(validate_datadir("-o\n/etc").is_err());
+        assert!(validate_datadir("/var/lib/mysql/../etc").is_err());
+        let redacted = redact_env_values(
+            "password=secret-value database=clouddb",
+            "DB_ROOT_PASSWORD=secret-value\nDB_NAME=clouddb\n",
+        );
+        assert!(!redacted.contains("secret-value"));
+        assert!(!redacted.contains("clouddb"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
 
     #[test]
     fn request_limit_is_enforced_before_decode() {

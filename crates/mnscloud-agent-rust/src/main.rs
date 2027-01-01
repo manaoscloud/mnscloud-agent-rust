@@ -25,7 +25,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     sync::Arc,
     time::Duration,
 };
@@ -57,9 +57,40 @@ fn runtime_product_available(product: RuntimeProduct) -> bool {
 fn runtime_reconcile_product_available(
     product: &agent_rust_handlers_runtime::RuntimeReconcileProduct,
 ) -> bool {
-    let git = fs::metadata(std::path::Path::new(product.repo).join(".git")).ok();
-    git.is_some_and(|metadata| metadata.file_type().is_dir() || metadata.file_type().is_file())
-        && fs::metadata(product.env_path).is_ok_and(|metadata| metadata.file_type().is_file())
+    let git = fs::symlink_metadata(std::path::Path::new(product.repo).join(".git")).ok();
+    git.is_some_and(|metadata| {
+        (metadata.file_type().is_dir() || metadata.file_type().is_file())
+            && metadata.uid() == 0
+            && metadata.mode() & 0o022 == 0
+    }) && verified_capability_file(std::path::Path::new(product.env_path), false)
+}
+
+fn verified_capability_file(path: &std::path::Path, executable: bool) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut current = std::path::PathBuf::from("/");
+    let components = path.components().collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        current.push(name);
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        let last = index + 1 == components.len();
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return false;
+        }
+        if last {
+            return metadata.file_type().is_file() && (!executable || metadata.mode() & 0o111 != 0);
+        }
+        if !metadata.file_type().is_dir() {
+            return false;
+        }
+    }
+    false
 }
 
 fn runtime_reconcile_available() -> bool {
@@ -1008,7 +1039,11 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         }));
     }
     if cfg!(target_os = "linux") && !config.shadow_mode {
-        if fs::metadata("/opt/mnscloud/mnscloud-db/scripts/reconcile-database-schema.py").is_ok() {
+        if verified_capability_file(
+            std::path::Path::new("/opt/mnscloud/mnscloud-db/scripts/reconcile-database-schema.py"),
+            true,
+        ) && verified_capability_file(std::path::Path::new("/usr/bin/python3"), true)
+        {
             registry.register(Arc::new(DatabaseSchemaHandler {
                 helper: agent_rust_core::helper_client::HelperClient::new(
                     agent_rust_helper::DEFAULT_SOCKET,
@@ -1016,14 +1051,16 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 ),
             }));
         }
-        if fs::metadata("/etc/mnscloud/db-migration.env").is_ok()
-            && (fs::metadata("/usr/bin/mariadb").is_ok()
-                || fs::metadata("/usr/local/bin/mariadb").is_ok())
+        if verified_capability_file(
+            std::path::Path::new("/etc/mnscloud/db-migration.env"),
+            false,
+        ) && (verified_capability_file(std::path::Path::new("/usr/bin/mariadb"), true)
+            || verified_capability_file(std::path::Path::new("/usr/local/bin/mariadb"), true))
         {
             registry.register(Arc::new(DatabaseMaintenanceHandler {
                 helper: agent_rust_core::helper_client::HelperClient::new(
                     agent_rust_helper::DEFAULT_SOCKET,
-                    Duration::from_secs(21_630),
+                    Duration::from_secs(6 * 3_600 + 300),
                 ),
             }));
         }

@@ -33,6 +33,7 @@ pub const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const HOUSEKEEPING_INTERVAL_SECS: u64 = 24 * 3_600;
 pub const HOUSEKEEPING_JITTER_SECS: u64 = 2 * 3_600;
+pub const DATABASE_MAINTENANCE_TIMEOUT_SECS: u64 = 6 * 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeReconcileProduct {
@@ -126,6 +127,11 @@ pub fn parse_schema_reconcile_job(
     payload: &serde_json::Value,
     job_uuid: &str,
 ) -> Result<SchemaReconcileRequest, String> {
+    let parsed_uuid = uuid::Uuid::parse_str(job_uuid)
+        .map_err(|_| "job UUID must be a canonical UUID.".to_owned())?;
+    if parsed_uuid.to_string() != job_uuid {
+        return Err("job UUID must be a canonical UUID.".into());
+    }
     let object = payload
         .as_object()
         .ok_or("schema payload must be an object")?;
@@ -147,28 +153,21 @@ pub fn parse_schema_reconcile_job(
     if schema_sha256.len() != 64 || !schema_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Valid schemaSha256 is required.".into());
     }
-    let scopes = object
-        .get("scopes")
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or("scopes must be strings")
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .or_else(|| {
-            object
-                .get("scopesJson")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| serde_json::from_str(value).ok())
-        })
-        .unwrap_or_else(|| vec!["schema-reconcile".into()]);
+    let scopes = if let Some(values) = object.get("scopes").and_then(serde_json::Value::as_array) {
+        values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("scopes must be strings")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(scopes_json) = object.get("scopesJson").and_then(serde_json::Value::as_str) {
+        serde_json::from_str(scopes_json).map_err(|_| "scopesJson must be valid JSON.")?
+    } else {
+        vec!["schema-reconcile".into()]
+    };
     if scopes.is_empty()
         || scopes
             .iter()
@@ -176,9 +175,30 @@ pub fn parse_schema_reconcile_job(
     {
         return Err("scopes must be a non-empty list of bounded strings.".into());
     }
-    let secret_delivery = object
-        .get("secretDelivery")
-        .and_then(serde_json::Value::as_object);
+    let secret_delivery = match object.get("secretDelivery") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_object()
+                .ok_or("secretDelivery must be an object")?,
+        ),
+    };
+    if let Some(delivery_object) = secret_delivery {
+        if delivery_object
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+            || delivery_object
+                .get("delivery")
+                .or_else(|| delivery_object.get("mode"))
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return Err(
+                "secretDelivery requires local-env delivery and an allowlisted path.".into(),
+            );
+        }
+    }
     let delivery = secret_delivery
         .and_then(|value| value.get("delivery").or_else(|| value.get("mode")))
         .and_then(serde_json::Value::as_str)
@@ -195,8 +215,11 @@ pub fn parse_schema_reconcile_job(
     if env_path != DATABASE_MAINTENANCE_ENV_PATH && env_path != DATABASE_ENV_PATH {
         return Err("Migration env path is not allowlisted.".into());
     }
-    if delivery == "openvault" {
-        return Err("OpenVault unwrap for schema migration is not active on this Agent; use local-env delivery at /etc/mnscloud/db-migration.env.".into());
+    if delivery != "local-env" {
+        if delivery == "openvault" {
+            return Err("OpenVault unwrap for schema migration is not active on this Agent; use local-env delivery at /etc/mnscloud/db-migration.env.".into());
+        }
+        return Err("secretDelivery must use local-env delivery.".into());
     }
     let db_release_tag = text("dbReleaseTag");
     let db_release_tag = (!db_release_tag.is_empty()).then_some(db_release_tag.to_owned());
@@ -1664,7 +1687,7 @@ mod tests {
         let digest = "a".repeat(64);
         let valid = serde_json::json!({"stage":"plan", "schemaSha256":digest,
             "dbReleaseTag":"v0.1.1", "scopes":["schema-reconcile"]});
-        assert!(parse_schema_reconcile_job(&valid, "job").is_ok());
+        assert!(parse_schema_reconcile_job(&valid, "11111111-1111-4111-8111-111111111111").is_ok());
         for (key, value) in [
             ("stage", "main"),
             ("schemaSha256", "bad"),
@@ -1672,13 +1695,27 @@ mod tests {
         ] {
             let mut payload = valid.clone();
             payload[key] = serde_json::Value::String(value.into());
-            assert!(parse_schema_reconcile_job(&payload, "job").is_err());
+            assert!(
+                parse_schema_reconcile_job(&payload, "11111111-1111-4111-8111-111111111111")
+                    .is_err()
+            );
         }
         let mut openvault = valid;
-        openvault["secretDelivery"] = serde_json::json!({"delivery":"openvault"});
-        assert!(parse_schema_reconcile_job(&openvault, "job")
-            .unwrap_err()
-            .contains("OpenVault"));
+        openvault["secretDelivery"] =
+            serde_json::json!({"delivery":"openvault", "path":"/etc/mnscloud/db-migration.env"});
+        assert!(
+            parse_schema_reconcile_job(&openvault, "11111111-1111-4111-8111-111111111111")
+                .unwrap_err()
+                .contains("OpenVault")
+        );
+        let malformed_scopes =
+            serde_json::json!({"stage":"plan", "schemaSha256":"a".repeat(64), "scopesJson":"["});
+        assert!(parse_schema_reconcile_job(
+            &malformed_scopes,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_err());
+        assert!(parse_schema_reconcile_job(&malformed_scopes, "job/escape").is_err());
     }
 
     #[test]

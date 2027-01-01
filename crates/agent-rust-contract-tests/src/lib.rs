@@ -248,7 +248,11 @@ mod tests {
     fn database_schema_and_maintenance_cases_match_deno_guards() {
         let digest = "a".repeat(64);
         let valid = serde_json::json!({"stage":"plan", "schemaSha256":digest, "dbReleaseTag":"v0.1.1", "scopes":["schema-reconcile"]});
-        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(&valid, "job").is_ok());
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &valid,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_ok());
         for (key, value) in [
             ("stage", "main"),
             ("schemaSha256", "bad"),
@@ -256,17 +260,28 @@ mod tests {
         ] {
             let mut payload = valid.clone();
             payload[key] = serde_json::Value::String(value.into());
-            assert!(
-                agent_rust_handlers_runtime::parse_schema_reconcile_job(&payload, "job").is_err()
-            );
+            assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+                &payload,
+                "11111111-1111-4111-8111-111111111111"
+            )
+            .is_err());
         }
         let mut openvault = valid;
-        openvault["secretDelivery"] = serde_json::json!({"delivery":"openvault"});
-        assert!(
-            agent_rust_handlers_runtime::parse_schema_reconcile_job(&openvault, "job")
-                .unwrap_err()
-                .contains("OpenVault")
-        );
+        openvault["secretDelivery"] =
+            serde_json::json!({"delivery":"openvault", "path":"/etc/mnscloud/db-migration.env"});
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &openvault,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .unwrap_err()
+        .contains("OpenVault"));
+        let malformed_scopes =
+            serde_json::json!({"stage":"plan", "schemaSha256":"a".repeat(64), "scopesJson":"["});
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &malformed_scopes,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_err());
         assert_eq!(select_maintenance_tables(None).unwrap().len(), 7);
         assert_eq!(
             select_maintenance_tables(Some(&serde_json::json!(["FreeSwitchCdr", "FreeSwitchCdr"])))
