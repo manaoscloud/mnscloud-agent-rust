@@ -2469,16 +2469,27 @@ fn cyber_security_antivirus(
             );
         }
         let freshclam = run_bounded_until(config, &program, &args, deadline, true);
-        if service_active {
-            let _ = run_bounded_until(
+        let restart = if service_active {
+            Some(run_bounded_until(
                 config,
                 &config.systemctl_path,
                 &["start", "clamav-freshclam"],
                 deadline,
                 false,
-            );
+            ))
+        } else {
+            None
+        };
+        let freshclam = freshclam?;
+        if let Some(error) = updater_restart_failure(
+            freshclam.status.success() || freshclam.status.code() == Some(1),
+            restart
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_ok_and(|output| output.status.success())),
+        ) {
+            return Err(error);
         }
-        freshclam?
+        freshclam
     } else {
         run_bounded_until(config, &program, &args, deadline, true)?
     };
@@ -2521,6 +2532,16 @@ fn cyber_security_antivirus(
         stdout: tail_output(&output.stdout),
         stderr: tail_output(&output.stderr),
     })
+}
+
+fn updater_restart_failure(
+    update_succeeded: bool,
+    restart_succeeded: bool,
+) -> Option<(ErrorCode, String)> {
+    (update_succeeded && !restart_succeeded).then_some((
+        ErrorCode::OperationFailed,
+        "ClamAV signature update succeeded, but the updater service could not be restarted".into(),
+    ))
 }
 
 fn active_unit(config: &HelperConfig, unit: &str) -> bool {
@@ -3966,5 +3987,14 @@ mod framing_tests {
                 .expect_err("unknown backend must be rejected");
             assert_eq!(error.0, ErrorCode::InvalidRequest);
         }
+    }
+
+    #[test]
+    fn antivirus_update_fails_when_active_updater_cannot_restart() {
+        let error = updater_restart_failure(true, false).expect("restart failure");
+        assert_eq!(error.0, ErrorCode::OperationFailed);
+        assert!(error.1.contains("updater service could not be restarted"));
+        assert!(updater_restart_failure(false, false).is_none());
+        assert!(updater_restart_failure(true, true).is_none());
     }
 }

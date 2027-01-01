@@ -9,12 +9,16 @@ use agent_rust_handlers_base::HandlerError;
 use agent_rust_helper::{CyberSecurityAntivirusAction, Operation, ResultValue};
 use sha2::{Digest, Sha256};
 use std::{
-    path::Path,
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, time::timeout};
 
-const CLAM_SCAN_PATHS: [&str; 2] = ["/usr/bin/clamscan", "/usr/bin/clamdscan"];
+const CLAM_SCAN_COMMANDS: [&str; 2] = ["clamscan", "clamdscan"];
+
+fn executable(name: &str) -> Option<PathBuf> {
+    super::super::patch::find_executable_path(name)
+}
 
 #[derive(Debug)]
 pub struct ActionStep {
@@ -104,7 +108,9 @@ fn memory_failure_step(memory_is_sufficient: bool) -> Option<ActionStep> {
     })
 }
 fn installed() -> bool {
-    CLAM_SCAN_PATHS.iter().any(|path| Path::new(path).is_file())
+    CLAM_SCAN_COMMANDS
+        .iter()
+        .any(|name| executable(name).is_some())
 }
 
 pub async fn collect_state(
@@ -183,18 +189,36 @@ fn parse_signature_updated_at(text: &str) -> Option<String> {
         .map(str::parse)
         .collect::<Result<_, _>>()
         .ok()?;
-    if time.len() != 3 || time.iter().any(|value| *value < 0) {
+    let year = parts[4].parse::<i64>().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || time.len() != 3
+        || !(0..=23).contains(&time[0])
+        || !(0..=59).contains(&time[1])
+        || !(0..=59).contains(&time[2])
+    {
         return None;
     }
-    let year = parts[4].parse::<i64>().ok()?;
     Some(format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
         time[0], time[1], time[2]
     ))
 }
 
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 async fn process_running(name: &str) -> bool {
-    Command::new("/usr/bin/pgrep")
+    let Some(pgrep) = executable("pgrep") else {
+        return false;
+    };
+    Command::new(pgrep)
         .args(["-x", name])
         .output()
         .await
@@ -203,7 +227,10 @@ async fn process_running(name: &str) -> bool {
 }
 
 async fn version_output() -> String {
-    for path in CLAM_SCAN_PATHS {
+    for name in CLAM_SCAN_COMMANDS {
+        let Some(path) = executable(name) else {
+            continue;
+        };
         let Ok(result) = timeout(
             Duration::from_secs(10),
             Command::new(path).arg("--version").output(),
@@ -297,8 +324,11 @@ pub async fn run_action(
 }
 
 async fn daemon_running() -> bool {
+    let Some(systemctl) = executable("systemctl") else {
+        return false;
+    };
     for unit in ["clamav-daemon", "clamd@scan", "clamd"] {
-        let Ok(output) = Command::new("/usr/bin/systemctl")
+        let Ok(output) = Command::new(&systemctl)
             .args(["is-active", unit])
             .output()
             .await
@@ -418,7 +448,7 @@ mod tests {
 
     #[test]
     fn parses_versions_and_strict_found_lines_with_two_hundred_limit() {
-        assert_eq!(CLAM_SCAN_PATHS[0], "/usr/bin/clamscan");
+        assert_eq!(CLAM_SCAN_COMMANDS[0], "clamscan");
         assert_eq!(
             parse_clam_version("ClamAV 1.0.7/27450/Sat Nov  9 08:21:26 2026\n"),
             (Some("1.0.7".into()), Some("27450".into()))
@@ -426,6 +456,20 @@ mod tests {
         assert_eq!(
             parse_signature_updated_at("ClamAV 1.0.7/27500/Tue Dec 30 09:31:22 2025\n"),
             Some("2025-12-30T09:31:22.000Z".into())
+        );
+        for invalid in [
+            "ClamAV 1.0.7/27500/Tue Feb 29 09:31:22 2025",
+            "ClamAV 1.0.7/27500/Tue Apr 31 09:31:22 2025",
+            "ClamAV 1.0.7/27500/Tue Dec 30 24:00:00 2025",
+            "ClamAV 1.0.7/27500/Tue Dec 30 23:60:00 2025",
+            "ClamAV 1.0.7/27500/Tue Dec 30 23:59:60 2025",
+            "ClamAV 1.0.7/27500/Tue Dec 30 23:59:59 1969",
+        ] {
+            assert_eq!(parse_signature_updated_at(invalid), None);
+        }
+        assert_eq!(
+            parse_signature_updated_at("ClamAV 1.0.7/27500/Thu Feb 29 23:59:59 2024"),
+            Some("2024-02-29T23:59:59.000Z".into())
         );
         assert_eq!(
             parse_clam_version("ClamAV 1.0.7"),

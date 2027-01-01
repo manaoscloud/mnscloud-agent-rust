@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio::{
     process::Command,
@@ -86,6 +86,15 @@ async fn command(program: &Path, args: &[&str]) -> Option<(i32, String, String)>
     ))
 }
 
+fn executable(name: &str) -> Option<PathBuf> {
+    super::super::patch::find_executable_path(name)
+}
+
+async fn command_named(name: &str, args: &[&str]) -> Option<(i32, String, String)> {
+    let program = executable(name)?;
+    command(&program, args).await
+}
+
 fn stat(path: &str) -> Option<(u32, u32)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     Some((metadata.permissions().mode() & 0o7777, metadata.uid()))
@@ -110,23 +119,20 @@ pub async fn collect(helper: &HelperClient) -> Result<LinuxFacts, HandlerError> 
     let mut sysctl = HashMap::new();
     for key in SYSCTL_KEYS {
         let path = format!("/proc/sys/{}", key.replace('.', "/"));
-        let value =
-            command(Path::new("/usr/bin/cat"), &[&path])
-                .await
-                .and_then(|(code, stdout, _)| {
-                    if code == 0 {
-                        parse_sysctl_value(&stdout)
-                    } else {
-                        None
-                    }
-                });
+        let value = command_named("cat", &[&path])
+            .await
+            .and_then(|(code, stdout, _)| {
+                if code == 0 {
+                    parse_sysctl_value(&stdout)
+                } else {
+                    None
+                }
+            });
         sysctl.insert(key.into(), value);
     }
     let mut active_units = HashSet::new();
     for unit in WATCHED_UNITS {
-        if let Some((code, stdout, _)) =
-            command(Path::new("/usr/bin/systemctl"), &["is-active", unit]).await
-        {
+        if let Some((code, stdout, _)) = command_named("systemctl", &["is-active", unit]).await {
             if code == 0 && stdout.trim() == "active" {
                 active_units.insert(unit.into());
             }
@@ -136,17 +142,13 @@ pub async fn collect(helper: &HelperClient) -> Result<LinuxFacts, HandlerError> 
         Some("ufw active".into())
     } else if active_units.contains("firewalld") {
         Some("firewalld active".into())
-    } else if let Some((code, stdout, _)) =
-        command(Path::new("/usr/sbin/nft"), &["list", "ruleset"]).await
-    {
+    } else if let Some((code, stdout, _)) = command_named("nft", &["list", "ruleset"]).await {
         if code == 0 && nft_input_sufficient(&stdout) {
             Some("nftables input hook".into())
         } else {
             iptables_firewall().await
         }
-    } else if let Some((code, stdout, _)) =
-        command(Path::new("/usr/sbin/iptables"), &["-S", "INPUT"]).await
-    {
+    } else if let Some((code, stdout, _)) = command_named("iptables", &["-S", "INPUT"]).await {
         if code == 0 && iptables_input_sufficient(&stdout) {
             Some("iptables INPUT rules".into())
         } else {
@@ -155,7 +157,7 @@ pub async fn collect(helper: &HelperClient) -> Result<LinuxFacts, HandlerError> 
     } else {
         None
     };
-    let sshd = command(Path::new("/usr/sbin/sshd"), &["-T"])
+    let sshd = command_named("sshd", &["-T"])
         .await
         .and_then(|(code, stdout, _)| (code == 0).then(|| parse_sshd_config(&stdout)));
     Ok(LinuxFacts {
@@ -187,7 +189,7 @@ fn iptables_input_sufficient(text: &str) -> bool {
 }
 
 async fn iptables_firewall() -> Option<String> {
-    command(Path::new("/usr/sbin/iptables"), &["-S", "INPUT"])
+    command_named("iptables", &["-S", "INPUT"])
         .await
         .and_then(|(code, stdout, _)| {
             (code == 0 && iptables_input_sufficient(&stdout))
