@@ -95,6 +95,19 @@ against it at all.
 
 ## Security posture and antivirus operations
 
+## Cyber security status and install operations
+
+The helper exposes typed operations for `nft list ruleset`, CrowdSec service/bouncer state and
+bounded `cscli alerts`/`decisions` JSON, fixed Debian/RHEL package installation, pinned CrowdSec
+repository setup, allowlisted `systemd enable --now`, and `crowdsec -t` validation. These are not
+general command execution: executable paths are trusted fixed paths, argv is constructed by the
+helper, output is bounded, and each request has a deadline. Package and collection validation is
+performed before a privileged operation is sent.
+
+The repository setup uses the official packagecloud CrowdSec repository and checks the primary key
+fingerprint against the three keys accepted by the Deno Agent before installing the keyring. API
+keys, bouncer keys, and credential files are never logged or serialized in a helper response.
+
 `CyberSecurityPostureFacts` reads `/etc/shadow` in the helper and returns only empty-password
 account names plus shadow mode and uid. Hashes and file contents are never serialized.
 `CyberSecurityAntivirus{action, backend}` accepts only the fixed update, quick-scan, full-scan,

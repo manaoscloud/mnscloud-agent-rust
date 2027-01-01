@@ -1,6 +1,7 @@
 //! Linux patch apply and simulation. Payload parsing and output parsing are pure and mirror the
 //! Deno security-patch lane; package mutations are restricted to typed helper operations.
 
+use crate::cyber;
 use crate::{inventory, posture};
 use agent_rust_core::helper_client::HelperClient;
 use agent_rust_handlers_base::{
@@ -518,6 +519,15 @@ impl CapabilityHandler for CyberSecurityHandler {
                 posture::POSTURE_COMMAND => posture::collect_posture(helper.clone()).await,
                 posture::ANTIVIRUS_COMMAND => {
                     posture::run_antivirus_action(job.payload, helper.clone()).await
+                }
+                cyber::STATUS_COMMAND | cyber::INSTALL_COMMAND => {
+                    cyber::execute(
+                        job.action.as_deref().unwrap_or_default(),
+                        job.payload,
+                        helper,
+                        progress,
+                    )
+                    .await
                 }
                 PATCH_COMMAND => {
                     apply(

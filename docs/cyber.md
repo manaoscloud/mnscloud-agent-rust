@@ -28,6 +28,26 @@ capability entirely and never collects or uploads inventory.
 
 ## Security posture and ClamAV
 
+## Cyber security status and installation
+
+The Linux cyber handler also accepts `cyber.security.status` with `{}` and
+`cyber.security.install`. Status returns the Deno-compatible hostname, private IP, OS and kernel
+fields, `nftables` firewall state, CrowdSec and firewall-bouncer states, the derived
+`protectionStatus`, bounded CrowdSec alerts and decisions, and fixed-path binary availability.
+
+Install accepts `timeoutMs` (clamped to 120,000–1,800,000 ms; the default is 900,000) and a
+validated `collections` array. The default collections are `crowdsecurity/linux` and
+`crowdsecurity/sshd`; collection names use the Deno allowlist regex and are deduplicated by the
+caller. Automatic installation is refused unless `/etc/os-release` identifies Debian 12/13,
+Ubuntu 22.04/24.04 LTS, RHEL 9/10, Rocky Linux 9/10, or AlmaLinux 9/10. CentOS 7 and Issabel
+therefore receive the Deno-compatible unsupported-distribution error.
+
+Package installation, repository key setup, nftables ruleset reads, systemd enable/start, CrowdSec
+configuration validation, and `cscli` event queries run through the root helper's typed operations.
+The Agent never accepts a command, repository URL, package name, unit name, API key, bouncer key,
+or credential-file path from the job. It does not add firewall rules; enabling the packaged
+`nftables` service is the only firewall action in this lane.
+
 The Linux cyber lane advertises `cyber.security.posture.v1`. The platform submits
 `cyber.security.posture.collect` with `{}`, or `cyber.security.antivirus.run` with `action` set
 to `update`, `quick_scan`, `full_scan`, or `install`.
