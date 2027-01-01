@@ -520,7 +520,7 @@ impl CapabilityHandler for CyberSecurityHandler {
                 posture::ANTIVIRUS_COMMAND => {
                     posture::run_antivirus_action(job.payload, helper.clone()).await
                 }
-                cyber::STATUS_COMMAND | cyber::INSTALL_COMMAND => {
+                cyber::STATUS_COMMAND | cyber::INSTALL_COMMAND | cyber::PROFILE_APPLY_COMMAND => {
                     cyber::execute(
                         job.action.as_deref().unwrap_or_default(),
                         job.payload,

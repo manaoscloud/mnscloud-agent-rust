@@ -97,6 +97,14 @@ against it at all.
 
 ## Cyber security status and install operations
 
+Profile apply adds typed helper operations for atomic writes/removals of the exact MNSCloud-owned
+CrowdSec paths, fixed-argv decision list/add/delete calls, and `systemctl reload crowdsec.service`
+with a bounded restart fallback. Decision values, CIDRs, durations, IDs, reasons, paths, and units
+are validated in the helper. `cscli` calls retry with the Deno sequence of 1, 2, 3, 4, 5, 5, 5,
+and 5 seconds while the local API becomes ready. Managed file content is size-capped before an
+atomic rename and subprocess output is redacted before truncation; no CrowdSec API key or
+credential-file content crosses the helper boundary.
+
 The helper exposes typed operations for `nft list ruleset`, CrowdSec service/bouncer state and
 bounded `cscli alerts`/`decisions` JSON, fixed Debian/RHEL package installation, pinned CrowdSec
 repository setup, allowlisted `systemd enable --now`, and `crowdsec -t` validation. These are not

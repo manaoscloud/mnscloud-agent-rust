@@ -30,6 +30,28 @@ capability entirely and never collects or uploads inventory.
 
 ## Cyber security status and installation
 
+### Profile apply
+
+`cyber.security.profile.apply` uses the Deno profile contract. It clamps `timeoutMs` to
+120,000–1,800,000 ms, normalizes `mode`, `level`, and decision duration, filters service and
+collection names, writes only MNSCloud-owned CrowdSec policy/acquisition files, installs the
+selected collections, reloads CrowdSec (falling back to restart), and converges only decisions
+with origin `cscli` and scenario `mnscloud-list`. `bouncerEnabled: false` leaves the host in
+monitor mode and skips blocklist enforcement; it never changes firewall rules.
+
+The completion includes `profileName`, `mode`, `level`, `decisionDuration`, `bouncerEnabled`,
+selected `services`, `installedCollections`, `policyArtifacts`, `acquisitions`, `lists`, and
+bounded `steps`, alongside the normal status fields. Allowlist and trusted-network entries are
+validated as IPv4/IPv6 addresses or CIDRs. Blocklist entries are refreshed with their requested
+expiry and stale MNSCloud-owned decisions are removed; CrowdSec-generated or manually-created
+decisions are untouched.
+
+Managed paths are `/etc/crowdsec/parsers/s02-enrich/mnscloud-whitelist.yaml`,
+`/etc/crowdsec/profiles.yaml.local`, the MNSCloud strict/SIP parser files, and
+`/etc/crowdsec/acquis.d/mnscloud-profile.yaml`. The root helper atomically writes/removes these
+files with root ownership and mode `0644`; API keys and credential-file contents are never part of
+the result or diagnostics.
+
 The Linux cyber handler also accepts `cyber.security.status` with `{}` and
 `cyber.security.install`. Status returns the Deno-compatible hostname, private IP, OS and kernel
 fields, `nftables` firewall state, CrowdSec and firewall-bouncer states, the derived

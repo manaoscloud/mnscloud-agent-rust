@@ -6,9 +6,12 @@ use nix::{
     fcntl::{fcntl, FcntlArg, OFlag},
     poll::{poll, PollFd, PollFlags, PollTimeout},
     sys::signal::{killpg, Signal},
-    unistd::Pid,
+    unistd::{fchown, Gid, Pid, Uid},
 };
-use rustix::fs::{fstat, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, CWD};
+use rustix::fs::{
+    fchmod, fstat, fsync, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, CWD,
+};
+use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -132,6 +135,10 @@ pub enum Operation {
     CyberSecurityCrowdSecQuery {
         query: CrowdSecQuery,
     },
+    CyberSecurityCrowdSecJournalTail {
+        unit: String,
+        lines: u16,
+    },
     CyberSecurityPackageInstallFixed {
         family: RepoFamily,
         package_set: FixedPackageSet,
@@ -156,6 +163,29 @@ pub enum Operation {
     CyberSecurityCrowdSecValidate,
     CyberSecurityCrowdSecInstallCollection {
         collection: String,
+    },
+    CyberSecurityCrowdSecWriteOwnedFile {
+        path: String,
+        content: String,
+    },
+    CyberSecurityCrowdSecReadOwnedFile {
+        path: String,
+    },
+    CyberSecurityCrowdSecRemoveOwnedFile {
+        path: String,
+    },
+    CyberSecurityCrowdSecDecisionsList,
+    CyberSecurityCrowdSecDecisionAdd {
+        value: String,
+        cidr: bool,
+        duration: String,
+        reason: String,
+    },
+    CyberSecurityCrowdSecDecisionDelete {
+        id: u64,
+    },
+    CyberSecurityCrowdSecSystemdReloadRestart {
+        unit: String,
     },
 }
 
@@ -516,7 +546,9 @@ fn bounded_response(response: &Response) -> Response {
             }
             ResultValue::CyberSecurityQuery(step) => {
                 truncate_json_string(&mut step.label);
-                truncate_json_string(&mut step.stdout);
+                if step.label != "Read CrowdSec managed file" {
+                    truncate_json_string(&mut step.stdout);
+                }
                 truncate_json_string(&mut step.stderr);
             }
         }
@@ -799,6 +831,14 @@ async fn execute(
         | Operation::CyberSecuritySystemdRestartValidate { .. }
         | Operation::CyberSecurityCrowdSecValidate
         | Operation::CyberSecurityCrowdSecInstallCollection { .. } => Some(package_lock.clone()),
+        Operation::CyberSecurityCrowdSecWriteOwnedFile { .. }
+        | Operation::CyberSecurityCrowdSecReadOwnedFile { .. }
+        | Operation::CyberSecurityCrowdSecRemoveOwnedFile { .. }
+        | Operation::CyberSecurityCrowdSecDecisionsList
+        | Operation::CyberSecurityCrowdSecDecisionAdd { .. }
+        | Operation::CyberSecurityCrowdSecDecisionDelete { .. }
+        | Operation::CyberSecurityCrowdSecJournalTail { .. }
+        | Operation::CyberSecurityCrowdSecSystemdReloadRestart { .. } => Some(package_lock.clone()),
         _ => None,
     };
     let guard = if let Some(lock) = operation_lock {
@@ -950,6 +990,17 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::CyberSecurityCrowdSecJournalTail { unit, lines } => {
+                match cyber_security_crowdsec_journal_tail(
+                    &config,
+                    &unit,
+                    lines,
+                    operation_deadline,
+                ) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
             Operation::CyberSecurityPackageInstallFixed {
                 family,
                 package_set,
@@ -1022,6 +1073,62 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::CyberSecurityCrowdSecWriteOwnedFile { path, content } => {
+                match cyber_security_crowdsec_write_owned_file(&path, &content) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecReadOwnedFile { path } => {
+                match cyber_security_crowdsec_read_owned_file(&path) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecRemoveOwnedFile { path } => {
+                match cyber_security_crowdsec_remove_owned_file(&path) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecDecisionsList => {
+                match cyber_security_crowdsec_decisions_list(&config, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecDecisionAdd {
+                value,
+                cidr,
+                duration,
+                reason,
+            } => match cyber_security_crowdsec_decision_add(
+                &config,
+                &value,
+                cidr,
+                &duration,
+                &reason,
+                operation_deadline,
+            ) {
+                Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::CyberSecurityCrowdSecDecisionDelete { id } => {
+                match cyber_security_crowdsec_decision_delete(&config, id, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::CyberSecurityCrowdSecSystemdReloadRestart { unit } => {
+                match cyber_security_crowdsec_systemd_reload_restart(
+                    &config,
+                    &unit,
+                    operation_deadline,
+                ) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityQuery(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
         }
     })
     .await
@@ -1060,6 +1167,14 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::CyberSecuritySystemdRestartValidate { .. }
             | Operation::CyberSecurityCrowdSecValidate
             | Operation::CyberSecurityCrowdSecInstallCollection { .. }
+            | Operation::CyberSecurityCrowdSecWriteOwnedFile { .. }
+            | Operation::CyberSecurityCrowdSecReadOwnedFile { .. }
+            | Operation::CyberSecurityCrowdSecRemoveOwnedFile { .. }
+            | Operation::CyberSecurityCrowdSecDecisionsList
+            | Operation::CyberSecurityCrowdSecDecisionAdd { .. }
+            | Operation::CyberSecurityCrowdSecDecisionDelete { .. }
+            | Operation::CyberSecurityCrowdSecJournalTail { .. }
+            | Operation::CyberSecurityCrowdSecSystemdReloadRestart { .. }
     ) {
         default.max(Duration::from_secs(1_800))
     } else {
@@ -2770,6 +2885,41 @@ fn cyber_security_crowdsec_query(
     })
 }
 
+fn cyber_security_crowdsec_journal_tail(
+    config: &HelperConfig,
+    unit: &str,
+    lines: u16,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !matches!(
+        unit,
+        "crowdsec.service" | "crowdsec-firewall-bouncer.service"
+    ) || lines == 0
+        || lines > 80
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec journal request".into(),
+        ));
+    }
+    let args = [
+        "-u".to_owned(),
+        unit.to_owned(),
+        "-n".to_owned(),
+        lines.to_string(),
+        "--no-pager".to_owned(),
+        "-o".to_owned(),
+        "cat".to_owned(),
+    ];
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let journalctl = fixed_executable_path("journalctl").ok_or((
+        ErrorCode::NotFound,
+        "journalctl executable not found".into(),
+    ))?;
+    let output = run_bounded_until(config, &journalctl, &refs, deadline, true)?;
+    Ok(command_step("CrowdSec journal tail", output))
+}
+
 fn cyber_security_package_install_fixed(
     config: &HelperConfig,
     family: &RepoFamily,
@@ -2863,12 +3013,28 @@ fn command_diagnostic(output: &std::process::Output, secret: Option<&str>) -> St
 }
 
 fn redact_diagnostic(value: &str, secret: Option<&str>) -> String {
-    secret
+    let redacted = secret
         .filter(|candidate| !candidate.is_empty())
         .map_or_else(
             || value.to_string(),
             |candidate| value.replace(candidate, "[REDACTED]"),
-        )
+        );
+    redacted
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("api_key") || lower.contains("api-key") || lower.contains("x-api-key")
+            {
+                line.split_once(':').map_or_else(
+                    || "[REDACTED]".to_owned(),
+                    |(key, _)| format!("{key}: [REDACTED]"),
+                )
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn downloaded_key_fingerprint(
@@ -3125,11 +3291,13 @@ fn cyber_security_package_metadata_refresh(
 }
 
 fn command_step(label: &str, output: std::process::Output) -> CommandStep {
+    let stdout = redact_diagnostic(&String::from_utf8_lossy(&output.stdout), None);
+    let stderr = redact_diagnostic(&String::from_utf8_lossy(&output.stderr), None);
     CommandStep {
         label: label.into(),
         code: output.status.code().unwrap_or(-1),
-        stdout: truncate_output(&output.stdout),
-        stderr: truncate_output(&output.stderr),
+        stdout: truncate_output(stdout.as_bytes()),
+        stderr: truncate_output(stderr.as_bytes()),
     }
 }
 
@@ -3598,6 +3766,445 @@ fn valid_crowdsec_item_name(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "._/:-".contains(character))
+}
+
+/// The only files the helper may write or remove under /etc/crowdsec: the exact
+/// set the Deno Agent manages, with no prefix or pattern match.
+const CROWDSEC_OWNED_FILES: [&str; 5] = [
+    "/etc/crowdsec/parsers/s02-enrich/mnscloud-whitelist.yaml",
+    "/etc/crowdsec/profiles.yaml.local",
+    "/etc/crowdsec/scenarios/mnscloud-profile.yaml",
+    "/etc/crowdsec/parsers/s01-parse/mnscloud-sip-edge.yaml",
+    "/etc/crowdsec/acquis.d/mnscloud-profile.yaml",
+];
+const CROWDSEC_MAX_MANAGED_FILE_BYTES: usize = 128 * 1024;
+
+fn valid_crowdsec_owned_path(path: &str) -> bool {
+    CROWDSEC_OWNED_FILES.contains(&path)
+}
+
+fn crowdsec_file_step(label: &str, code: i32, stderr: String) -> CommandStep {
+    CommandStep {
+        label: label.into(),
+        code,
+        stdout: String::new(),
+        stderr: redact_diagnostic(&stderr, None),
+    }
+}
+
+fn cyber_security_crowdsec_write_owned_file(
+    path: &str,
+    content: &str,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !valid_crowdsec_owned_path(path) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "CrowdSec path is not allowlisted".into(),
+        ));
+    }
+    if content.len() > CROWDSEC_MAX_MANAGED_FILE_BYTES || content.contains('\0') {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "CrowdSec file is too large or contains NUL".into(),
+        ));
+    }
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let target_name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, target_name)?;
+    let temp_name = format!(
+        ".mnscloud-write-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |value| value.as_nanos())
+    );
+    let result = (|| {
+        let fd = openat(
+            &parent_fd,
+            temp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        let mut file = File::from(fd);
+        file.write_all(content.as_bytes())
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fchown(&file, Some(Uid::from_raw(0)), Some(Gid::from_raw(0)))
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fchmod(&file, Mode::from_raw_mode(0o644))
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        renameat(&parent_fd, temp_name.as_str(), &parent_fd, target_name)
+            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        fsync(&parent_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+        Ok(crowdsec_file_step(
+            "Write CrowdSec managed file",
+            0,
+            String::new(),
+        ))
+    })();
+    let _ = unlinkat(&parent_fd, temp_name.as_str(), AtFlags::empty());
+    result
+}
+
+fn secure_crowdsec_parent(parent: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut directory = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    for component in parent.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                let next = match openat(
+                    &directory,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => {
+                        mkdirat(&directory, name, Mode::from_raw_mode(0o755))
+                            .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                        openat(
+                            &directory,
+                            name,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                            Mode::empty(),
+                        )
+                        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?
+                    }
+                    Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+                };
+                let metadata =
+                    fstat(&next).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+                if metadata.st_uid != 0 || (metadata.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err((
+                        ErrorCode::OperationFailed,
+                        "CrowdSec parent directory is not a root-owned real directory".into(),
+                    ));
+                }
+                directory = next;
+            }
+            _ => {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "invalid CrowdSec parent path".into(),
+                ));
+            }
+        }
+    }
+    Ok(directory)
+}
+
+fn validate_crowdsec_target(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+) -> Result<(), (ErrorCode, String)> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(metadata)
+            if metadata.st_uid == 0 && (metadata.st_mode & libc::S_IFMT) == libc::S_IFREG =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err((
+            ErrorCode::OperationFailed,
+            "CrowdSec managed file is not a root-owned regular file".into(),
+        )),
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
+    }
+}
+
+fn cyber_security_crowdsec_read_owned_file(path: &str) -> Result<CommandStep, (ErrorCode, String)> {
+    if !valid_crowdsec_owned_path(path) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "CrowdSec path is not allowlisted".into(),
+        ));
+    }
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, name)?;
+    let fd = match openat(
+        &parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return Ok(CommandStep {
+                label: "Read CrowdSec managed file".into(),
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        Err(error) => return Err((ErrorCode::OperationFailed, error.to_string())),
+    };
+    let mut file = File::from(fd);
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    Ok(CommandStep {
+        label: "Read CrowdSec managed file".into(),
+        code: 0,
+        stdout: content,
+        stderr: String::new(),
+    })
+}
+
+fn cyber_security_crowdsec_remove_owned_file(
+    path: &str,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !valid_crowdsec_owned_path(path) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "CrowdSec path is not allowlisted".into(),
+        ));
+    }
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    let parent_fd = secure_crowdsec_parent(parent)?;
+    let name = target
+        .file_name()
+        .ok_or((ErrorCode::InvalidRequest, "invalid CrowdSec path".into()))?;
+    validate_crowdsec_target(&parent_fd, name)?;
+    match unlinkat(&parent_fd, name, AtFlags::empty()) {
+        Ok(()) => Ok(crowdsec_file_step(
+            "Remove CrowdSec managed file",
+            0,
+            String::new(),
+        )),
+        Err(Errno::NOENT) => Ok(crowdsec_file_step(
+            "Remove CrowdSec managed file",
+            0,
+            String::new(),
+        )),
+        Err(error) => Err((ErrorCode::OperationFailed, error.to_string())),
+    }
+}
+
+#[cfg(test)]
+fn valid_crowdsec_network(value: &str, cidr: bool) -> bool {
+    normalize_crowdsec_network(value, cidr).is_some()
+}
+
+fn normalize_crowdsec_network(value: &str, cidr: bool) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.' | b'/'))
+    {
+        return None;
+    }
+    let mut parts = value.split('/');
+    let address = parts.next()?;
+    let prefix = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let ipv4 = valid_crowdsec_ipv4(address);
+    let ipv6 = !ipv4
+        && address.contains(':')
+        && address.matches("::").count() <= 1
+        && address.split(':').all(|group| {
+            group.is_empty()
+                || (group.len() <= 4 && group.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        });
+    if !ipv4 && !ipv6 {
+        return None;
+    }
+    match prefix {
+        None if !cidr => Some(address.to_ascii_lowercase()),
+        Some(prefix) => {
+            if !cidr
+                || prefix.is_empty()
+                || prefix.len() > 3
+                || !prefix.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let number = prefix.parse::<u16>().ok()?;
+            (number <= if ipv4 { 32 } else { 128 })
+                .then(|| format!("{}/{}", address.to_ascii_lowercase(), number))
+        }
+        _ => None,
+    }
+}
+
+fn valid_crowdsec_ipv4(value: &str) -> bool {
+    let parts: Vec<_> = value.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u16>().is_ok_and(|number| number <= 255)
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+}
+
+fn valid_crowdsec_duration(value: &str) -> bool {
+    let suffix = value.chars().last();
+    let digits = value.strip_suffix(suffix.unwrap_or('\0')).unwrap_or("");
+    !value.is_empty()
+        && value.len() <= 16
+        && digits.parse::<u64>().is_ok()
+        && matches!(suffix, Some('s' | 'm' | 'h'))
+        && !value.starts_with('0')
+}
+
+fn crowdsec_cscli_retry(
+    config: &HelperConfig,
+    args: &[String],
+    deadline: Instant,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    let program = fixed_executable_path("cscli")
+        .ok_or((ErrorCode::NotFound, "cscli executable not found".into()))?;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let delays = [1_u64, 2, 3, 4, 5, 5, 5, 5];
+    let mut output = run_bounded_until(config, &program, &refs, deadline, true)?;
+    for delay in delays {
+        if output.status.success() {
+            break;
+        }
+        if Instant::now() + Duration::from_secs(delay) >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(delay));
+        output = run_bounded_until(config, &program, &refs, deadline, true)?;
+    }
+    Ok(output)
+}
+
+fn cyber_security_crowdsec_decisions_list(
+    config: &HelperConfig,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let output = crowdsec_cscli_retry(
+        config,
+        &[
+            "decisions".into(),
+            "list".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+        deadline,
+    )?;
+    Ok(command_step("List CrowdSec decisions", output))
+}
+
+fn cyber_security_crowdsec_decision_add(
+    config: &HelperConfig,
+    value: &str,
+    cidr: bool,
+    duration: &str,
+    reason: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    let Some(value) = normalize_crowdsec_network(value, cidr) else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec decision".into(),
+        ));
+    };
+    if !valid_crowdsec_duration(duration) || reason != "mnscloud-list" {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec decision".into(),
+        ));
+    }
+    let kind = if cidr { "--range" } else { "--ip" };
+    let args = vec![
+        "decisions".into(),
+        "add".into(),
+        kind.into(),
+        value,
+        "--duration".into(),
+        duration.into(),
+        "--type".into(),
+        "ban".into(),
+        "--reason".into(),
+        reason.into(),
+    ];
+    let output = crowdsec_cscli_retry(config, &args, deadline)?;
+    Ok(command_step("Add CrowdSec decision", output))
+}
+
+fn cyber_security_crowdsec_decision_delete(
+    config: &HelperConfig,
+    id: u64,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if id == 0 || id > i64::MAX as u64 {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid CrowdSec decision id".into(),
+        ));
+    }
+    let args = vec![
+        "decisions".into(),
+        "delete".into(),
+        "--id".into(),
+        id.to_string(),
+    ];
+    let output = crowdsec_cscli_retry(config, &args, deadline)?;
+    Ok(command_step("Delete CrowdSec decision", output))
+}
+
+fn cyber_security_crowdsec_systemd_reload_restart(
+    config: &HelperConfig,
+    unit: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if unit != "crowdsec.service" {
+        return Err((
+            ErrorCode::InvalidUnit,
+            "only crowdsec.service may be reloaded".into(),
+        ));
+    }
+    let reload = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["reload", "--", unit],
+        deadline,
+        false,
+    )?;
+    if reload.status.success() {
+        return Ok(command_step("Reload CrowdSec", reload));
+    }
+    let restart = run_bounded_until(
+        config,
+        &config.systemctl_path,
+        &["restart", "--", unit],
+        deadline,
+        false,
+    )?;
+    Ok(command_step("Reload CrowdSec", restart))
 }
 
 fn append_bounded_output(target: &mut String, bytes: &[u8]) {
@@ -5137,5 +5744,27 @@ mod framing_tests {
         assert!(!valid_crowdsec_item_name("--force"));
         assert!(!valid_crowdsec_item_name(""));
         assert!(!valid_crowdsec_item_name(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn crowdsec_owned_paths_and_decisions_are_strict() {
+        assert!(valid_crowdsec_owned_path(
+            "/etc/crowdsec/profiles.yaml.local"
+        ));
+        assert!(valid_crowdsec_owned_path(
+            "/etc/crowdsec/acquis.d/mnscloud-profile.yaml"
+        ));
+        assert!(!valid_crowdsec_owned_path("/etc/crowdsec/credentials.yaml"));
+        assert!(!valid_crowdsec_owned_path(
+            "/etc/crowdsec/acquis.d/evil;rm.yaml"
+        ));
+        assert!(!valid_crowdsec_owned_path(
+            "/etc/crowdsec/acquis.d/mnscloud-other.yaml"
+        ));
+        assert!(valid_crowdsec_network("198.51.100.0/24", true));
+        assert!(valid_crowdsec_network("  198.51.100.0/24  ", true));
+        assert!(!valid_crowdsec_network("198.51.100.0/40", true));
+        assert!(valid_crowdsec_duration("4h"));
+        assert!(!valid_crowdsec_duration("0h"));
     }
 }
