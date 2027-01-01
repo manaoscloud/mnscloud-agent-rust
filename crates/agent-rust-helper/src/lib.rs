@@ -3529,7 +3529,15 @@ fn cyber_security_crowdsec_install_collection(
         let Some(items) = inspect.get(field).and_then(serde_json::Value::as_array) else {
             continue;
         };
-        for item in items.iter().filter_map(serde_json::Value::as_str) {
+        let mut names: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+        if names.len() > MAX_CROWDSEC_DEPENDENCIES {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("too many CrowdSec {command} dependencies"),
+            ));
+        }
+        names.dedup();
+        for item in names {
             if !valid_crowdsec_item_name(item) {
                 return Err((
                     ErrorCode::InvalidRequest,
@@ -3579,8 +3587,14 @@ fn cyber_security_crowdsec_install_collection(
     })
 }
 
+/// Upper bound of dependencies per hub item type inspected after a collection install.
+const MAX_CROWDSEC_DEPENDENCIES: usize = 64;
+
 fn valid_crowdsec_item_name(value: &str) -> bool {
+    // A leading '-' would be read by cscli as an option, not an item name.
     !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "._/:-".contains(character))
@@ -5115,5 +5129,13 @@ mod framing_tests {
         assert!(error.1.contains("updater service could not be restarted"));
         assert!(updater_restart_failure(false, false).is_none());
         assert!(updater_restart_failure(true, true).is_none());
+    }
+    #[test]
+    fn crowdsec_item_names_reject_option_like_values() {
+        assert!(valid_crowdsec_item_name("crowdsecurity/sshd-logs"));
+        assert!(!valid_crowdsec_item_name("-o"));
+        assert!(!valid_crowdsec_item_name("--force"));
+        assert!(!valid_crowdsec_item_name(""));
+        assert!(!valid_crowdsec_item_name(&"a".repeat(129)));
     }
 }
