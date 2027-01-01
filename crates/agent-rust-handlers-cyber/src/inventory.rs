@@ -970,16 +970,16 @@ fn payload_size(payload: &Payload) -> Result<usize, String> {
         .map_err(|error| error.to_string())
 }
 async fn random_unit() -> f64 {
-    let bytes = fs::read("/dev/urandom").await.ok();
-    let value = bytes
-        .and_then(|v| {
-            v.get(..8).map(|b| {
-                let mut array = [0u8; 8];
-                array.copy_from_slice(b);
-                u64::from_ne_bytes(array)
-            })
-        })
-        .unwrap_or(0);
+    // Read exactly eight bytes: /dev/urandom never reaches end of file, so a whole-file
+    // read grows without bound until the process is killed.
+    let mut array = [0u8; 8];
+    let value = match fs::File::open("/dev/urandom").await {
+        Ok(mut file) => match file.read_exact(&mut array).await {
+            Ok(_) => u64::from_ne_bytes(array),
+            Err(_) => 0,
+        },
+        Err(_) => 0,
+    };
     (value as f64) / (u64::MAX as f64 + 1.0)
 }
 fn now_ms() -> u128 {
@@ -1309,6 +1309,14 @@ pub async fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn random_unit_reads_a_bounded_sample() {
+        let value = tokio::time::timeout(Duration::from_secs(5), random_unit())
+            .await
+            .expect("random_unit must not read /dev/urandom to end of file");
+        assert!((0.0..1.0).contains(&value));
+    }
     #[test]
     fn linux_parsers_and_limits() {
         let parsed = parse_os_release(" NAME = \"Rocky Linux\"\nID=ROCKY\nVERSION_ID=9.4\n");
