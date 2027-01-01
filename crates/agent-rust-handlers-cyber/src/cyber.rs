@@ -647,8 +647,8 @@ fn redact_diagnostic(value: &str) -> String {
             let end = index.saturating_add(key.len());
             if end <= bytes.len()
                 && bytes[index..end].eq_ignore_ascii_case(key.as_bytes())
-                && (index == 0
-                    || !bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_')
+                // No left boundary: embedded names such as client_secret,
+                // access_token or apiKey are secrets too.
                 && (end == bytes.len()
                     || (!bytes[end].is_ascii_alphanumeric()
                         && bytes[end] != b'_'
@@ -712,8 +712,10 @@ fn redact_diagnostic(value: &str) -> String {
             output.push('"');
             delimiter += 1;
             while delimiter < bytes.len() && bytes[delimiter] != b'"' {
-                delimiter += 1;
+                // Skip escaped characters so \" does not end the value early.
+                delimiter += if bytes[delimiter] == b'\\' { 2 } else { 1 };
             }
+            delimiter = delimiter.min(bytes.len());
             output.push_str("[REDACTED]");
             if delimiter < bytes.len() {
                 output.push('"');
@@ -2030,5 +2032,15 @@ mod tests {
     fn repository_readback_mismatch_is_rejected() {
         assert!(repository_content_matches("repo\n", "repo\n"));
         assert!(!repository_content_matches("repo\n", "repo"));
+    }
+    #[test]
+    fn redaction_covers_embedded_names_and_escaped_quotes() {
+        let text =
+            r#"client_secret=s1 access_token: t2 {"apiKey":"k3","password":"abc\"def"} ok=1"#;
+        let redacted = redact_diagnostic(text);
+        for leaked in ["s1", "t2", "k3", "abc", "def"] {
+            assert!(!redacted.contains(leaked), "{leaked} leaked in {redacted}");
+        }
+        assert!(redacted.contains("ok=1"));
     }
 }
