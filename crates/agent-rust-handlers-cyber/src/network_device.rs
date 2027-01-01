@@ -19,9 +19,12 @@ use std::{
     net::IpAddr,
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{
+    net::UdpSocket,
+    time::{timeout_at, Instant as TokioInstant},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NETWORK_DEVICE_COMMAND: &str = "cyber.security.network-device.collect";
@@ -56,12 +59,7 @@ impl Vendor {
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Secret(String);
-impl Secret {
-    fn new(value: String) -> Self {
-        Self(value)
-    }
-}
+pub struct Secret(Zeroizing<String>);
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
@@ -74,7 +72,7 @@ pub enum Credentials {
         community: Secret,
     },
     V3 {
-        user: String,
+        user: Zeroizing<String>,
         auth_protocol: AuthProtocol,
         auth_password: Secret,
         priv_protocol: PrivProtocol,
@@ -264,8 +262,17 @@ pub struct Node {
 pub fn decode(data: &[u8]) -> Result<Node> {
     decode_at(data, 0).map(|(node, _)| node)
 }
+const MAX_BER_DEPTH: usize = 16;
 fn decode_at(data: &[u8], offset: usize) -> Result<(Node, usize)> {
-    if offset + 2 > data.len() {
+    decode_at_depth(data, offset, 0)
+}
+fn decode_at_depth(data: &[u8], offset: usize, depth: usize) -> Result<(Node, usize)> {
+    if depth > MAX_BER_DEPTH {
+        return Err(NetworkDeviceError::Message(
+            "SNMP nesting is too deep".into(),
+        ));
+    }
+    if offset.checked_add(2).is_none_or(|end| end > data.len()) {
         return Err(NetworkDeviceError::Message("Truncated SNMP message".into()));
     }
     let tag = data[offset];
@@ -274,17 +281,22 @@ fn decode_at(data: &[u8], offset: usize) -> Result<(Node, usize)> {
         (usize::from(first), offset + 2)
     } else {
         let count = usize::from(first & 0x7f);
-        if count == 0 || count > 4 || offset + 2 + count > data.len() {
+        let length_end = offset
+            .checked_add(2)
+            .and_then(|value| value.checked_add(count));
+        if count == 0 || count > 4 || length_end.is_none_or(|end| end > data.len()) {
             return Err(NetworkDeviceError::Message("Invalid SNMP length".into()));
         }
         let mut len = 0usize;
-        for byte in &data[offset + 2..offset + 2 + count] {
+        let length_end =
+            length_end.ok_or_else(|| NetworkDeviceError::Message("Invalid SNMP length".into()))?;
+        for byte in &data[offset + 2..length_end] {
             len = len
                 .checked_mul(256)
                 .and_then(|n| n.checked_add(usize::from(*byte)))
                 .ok_or_else(|| NetworkDeviceError::Message("Invalid SNMP length".into()))?;
         }
-        (len, offset + 2 + count)
+        (len, length_end)
     };
     let end = start
         .checked_add(len)
@@ -297,7 +309,7 @@ fn decode_at(data: &[u8], offset: usize) -> Result<(Node, usize)> {
     if tag == Tag::SEQUENCE || (0xa0..=0xa8).contains(&tag) {
         let mut cursor = start;
         while cursor < end {
-            let (child, next) = decode_at(data, cursor)?;
+            let (child, next) = decode_at_depth(data, cursor, depth + 1)?;
             children.push(child);
             cursor = next;
         }
@@ -312,20 +324,31 @@ fn decode_at(data: &[u8], offset: usize) -> Result<(Node, usize)> {
         end,
     ))
 }
-fn int(node: &Node) -> i64 {
-    let mut value = 0i64;
+fn int(node: &Node) -> Result<i64> {
+    if node.value.is_empty() || node.value.len() > 8 {
+        return Err(NetworkDeviceError::Message("Invalid SNMP INTEGER".into()));
+    }
+    let negative = node.value[0] & 0x80 != 0;
+    let mut value = if negative { -1i64 } else { 0i64 };
     for byte in &node.value {
-        value = value.saturating_mul(256).saturating_add(i64::from(*byte));
+        value = value
+            .checked_mul(256)
+            .and_then(|value| value.checked_add(i64::from(*byte)))
+            .ok_or_else(|| NetworkDeviceError::Message("SNMP INTEGER overflow".into()))?;
     }
-    if node.value.first().is_some_and(|byte| byte & 0x80 != 0) {
-        value - (1i64 << (node.value.len().saturating_mul(8)))
-    } else {
-        value
-    }
+    Ok(value)
 }
-fn uint(node: &Node) -> u64 {
-    node.value.iter().fold(0u64, |value, byte| {
-        value.saturating_mul(256).saturating_add(u64::from(*byte))
+fn uint(node: &Node) -> Result<u64> {
+    if node.value.is_empty() || node.value.len() > 8 || node.value[0] & 0x80 != 0 {
+        return Err(NetworkDeviceError::Message(
+            "Invalid SNMP unsigned INTEGER".into(),
+        ));
+    }
+    node.value.iter().try_fold(0u64, |value, byte| {
+        value
+            .checked_mul(256)
+            .and_then(|value| value.checked_add(u64::from(*byte)))
+            .ok_or_else(|| NetworkDeviceError::Message("SNMP unsigned INTEGER overflow".into()))
     })
 }
 fn oid_value(bytes: &[u8]) -> String {
@@ -336,9 +359,13 @@ fn oid_value(bytes: &[u8]) -> String {
     let mut parts = vec![first / 40, first % 40];
     let mut value = 0u64;
     for byte in &bytes[1..] {
-        value = value
-            .saturating_mul(128)
-            .saturating_add(u64::from(byte & 0x7f));
+        let Some(next) = value
+            .checked_mul(128)
+            .and_then(|value| value.checked_add(u64::from(byte & 0x7f)))
+        else {
+            return String::new();
+        };
+        value = next;
         if byte & 0x80 == 0 {
             parts.push(value);
             value = 0;
@@ -366,12 +393,12 @@ fn printable(bytes: &[u8]) -> String {
         .take(500)
         .collect()
 }
-fn binding(node: &Node) -> Option<String> {
+fn binding(node: &Node) -> Result<Option<String>> {
     match node.tag {
-        Tag::OCTETS => Some(printable(&node.value)),
-        Tag::OID => Some(oid_value(&node.value)),
-        Tag::INTEGER | Tag::TIMETICKS | 0x41 | 0x42 => Some(uint(node).to_string()),
-        _ => None,
+        Tag::OCTETS => Ok(Some(printable(&node.value))),
+        Tag::OID => Ok(Some(oid_value(&node.value))),
+        Tag::INTEGER | Tag::TIMETICKS | 0x41 | 0x42 => Ok(Some(uint(node)?.to_string())),
+        _ => Ok(None),
     }
 }
 fn read_pdu(pdu: &Node, request_id: i32) -> Result<BTreeMap<String, Option<String>>> {
@@ -381,12 +408,12 @@ fn read_pdu(pdu: &Node, request_id: i32) -> Result<BTreeMap<String, Option<Strin
     if pdu.tag != Tag::RESPONSE {
         return Err(NetworkDeviceError::Message("Unexpected SNMP answer".into()));
     }
-    if int(node(pdu, 0)?) != i64::from(request_id) {
+    if int(node(pdu, 0)?)? != i64::from(request_id) {
         return Err(NetworkDeviceError::Message(
             "SNMP answer to another request".into(),
         ));
     }
-    let status = int(node(pdu, 1)?);
+    let status = int(node(pdu, 1)?)?;
     if status != 0 {
         return Err(NetworkDeviceError::Message(format!(
             "The device answered with SNMP error {status}"
@@ -401,7 +428,7 @@ fn read_pdu(pdu: &Node, request_id: i32) -> Result<BTreeMap<String, Option<Strin
         {
             None
         } else {
-            binding(node(item, 1)?)
+            binding(node(item, 1)?)?
         };
         values.insert(key, value);
     }
@@ -431,7 +458,7 @@ pub fn encode_v2c(community: &str, request_id: i32, oids: &[String]) -> Result<V
 }
 pub fn decode_v2c(data: &[u8], request_id: i32) -> Result<BTreeMap<String, Option<String>>> {
     let message = decode(data)?;
-    if int(node(&message, 0)?) != 1 {
+    if int(node(&message, 0)?)? != 1 {
         return Err(NetworkDeviceError::Message(
             "Unexpected SNMP version".into(),
         ));
@@ -671,6 +698,7 @@ impl Transport for UdpTransport {
                     NetworkDeviceError::Message(format!("SNMP socket failed: {error}"))
                 })?;
             let target = (ip, port);
+            let expected_id = pdu_request_id(packet);
             let mut receive_error = None;
             for attempt in 0..2 {
                 if let Err(error) = socket.send_to(packet, target).await {
@@ -681,17 +709,24 @@ impl Transport for UdpTransport {
                     }
                     continue;
                 }
+                let deadline = TokioInstant::now() + Duration::from_secs(3);
                 let mut buffer = vec![0u8; 65535];
-                match timeout(Duration::from_secs(3), socket.recv_from(&mut buffer)).await {
-                    Ok(Ok((length, remote))) if remote.ip() == ip && remote.port() == port => {
-                        return Ok(buffer[..length].to_vec())
+                loop {
+                    match timeout_at(deadline, socket.recv_from(&mut buffer)).await {
+                        Ok(Ok((length, remote))) if remote.ip() == ip && remote.port() == port => {
+                            let response = buffer[..length].to_vec();
+                            let response_id = pdu_request_id(&response);
+                            if expected_id.is_none_or(|id| response_id == Some(id)) {
+                                return Ok(response);
+                            }
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            receive_error = Some(error.to_string());
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Ok(Ok(_)) => continue,
-                    Ok(Err(error)) => {
-                        receive_error = Some(error.to_string());
-                        continue;
-                    }
-                    Err(_) => continue,
                 }
             }
             if let Some(error) = receive_error {
@@ -711,13 +746,15 @@ pub fn allowed_address(address: &str) -> bool {
     let Ok(ip) = address.parse::<IpAddr>() else {
         return false;
     };
+    if let IpAddr::V6(ipv6) = ip {
+        if let Some(ipv4) = ipv6.to_ipv4() {
+            return allowed_address(&ipv4.to_string());
+        }
+    }
     match ip {
         IpAddr::V4(ip) => {
-            !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
+            let [first, second, _, _] = ip.octets();
+            first != 0 && first != 127 && first < 224 && !(first == 169 && second == 254)
         }
         IpAddr::V6(ip) => {
             !ip.is_unspecified()
@@ -737,18 +774,18 @@ struct Session<'a> {
     priv_key: Option<Zeroizing<Vec<u8>>>,
 }
 impl<'a> Session<'a> {
-    fn new(target: &'a DeviceTarget, transport: &'a dyn Transport) -> Self {
-        let random = salt();
+    fn new(target: &'a DeviceTarget, transport: &'a dyn Transport) -> Result<Self> {
+        let random = salt()?;
         let request_id =
             u32::from_be_bytes([random[0], random[1], random[2], random[3]]) & 0x3fff_fffe | 1;
-        Self {
+        Ok(Self {
             target,
             transport,
             request_id: i32::try_from(request_id).unwrap_or(1),
             engine: None,
             auth_key: None,
             priv_key: None,
-        }
+        })
     }
     fn next(&mut self) -> i32 {
         self.request_id = if self.request_id >= 0x3ffffffe {
@@ -796,7 +833,7 @@ impl<'a> Session<'a> {
                         .transport
                         .send(&self.target.address, self.target.port, &packet)
                         .await?;
-                    let engine = decode_v3_engine(&response)?;
+                    let engine = decode_v3_engine(&response, id)?;
                     self.auth_key = Some(Zeroizing::new(localize_key(
                         *auth_protocol,
                         auth_password.as_str(),
@@ -818,7 +855,7 @@ impl<'a> Session<'a> {
                         NetworkDeviceError::Message("SNMPv3 engine discovery failed".into())
                     })?;
                     let id = self.next();
-                    let salt = salt();
+                    let salt = salt()?;
                     let packet = encode_v3(
                         Some(&self.target.credentials),
                         engine.clone(),
@@ -836,7 +873,7 @@ impl<'a> Session<'a> {
                         .await?;
                     let answer = decode_v3(
                         &response,
-                        &self.target.credentials,
+                        Some(&self.target.credentials),
                         self.auth_key.as_ref().map(|key| key.as_slice()),
                         self.priv_key.as_ref().map(|key| key.as_slice()),
                         id,
@@ -882,23 +919,26 @@ impl Secret {
         &self.0
     }
 }
-fn salt() -> [u8; 8] {
+fn salt() -> Result<[u8; 8]> {
     let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_ok() {
-        return bytes;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    u64::try_from(nanos).unwrap_or(0).to_be_bytes()
+    getrandom::fill(&mut bytes)
+        .map_err(|error| NetworkDeviceError::Message(format!("SNMP randomness failed: {error}")))?;
+    Ok(bytes)
 }
-fn decode_v3_engine(data: &[u8]) -> Result<Engine> {
+fn decode_v3_engine(data: &[u8], request_id: i32) -> Result<Engine> {
     let message = decode(data)?;
+    if int(node(node(&message, 1)?, 0)?)? != i64::from(request_id) {
+        return Err(NetworkDeviceError::Message(
+            "SNMP answer to another request".into(),
+        ));
+    }
     let usm = decode(&node(&message, 2)?.value)?;
     let engine = Engine {
         id: node(&usm, 0)?.value.clone(),
-        boots: u32::try_from(uint(node(&usm, 1)?)).unwrap_or(u32::MAX),
-        time: u32::try_from(uint(node(&usm, 2)?)).unwrap_or(u32::MAX),
+        boots: u32::try_from(uint(node(&usm, 1)?)?)
+            .map_err(|_| NetworkDeviceError::Message("Invalid SNMP engine boots".into()))?,
+        time: u32::try_from(uint(node(&usm, 2)?)?)
+            .map_err(|_| NetworkDeviceError::Message("Invalid SNMP engine time".into()))?,
     };
     if engine.id.is_empty() {
         return Err(NetworkDeviceError::Message(
@@ -914,13 +954,13 @@ struct V3Answer {
 }
 fn decode_v3(
     data: &[u8],
-    credentials: &Credentials,
+    credentials: Option<&Credentials>,
     auth_key: Option<&[u8]>,
     priv_key: Option<&[u8]>,
     request_id: i32,
 ) -> Result<V3Answer> {
     let message = decode(data)?;
-    if int(node(&message, 0)?) != 3 {
+    if int(node(&message, 0)?)? != 3 {
         return Err(NetworkDeviceError::Message(
             "Unexpected SNMP version".into(),
         ));
@@ -934,14 +974,34 @@ fn decode_v3(
     let usm = decode(&security.value)?;
     let engine = Engine {
         id: node(&usm, 0)?.value.clone(),
-        boots: u32::try_from(uint(node(&usm, 1)?)).unwrap_or(u32::MAX),
-        time: u32::try_from(uint(node(&usm, 2)?)).unwrap_or(u32::MAX),
+        boots: u32::try_from(uint(node(&usm, 1)?)?)
+            .map_err(|_| NetworkDeviceError::Message("Invalid SNMP engine boots".into()))?,
+        time: u32::try_from(uint(node(&usm, 2)?)?)
+            .map_err(|_| NetworkDeviceError::Message("Invalid SNMP engine time".into()))?,
     };
     let auth_params = node(&usm, 4)?;
-    if matches!(credentials, Credentials::V3 { .. }) && flags & 1 != 0 {
+    let requires_auth = credentials.is_some();
+    let requires_priv = matches!(
+        credentials,
+        Some(Credentials::V3 {
+            priv_protocol: PrivProtocol::Aes,
+            ..
+        })
+    );
+    if requires_auth && flags & 1 == 0 {
+        return Err(NetworkDeviceError::Message(
+            "SNMPv3 answer not authenticated".into(),
+        ));
+    }
+    if requires_priv && flags & 2 == 0 {
+        return Err(NetworkDeviceError::Message(
+            "SNMPv3 answer is not private".into(),
+        ));
+    }
+    if requires_auth {
         let (protocol, key) = match credentials {
-            Credentials::V3 { auth_protocol, .. } => (*auth_protocol, auth_key),
-            Credentials::V2c { .. } => {
+            Some(Credentials::V3 { auth_protocol, .. }) => (*auth_protocol, auth_key),
+            Some(Credentials::V2c { .. }) | None => {
                 return Err(NetworkDeviceError::Message(
                     "Unexpected SNMP version".into(),
                 ))
@@ -975,6 +1035,11 @@ fn decode_v3(
     }
     let scoped = node(&message, 3)?;
     let scoped = if scoped.tag == Tag::OCTETS {
+        if !requires_priv {
+            return Err(NetworkDeviceError::Message(
+                "Encrypted SNMPv3 answer cannot be read".into(),
+            ));
+        }
         let key = priv_key.ok_or_else(|| {
             NetworkDeviceError::Message("Encrypted SNMPv3 answer cannot be read".into())
         })?;
@@ -988,6 +1053,11 @@ fn decode_v3(
         scoped.clone()
     };
     let pdu = node(&scoped, 2)?;
+    if int(node(pdu, 0)?)? != i64::from(request_id) {
+        return Err(NetworkDeviceError::Message(
+            "SNMP answer to another request".into(),
+        ));
+    }
     if pdu.tag == Tag::REPORT {
         let report = pdu
             .children
@@ -1001,8 +1071,6 @@ fn decode_v3(
             report,
         });
     }
-    let _ = credentials;
-    let _ = auth_key;
     Ok(V3Answer {
         engine,
         values: read_pdu(pdu, request_id)?,
@@ -1015,14 +1083,6 @@ fn under(oid: &str, prefix: &str) -> bool {
         || oid
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('.'))
-}
-fn starts_word_case_insensitive(text: &str, word: &str) -> bool {
-    text.get(..word.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
-        && text
-            .get(word.len()..)
-            .and_then(|rest| rest.chars().next())
-            .is_none_or(|ch| !ch.is_ascii_alphanumeric())
 }
 fn contains_word_case_insensitive(text: &str, word: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -1037,7 +1097,15 @@ fn contains_word_case_insensitive(text: &str, word: &str) -> bool {
 pub fn detect_vendor(sys_object_id: Option<&str>, sys_descr: Option<&str>) -> Vendor {
     let oid = sys_object_id.unwrap_or("");
     let descr = sys_descr.unwrap_or("");
-    if under(oid, "1.3.6.1.4.1.14988") || starts_word_case_insensitive(descr, "RouterOS") {
+    if under(oid, "1.3.6.1.4.1.14988")
+        || descr
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RouterOS"))
+            && descr
+                .get(8..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(char::is_whitespace)
+    {
         Vendor::MikrotikRouteros
     } else if under(oid, "1.3.6.1.4.1.12356") || contains_word_case_insensitive(descr, "FortiGate")
     {
@@ -1084,6 +1152,38 @@ fn token(text: &str, marker: &str, allowed: fn(char) -> bool) -> String {
     }
     text[start..end].trim_end_matches(['.', '-']).to_owned()
 }
+/// Deno parity: prefix match of `/^\d+(\.\d+){2,3}(-\d+)?n?/i`
+/// ("7.0.1-5145-R4321" -> "7.0.1-5145").
+fn sonicwall_version(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let digits = |from: usize| {
+        bytes.get(from..).map_or(0, |rest| {
+            rest.iter().take_while(|byte| byte.is_ascii_digit()).count()
+        })
+    };
+    let mut at = digits(0);
+    if at == 0 {
+        return String::new();
+    }
+    let mut groups = 0;
+    while groups < 3 && bytes.get(at) == Some(&b'.') && digits(at + 1) > 0 {
+        at += 1 + digits(at + 1);
+        groups += 1;
+    }
+    if groups < 2 {
+        return String::new();
+    }
+    if bytes.get(at) == Some(&b'-') && digits(at + 1) > 0 {
+        at += 1 + digits(at + 1);
+    }
+    if bytes
+        .get(at)
+        .is_some_and(|byte| byte.eq_ignore_ascii_case(&b'n'))
+    {
+        at += 1;
+    }
+    value[..at].to_string()
+}
 pub fn parse_version(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Option<String> {
     let descr = descr.unwrap_or("");
     let raw = raw.unwrap_or("").trim();
@@ -1115,7 +1215,7 @@ pub fn parse_version(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> 
             } else {
                 value
             };
-            value.split('-').take(2).collect::<Vec<_>>().join("-")
+            sonicwall_version(&value)
         }
         Vendor::JuniperJunos => {
             let value = token(descr, "JUNOS", |ch| {
@@ -1161,7 +1261,13 @@ pub fn parse_model(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Op
         raw.to_owned()
     } else {
         match vendor {
-            Vendor::MikrotikRouteros => descr.split_whitespace().nth(1).unwrap_or("").to_owned(),
+            Vendor::MikrotikRouteros => descr
+                .get(..8)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("RouterOS"))
+                .and_then(|_| descr.get(8..))
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("")
+                .to_owned(),
             Vendor::SonicwallSonicos => {
                 let lower = descr.to_ascii_lowercase();
                 lower.find("sonicwall").map_or_else(String::new, |at| {
@@ -1180,8 +1286,9 @@ pub fn parse_model(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Op
                 })
                 .map_or_else(String::new, str::to_owned),
             Vendor::JuniperJunos => descr
-                .split("Inc.")
-                .nth(1)
+                .get(.."Juniper Networks, Inc.".len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case("Juniper Networks, Inc."))
+                .and_then(|_| descr.get("Juniper Networks, Inc.".len()..))
                 .and_then(|value| value.split_whitespace().next())
                 .unwrap_or("")
                 .to_owned(),
@@ -1191,30 +1298,37 @@ pub fn parse_model(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Op
     (!model.is_empty()).then(|| model.chars().take(120).collect())
 }
 
-fn credentials(value: &Value, version: Option<&str>) -> Result<Credentials> {
-    let object = value.as_object().cloned().unwrap_or_default();
+fn take_secret(object: &mut Map<String, Value>, key: &str) -> Option<Zeroizing<String>> {
+    match object.remove(key) {
+        Some(Value::String(value)) if !value.is_empty() => Some(Zeroizing::new(value)),
+        _ => None,
+    }
+}
+fn zeroize_value(value: &mut Value) {
+    match value {
+        Value::String(value) => value.zeroize(),
+        Value::Array(values) => values.iter_mut().for_each(zeroize_value),
+        Value::Object(values) => values.values_mut().for_each(zeroize_value),
+        _ => {}
+    }
+}
+fn credentials(value: &mut Value, version: Option<&str>) -> Result<Credentials> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| NetworkDeviceError::Message("The SNMP credential is incomplete".into()))?;
     match version {
         Some("v2c") => {
-            let community = object
-                .get("community")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    NetworkDeviceError::Message("The SNMP community is missing".into())
-                })?;
+            let community = take_secret(object, "community").ok_or_else(|| {
+                NetworkDeviceError::Message("The SNMP community is missing".into())
+            })?;
             Ok(Credentials::V2c {
-                community: Secret::new(community.to_owned()),
+                community: Secret(community),
             })
         }
         Some("v3") => {
-            let user = object
-                .get("user")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    NetworkDeviceError::Message("The SNMPv3 credential is incomplete".into())
-                })?
-                .to_owned();
+            let user = take_secret(object, "user").ok_or_else(|| {
+                NetworkDeviceError::Message("The SNMPv3 credential is incomplete".into())
+            })?;
             let auth_protocol = match object.get("authProtocol").and_then(Value::as_str) {
                 Some("sha") => AuthProtocol::Sha,
                 Some("sha256") => AuthProtocol::Sha256,
@@ -1233,33 +1347,20 @@ fn credentials(value: &Value, version: Option<&str>) -> Result<Credentials> {
                     ))
                 }
             };
-            let auth_password = object
-                .get("authPassword")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    NetworkDeviceError::Message("The SNMPv3 credential is incomplete".into())
-                })?;
+            let auth_password = take_secret(object, "authPassword").ok_or_else(|| {
+                NetworkDeviceError::Message("The SNMPv3 credential is incomplete".into())
+            })?;
             let priv_password = if priv_protocol == PrivProtocol::Aes {
-                Some(Secret::new(
-                    object
-                        .get("privPassword")
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .ok_or_else(|| {
-                            NetworkDeviceError::Message(
-                                "The SNMPv3 credential is incomplete".into(),
-                            )
-                        })?
-                        .to_owned(),
-                ))
+                Some(Secret(take_secret(object, "privPassword").ok_or_else(
+                    || NetworkDeviceError::Message("The SNMPv3 credential is incomplete".into()),
+                )?))
             } else {
                 None
             };
             Ok(Credentials::V3 {
                 user,
                 auth_protocol,
-                auth_password: Secret::new(auth_password.to_owned()),
+                auth_password: Secret(auth_password),
                 priv_protocol,
                 priv_password,
             })
@@ -1267,7 +1368,7 @@ fn credentials(value: &Value, version: Option<&str>) -> Result<Credentials> {
         _ => Err(NetworkDeviceError::Message("Invalid SNMP version".into())),
     }
 }
-pub fn parse_material(data: &Map<String, Value>) -> Result<DeviceTarget> {
+pub fn parse_material(data: &mut Map<String, Value>) -> Result<DeviceTarget> {
     let address = data
         .get("address")
         .and_then(Value::as_str)
@@ -1288,7 +1389,20 @@ pub fn parse_material(data: &Map<String, Value>) -> Result<DeviceTarget> {
     if !(1..=65535).contains(&port) {
         return Err(NetworkDeviceError::Message("Invalid SNMP port".into()));
     }
-    Ok(DeviceTarget {
+    let mut credential_value = data.remove("credentials").unwrap_or(Value::Null);
+    let parsed_credentials = credentials(
+        &mut credential_value,
+        data.get("snmpVersion").and_then(Value::as_str),
+    );
+    let credentials = match parsed_credentials {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            zeroize_value(&mut credential_value);
+            return Err(error);
+        }
+    };
+    zeroize_value(&mut credential_value);
+    let result = DeviceTarget {
         device_uuid: data
             .get("deviceUUID")
             .and_then(Value::as_str)
@@ -1297,11 +1411,9 @@ pub fn parse_material(data: &Map<String, Value>) -> Result<DeviceTarget> {
         address,
         port: u16::try_from(port)
             .map_err(|_| NetworkDeviceError::Message("Invalid SNMP port".into()))?,
-        credentials: credentials(
-            data.get("credentials").unwrap_or(&Value::Null),
-            data.get("snmpVersion").and_then(Value::as_str),
-        )?,
-    })
+        credentials,
+    };
+    Ok(result)
 }
 
 pub async fn collect_device(
@@ -1310,7 +1422,7 @@ pub async fn collect_device(
     now: impl Fn() -> Instant,
 ) -> Result<DeviceResult> {
     let started = now();
-    let mut session = Session::new(target, transport);
+    let mut session = Session::new(target, transport)?;
     let system_oids = [
         "1.3.6.1.2.1.1.1.0",
         "1.3.6.1.2.1.1.2.0",
@@ -1391,7 +1503,7 @@ impl CapabilityHandler for NetworkDeviceHandler {
         let client = self.client.clone();
         let identity = self.identity.clone();
         Box::pin(async move {
-            let material = client
+            let mut material = client
                 .network_device_material(&job.job_uuid, &identity)
                 .await
                 .map_err(|error| HandlerError::Coded {
@@ -1399,11 +1511,13 @@ impl CapabilityHandler for NetworkDeviceHandler {
                     message: cap_failure(&format!("Network device collection failed: {error}")),
                 })?;
             let data = material
-                .get("data")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let target = parse_material(&data).map_err(|error| HandlerError::Coded {
+                .get_mut("data")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| HandlerError::Coded {
+                    code: NETWORK_DEVICE_FAILURE.into(),
+                    message: cap_failure("Network device material is missing"),
+                })?;
+            let target = parse_material(data).map_err(|error| HandlerError::Coded {
                 code: NETWORK_DEVICE_FAILURE.into(),
                 message: cap_failure(&error.to_string()),
             })?;
@@ -1472,6 +1586,14 @@ fn junos_release(value: &str) -> String {
     value[..at].to_string()
 }
 
+/// Request id of a community (v1/v2c) message; `None` for v3 or undecodable packets,
+/// whose identity is checked by the v3 decoder instead.
+fn pdu_request_id(packet: &[u8]) -> Option<i32> {
+    let message = decode(packet).ok()?;
+    let id = message.children.get(2)?.children.first()?;
+    i32::try_from(int(id).ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,7 +1623,7 @@ mod tests {
         value.insert("address".into(), Value::String("127.0.0.1".into()));
         value.insert("snmpVersion".into(), Value::String("v2c".into()));
         value.insert("credentials".into(), serde_json::json!({"community":"x"}));
-        assert!(parse_material(&value).is_err());
+        assert!(parse_material(&mut value).is_err());
     }
     #[test]
     fn vendor_parsers_match_reference_examples() {
@@ -1589,7 +1711,7 @@ mod tests {
         ) -> TransportFuture<'a> {
             let message = decode(packet).unwrap();
             let pdu = message.children.get(2).unwrap();
-            let request_id = i32::try_from(int(node(pdu, 0).unwrap())).unwrap();
+            let request_id = i32::try_from(int(node(pdu, 0).unwrap()).unwrap()).unwrap();
             let oids = node(pdu, 3)
                 .unwrap()
                 .children
@@ -1643,18 +1765,13 @@ mod tests {
             Some("v7.2.5,build1517".into()),
         );
         let transport = TestTransport { answers };
-        let target = parse_material(
-            &serde_json::json!({
-                "deviceUUID": "D",
-                "address": "10.0.0.1",
-                "snmpVersion": "v2c",
-                "credentials": {"community": "public"}
-            })
-            .as_object()
-            .cloned()
-            .unwrap_or_default(),
-        )
-        .unwrap();
+        let mut material = serde_json::json!({
+            "deviceUUID": "D",
+            "address": "10.0.0.1",
+            "snmpVersion": "v2c",
+            "credentials": {"community": "public"}
+        });
+        let target = parse_material(material.as_object_mut().unwrap()).unwrap();
         let now = Instant::now();
         let result = collect_device(&target, &transport, move || now)
             .await
@@ -1664,6 +1781,124 @@ mod tests {
         assert_eq!(result.model.as_deref(), Some("FGT60F"));
         assert_eq!(result.version.as_deref(), Some("7.2.5"));
         assert_eq!(result.uptime_seconds, Some(86400));
+    }
+    #[test]
+    fn hostile_ber_is_err_and_never_panics() {
+        let mut deep = vec![0x30, 0x00];
+        for _ in 0..20 {
+            deep = tlv(Tag::SEQUENCE, &deep);
+        }
+        for input in [
+            vec![],
+            vec![Tag::INTEGER, 0],
+            vec![Tag::INTEGER, 9, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![Tag::SEQUENCE, 0x84, 0xff, 0xff, 0xff, 0xff],
+            deep,
+        ] {
+            assert!(std::panic::catch_unwind(|| decode(&input)).is_ok());
+            // The decoder keeps INTEGER bodies like Deno; int() rejects empty or oversized ones.
+            let decoded = decode(&input).and_then(|node| {
+                if node.tag == Tag::INTEGER {
+                    int(&node).map(|_| node)
+                } else {
+                    Ok(node)
+                }
+            });
+            assert!(decoded.is_err());
+        }
+    }
+    #[test]
+    fn aes_cfb_round_trip_and_nist_vector() {
+        let key = unhex("000102030405060708090a0b0c0d0e0f");
+        let iv = unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+        let plain = b"scoped PDU of 37 bytes for the test!!";
+        let cipher = aes_cfb(&key, &iv, plain, false).unwrap();
+        assert_eq!(aes_cfb(&key, &iv, &cipher, true).unwrap(), plain);
+        assert_eq!(
+            hex(&aes_cfb(
+                &unhex("2b7e151628aed2a6abf7158809cf4f3c"),
+                &unhex("000102030405060708090a0b0c0d0e0f"),
+                &unhex("6bc1bee22e409f96e93d7e117393172a"),
+                false,
+            )
+            .unwrap()),
+            "3b3fd92eb72dad20333449f8e83cfb4a"
+        );
+    }
+    #[test]
+    fn address_matrix_matches_deno() {
+        for address in [
+            "127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.5",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "300.1.1.1",
+        ] {
+            assert!(!allowed_address(address), "{address}");
+        }
+        for address in ["10.0.0.1", "2001:db8::1"] {
+            assert!(allowed_address(address), "{address}");
+        }
+    }
+    #[test]
+    fn vendor_prefix_and_version_parity() {
+        assert_eq!(
+            parse_model(Vendor::MikrotikRouteros, Some("RouterOS RB4011"), None),
+            Some("RB4011".into())
+        );
+        assert_eq!(
+            parse_model(Vendor::MikrotikRouteros, Some("not RouterOS RB4011"), None),
+            None
+        );
+        assert_eq!(
+            parse_model(
+                Vendor::JuniperJunos,
+                Some("Juniper Networks, Inc. mx480"),
+                None
+            ),
+            Some("mx480".into())
+        );
+        assert_eq!(
+            parse_model(Vendor::JuniperJunos, Some("other Inc. mx480"), None),
+            None
+        );
+        assert_eq!(
+            parse_version(
+                Vendor::SonicwallSonicos,
+                None,
+                Some("SonicOS 7.0.1-5145-R4321")
+            ),
+            Some("7.0.1-5145".into())
+        );
+        assert_eq!(
+            parse_version(Vendor::FortinetFortios, None, Some("unknown")),
+            None
+        );
+    }
+    #[test]
+    fn completion_json_has_exact_protocol_keys() {
+        let result = DeviceResult {
+            network_device: 1,
+            device_uuid: "D".into(),
+            sys_name: None,
+            sys_descr: None,
+            sys_object_id: None,
+            vendor: Vendor::Other,
+            model: None,
+            version: None,
+            uptime_seconds: Some(7),
+            duration_ms: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"networkDevice":1,"deviceUUID":"D","sysName":null,"sysDescr":null,"sysObjectId":null,"vendor":"other","model":null,"version":null,"durationMs":3,"uptimeSeconds":7})
+        );
+        assert_eq!(NETWORK_DEVICE_FAILURE, "CYBER_NETWORK_DEVICE_FAILED");
     }
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()

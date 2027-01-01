@@ -549,6 +549,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         Duration::from_secs(1800),
     )));
     if cfg!(target_os = "linux") && !config.shadow_mode {
+        // Shadow mode intentionally registers no job handlers; this Agent is Linux-only and shadows Deno.
         registry.register(Arc::new(network_device::NetworkDeviceHandler::new(
             client.clone(),
             identity.clone(),
