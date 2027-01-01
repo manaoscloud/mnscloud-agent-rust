@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "anyOf": [{"required": ["command"]}, {"required": ["commandType"]}, {"required": ["action"]}],
+  "properties": {
+    "command": {"enum": ["website.edge.domains", "nginx.edge.domain.activate", "nginx.edge.domain.remove", "nginx.edge.domain.inspect", "nginx.edge.config.test", "nginx.edge.reload"]},
+    "commandType": {"enum": ["website.edge.domains", "nginx.edge.domain.activate", "nginx.edge.domain.remove", "nginx.edge.domain.inspect", "nginx.edge.config.test", "nginx.edge.reload"]},
+    "action": {"enum": ["website.edge.domains", "nginx.edge.domain.activate", "nginx.edge.domain.remove", "nginx.edge.domain.inspect", "nginx.edge.config.test", "nginx.edge.reload"]},
+    "domain": {"type": "string", "pattern": "^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"},
+    "domains": {"type": "array", "maxItems": 5000, "items": {"type": "string"}},
+    "rootDomains": {"type": "array", "maxItems": 5000, "items": {"type": "string"}}
+  },
+  "additionalProperties": false
+}

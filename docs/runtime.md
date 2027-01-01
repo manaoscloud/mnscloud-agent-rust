@@ -9,10 +9,6 @@ fields; `apply` requires the 64-character digest returned by the approved plan. 
 advertised only when Python 3, at least one registered checkout (`.git` directory or worktree
 file), and its fixed environment file are present.
 
-Temporary R5.3 limitation: `mnscloud-nginx` accepts `inspect` and `plan`, but `apply` is refused
-with a renderer-unavailable error. ThemeDomain nginx re-rendering after an applied nginx reconcile
-arrives with the nginx edge renderer in R5.5; this refusal is removed then.
-
 The unprivileged handler sends only the typed request to the root helper. The helper validates the
 canonical Git origin, fetches the exact tag without force-updating it, creates or verifies a clean
 detached release worktree, and opens the release-owned
@@ -90,3 +86,21 @@ retired because result delivery failed.
 The Rust helper deliberately runs these database adapters with `/` as their working directory.
 Adapter paths are absolute and this prevents an arbitrary Agent working directory from affecting
 relative-file behavior.
+# R5.5a nginx edge
+
+The `nginx-edge.manage` capability handles `nginx.edge` jobs for ThemeDomain vhosts. The agent
+accepts only the Deno command set (`website.edge.domains`, domain activate/remove/inspect, config
+test, and reload), validates FQDNs and location paths before sending a typed helper request, and
+the root helper revalidates the request, renders from fixed validated values, writes atomically,
+tests with `/usr/sbin/nginx -t`, and reloads with `/usr/sbin/nginx -s reload`. Failed activation or
+removal restores the previous file. Runtime reconcile apply for `mnscloud-nginx` is accepted;
+ThemeDomain re-rendering is part of the same helper boundary and reports `themeDomains` in the
+completion result.
+The Rust Agent infers `nginx-edge.manage` from host state: nginx must be a trusted executable and
+`/etc/nginx/mnscloud` must be a real root-owned, non-group/world-writable directory. The
+`mnscloud.nginx.update` API zone is inferred from the regular product update script at
+`/opt/mnscloud/mnscloud-nginx/scripts/update-nginx.sh`, never from free text in `agent.conf`.
+Nginx edge test and reload commands are intentionally narrower than the Deno Agent. Rust parses the
+configured command and accepts only an absolute, root-owned, non-group/world-writable nginx binary
+with `-t` or `-s reload`, or exactly `systemctl reload nginx`. It never invokes `sh -lc`; all edge
+configuration writes remain atomic and are tested before reload.

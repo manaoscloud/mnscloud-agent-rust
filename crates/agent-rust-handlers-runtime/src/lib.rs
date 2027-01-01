@@ -6,10 +6,14 @@ use std::{fmt, path::Path};
 use time::format_description::well_known::Rfc3339;
 
 pub mod database_principal;
+pub mod nginx_edge;
 pub use database_principal::{
     AUTHENTICATION_DATABASE_CAPABILITY, AUTHENTICATION_DATABASE_JOB_TYPE,
     DATABASE_PRINCIPAL_CAPABILITY, DATABASE_PRINCIPAL_JOB_TYPE,
     MODULE_DATABASE_CREDENTIAL_CAPABILITY,
+};
+pub use nginx_edge::{
+    NginxEdgeConfig, NginxEdgeRequest, NGINX_EDGE_CAPABILITY, NGINX_EDGE_JOB_TYPE,
 };
 
 pub const RUNTIME_UPDATE_JOB_TYPE: &str = "runtime.update";
@@ -449,12 +453,6 @@ pub fn parse_runtime_reconcile_job(
         "apply" => RuntimeReconcileStage::Apply,
         _ => return Err("Unsupported runtime reconcile stage.".into()),
     };
-    if product == "mnscloud-nginx" && stage == RuntimeReconcileStage::Apply {
-        return Err(
-            "Runtime reconcile apply for mnscloud-nginx requires the nginx edge renderer, not available in this Agent yet."
-                .into(),
-        );
-    }
     let resolution_text = text("resolution");
     let resolution = if resolution_text.is_empty() {
         None
@@ -1428,19 +1426,17 @@ mod tests {
     }
 
     #[test]
-    fn runtime_reconcile_nginx_apply_requires_the_edge_renderer() {
-        let error = parse_runtime_reconcile_job(&serde_json::json!({
+    fn runtime_reconcile_nginx_apply_is_accepted_for_edge_rerender() {
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
             "product": "mnscloud-nginx",
             "releaseTag": "v0.1.20",
             "resource": "nginx.webapps",
             "stage": "apply",
             "planDigest": "a".repeat(64)
         }))
-        .unwrap_err();
-        assert_eq!(
-            error,
-            "Runtime reconcile apply for mnscloud-nginx requires the nginx edge renderer, not available in this Agent yet."
-        );
+        .unwrap();
+        assert_eq!(request.product, "mnscloud-nginx");
+        assert_eq!(request.stage, RuntimeReconcileStage::Apply);
     }
 
     #[test]

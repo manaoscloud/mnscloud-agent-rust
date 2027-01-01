@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["command"],
+  "properties": {"command": {"type": "string"}, "domain": {"type": "string"}, "configPath": {"type": "string"}, "path": {"type": "string"}, "configExists": {"type": "boolean"}, "sslEnabled": {"type": "boolean"}, "removed": {"type": "boolean"}, "exitCode": {"type": "integer"}, "stdout": {"type": "string"}, "domains": {"type": "integer"}, "rootDomains": {"type": "integer"}, "changed": {"type": "boolean"}, "siteMode": {"type": "array", "items": {"type": "string"}}, "websiteMode": {"type": "array", "items": {"type": "string"}}, "pending": {"type": "array", "items": {"type": "string"}}},
+  "additionalProperties": true
+}
