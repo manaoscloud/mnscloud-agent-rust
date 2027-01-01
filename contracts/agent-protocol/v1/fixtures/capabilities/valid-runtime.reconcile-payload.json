@@ -1,0 +1,1 @@
+{"product":"mnscloud-db","releaseTag":"v0.1.400","resource":"mariadb.server","stage":"plan","desired":{"character-set-collations":"utf8mb4=utf8mb4_unicode_ci"},"resolution":"adopt-desired"}

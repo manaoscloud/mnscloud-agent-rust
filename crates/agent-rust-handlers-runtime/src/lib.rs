@@ -6,6 +6,8 @@ use std::{fmt, path::Path};
 use time::format_description::well_known::Rfc3339;
 
 pub const RUNTIME_UPDATE_JOB_TYPE: &str = "runtime.update";
+pub const RUNTIME_RECONCILE_CAPABILITY: &str = "mnscloud.runtime.reconcile.v1";
+pub const RUNTIME_RECONCILE_JOB_TYPE: &str = "runtime.reconcile";
 pub const LOGS_REFRESH_JOB_TYPE: &str = "logs.config.refresh";
 pub const RUNTIME_UPDATE_FAILED: &str = "RUNTIME_UPDATE_FAILED";
 pub const INSUFFICIENT_DISK: &str = "INSUFFICIENT_DISK";
@@ -13,6 +15,277 @@ pub const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const HOUSEKEEPING_INTERVAL_SECS: u64 = 24 * 3_600;
 pub const HOUSEKEEPING_JITTER_SECS: u64 = 2 * 3_600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeReconcileProduct {
+    pub repo: &'static str,
+    pub origin: &'static str,
+    pub adapter: &'static str,
+    pub env_path: &'static str,
+    pub resources: &'static [&'static str],
+}
+
+pub const RUNTIME_RECONCILE_PRODUCTS: &[(&str, RuntimeReconcileProduct)] = &[
+    (
+        "mnscloud-webapps",
+        RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-webapps",
+            origin: "https://github.com/manaoscloud/mnscloud-webapps",
+            adapter: "scripts/reconcile-runtime-config.py",
+            env_path: "/etc/mnscloud/webapps/webapps.env",
+            resources: &["webapps.apps", "webapps.listener"],
+        },
+    ),
+    (
+        "mnscloud-nginx",
+        RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-nginx",
+            origin: "https://github.com/manaoscloud/mnscloud-nginx",
+            adapter: "scripts/reconcile-runtime-config.py",
+            env_path: "/etc/mnscloud/nginx.env",
+            resources: &["nginx.webapps", "nginx.access_gateways"],
+        },
+    ),
+    (
+        "mnscloud-workers",
+        RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-workers",
+            origin: "https://github.com/manaoscloud/mnscloud-workers",
+            adapter: "scripts/reconcile-runtime-config.py",
+            env_path: "/etc/mnscloud/workers.env",
+            resources: &["workers.handlers"],
+        },
+    ),
+    (
+        "mnscloud-api",
+        RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-api",
+            origin: "https://github.com/manaoscloud/mnscloud-api",
+            adapter: "scripts/reconcile-runtime-config.py",
+            env_path: "/etc/mnscloud/api.env",
+            resources: &["api.access_gateways"],
+        },
+    ),
+    (
+        "mnscloud-db",
+        RuntimeReconcileProduct {
+            repo: "/opt/mnscloud/mnscloud-db",
+            origin: "https://github.com/manaoscloud/mnscloud-db",
+            adapter: "scripts/reconcile-runtime-config.py",
+            env_path: "/etc/mnscloud/db-migration.env",
+            resources: &["mariadb.server"],
+        },
+    ),
+];
+
+pub fn runtime_reconcile_product(product: &str) -> Option<&'static RuntimeReconcileProduct> {
+    RUNTIME_RECONCILE_PRODUCTS
+        .iter()
+        .find_map(|(name, spec)| (*name == product).then_some(spec))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeReconcileRequest {
+    pub product: String,
+    pub release_tag: String,
+    pub resource: String,
+    pub stage: RuntimeReconcileStage,
+    pub desired: Option<std::collections::BTreeMap<String, String>>,
+    pub resolution: Option<RuntimeReconcileResolution>,
+    pub plan_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeReconcileStage {
+    Inspect,
+    Plan,
+    Apply,
+}
+impl RuntimeReconcileStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Plan => "plan",
+            Self::Apply => "apply",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename = "adopt-desired")]
+pub enum RuntimeReconcileResolution {
+    AdoptDesired,
+}
+impl RuntimeReconcileResolution {
+    pub const fn as_str(self) -> &'static str {
+        "adopt-desired"
+    }
+}
+
+pub fn parse_runtime_reconcile_job(
+    payload: &serde_json::Value,
+) -> Result<RuntimeReconcileRequest, String> {
+    let object = payload
+        .as_object()
+        .ok_or_else(|| "Runtime reconcile payload must be an object.".to_owned())?;
+    let text = |name: &str| {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let product = text("product");
+    let registry = runtime_reconcile_product(&product).ok_or_else(|| {
+        format!(
+            "Runtime reconcile product is not supported: {}",
+            if product.is_empty() { "-" } else { &product }
+        )
+    })?;
+    let resource = text("resource");
+    if !registry.resources.contains(&resource.as_str()) {
+        return Err(format!(
+            "Runtime reconcile resource is not supported: {}",
+            if resource.is_empty() { "-" } else { &resource }
+        ));
+    }
+    let release_tag = text("releaseTag");
+    if !valid_release_tag(&release_tag) {
+        return Err("Runtime reconcile release must be an explicit semver tag.".into());
+    }
+    let stage = match text("stage").as_str() {
+        "inspect" => RuntimeReconcileStage::Inspect,
+        "plan" => RuntimeReconcileStage::Plan,
+        "apply" => RuntimeReconcileStage::Apply,
+        _ => return Err("Unsupported runtime reconcile stage.".into()),
+    };
+    if product == "mnscloud-nginx" && stage == RuntimeReconcileStage::Apply {
+        return Err(
+            "Runtime reconcile apply for mnscloud-nginx requires the nginx edge renderer, not available in this Agent yet."
+                .into(),
+        );
+    }
+    let resolution_text = text("resolution");
+    let resolution = if resolution_text.is_empty() {
+        None
+    } else if resolution_text == "adopt-desired" {
+        Some(RuntimeReconcileResolution::AdoptDesired)
+    } else {
+        return Err("Unsupported runtime reconcile resolution.".into());
+    };
+    let raw_desired = match object.get("desiredJson") {
+        Some(value) if value.as_str().is_some_and(|text| !text.is_empty()) => {
+            serde_json::from_str(value.as_str().unwrap_or(""))
+                .map_err(|_| "Runtime reconcile desired state must be an object.".to_owned())?
+        }
+        _ => object
+            .get("desired")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    };
+    let desired = if raw_desired.is_null() {
+        None
+    } else {
+        let map = raw_desired
+            .as_object()
+            .ok_or_else(|| "Runtime reconcile desired state must be an object.".to_owned())?;
+        let mut desired = std::collections::BTreeMap::new();
+        for (key, value) in map {
+            if key.len() > 80
+                || key.is_empty()
+                || !key.as_bytes()[0].is_ascii_alphanumeric()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                || !value.is_string()
+            {
+                return Err(
+                    "Runtime reconcile desired fields must be simple string values.".into(),
+                );
+            }
+            desired.insert(key.clone(), value.as_str().unwrap_or_default().to_owned());
+        }
+        Some(desired)
+    };
+    if stage == RuntimeReconcileStage::Plan
+        && desired
+            .as_ref()
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    {
+        return Err("Runtime reconcile plan requires desired fields.".into());
+    }
+    let plan_digest = {
+        let value = text("planDigest");
+        (!value.is_empty()).then_some(value)
+    };
+    if stage == RuntimeReconcileStage::Apply
+        && !plan_digest.as_deref().is_some_and(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        })
+    {
+        return Err("Runtime reconcile apply requires the approved plan digest.".into());
+    }
+    Ok(RuntimeReconcileRequest {
+        product,
+        release_tag,
+        resource,
+        stage,
+        desired,
+        resolution,
+        plan_digest,
+    })
+}
+
+fn valid_release_tag(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('v') else {
+        return false;
+    };
+    let parts: Vec<_> = rest.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn runtime_reconcile_adapter_args(
+    request: &RuntimeReconcileRequest,
+    registry: &RuntimeReconcileProduct,
+    adapter: &str,
+    desired: Option<&str>,
+    result: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        adapter.to_owned(),
+        "--stage".into(),
+        request.stage.as_str().into(),
+        "--resource".into(),
+        request.resource.clone(),
+        "--env".into(),
+        registry.env_path.into(),
+        "--result-json".into(),
+        result.into(),
+    ];
+    if request.stage == RuntimeReconcileStage::Plan {
+        if let Some(path) = desired {
+            args.extend(["--desired-json".into(), path.into()]);
+        }
+        if let Some(resolution) = request.resolution {
+            args.extend(["--resolution".into(), resolution.as_str().into()]);
+        }
+    }
+    if request.stage == RuntimeReconcileStage::Apply {
+        if let Some(digest) = &request.plan_digest {
+            args.extend(["--plan-digest".into(), digest.clone()]);
+        }
+    }
+    args
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeProduct {
@@ -688,6 +961,363 @@ mod tests {
         assert!(RuntimeProduct::parse("mnscloud-unknown").is_none());
         assert!(validate_target_ref("v1.2.3").is_ok());
         assert!(validate_target_ref("v1.2").is_err());
+    }
+
+    #[test]
+    fn runtime_reconcile_accepts_only_registered_products_resources_and_stages() {
+        let plan = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desiredJson": "{\"character-set-collations\":\"utf8mb4=utf8mb4_unicode_ci\"}",
+            "resolution": "adopt-desired",
+        }))
+        .unwrap();
+        assert_eq!(
+            plan.desired,
+            Some(std::collections::BTreeMap::from([(
+                "character-set-collations".into(),
+                "utf8mb4=utf8mb4_unicode_ci".into(),
+            )]))
+        );
+        assert_eq!(
+            plan.resolution,
+            Some(RuntimeReconcileResolution::AdoptDesired)
+        );
+        let fallback = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": " mnscloud-db ",
+            "releaseTag": " v0.1.400 ",
+            "resource": " mariadb.server ",
+            "stage": " plan ",
+            "desiredJson": 7,
+            "desired": { "fallback_key": "fallback-value" }
+        }))
+        .unwrap();
+        assert_eq!(fallback.desired.unwrap()["fallback_key"], "fallback-value");
+        let empty_json = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desiredJson": "",
+            "desired": { "fallback_key": "fallback-value" }
+        }))
+        .unwrap();
+        assert!(empty_json.desired.is_some());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-api",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "inspect"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "nginx.edge",
+            "stage": "inspect"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "main",
+            "resource": "mariadb.server",
+            "stage": "inspect"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "exec"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desired": { "a b": "x" }
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desired": { "key": 1 }
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "apply",
+            "planDigest": "abc"
+        }))
+        .is_err());
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "inspect",
+            "resolution": "force"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn runtime_reconcile_adapter_arguments_are_discrete_and_stage_specific() {
+        assert_eq!(RUNTIME_RECONCILE_PRODUCTS.len(), 5);
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db", "releaseTag": "v0.1.400", "resource": "mariadb.server",
+            "stage": "apply", "planDigest": "a".repeat(64)
+        }))
+        .unwrap();
+        let args = runtime_reconcile_adapter_args(
+            &request,
+            runtime_reconcile_product("mnscloud-db").unwrap(),
+            "/r/adapter.py",
+            None,
+            "/w/result.json",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "/r/adapter.py",
+                "--stage",
+                "apply",
+                "--resource",
+                "mariadb.server",
+                "--env",
+                "/etc/mnscloud/db-migration.env",
+                "--result-json",
+                "/w/result.json",
+                "--plan-digest",
+                &"a".repeat(64)
+            ]
+        );
+        let plan = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-db",
+            "releaseTag": "v0.1.400",
+            "resource": "mariadb.server",
+            "stage": "plan",
+            "desired": { "collation-server": "x" }
+        }))
+        .unwrap();
+        assert_eq!(
+            runtime_reconcile_adapter_args(
+                &plan,
+                runtime_reconcile_product("mnscloud-db").unwrap(),
+                "/r/a.py",
+                Some("/w/d.json"),
+                "/w/r.json"
+            )
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+            vec![
+                "/r/a.py",
+                "--stage",
+                "plan",
+                "--resource",
+                "mariadb.server",
+                "--env",
+                "/etc/mnscloud/db-migration.env",
+                "--result-json",
+                "/w/r.json",
+                "--desired-json",
+                "/w/d.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_reconcile_nginx_apply_requires_the_edge_renderer() {
+        let error = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-nginx",
+            "releaseTag": "v0.1.20",
+            "resource": "nginx.webapps",
+            "stage": "apply",
+            "planDigest": "a".repeat(64)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Runtime reconcile apply for mnscloud-nginx requires the nginx edge renderer, not available in this Agent yet."
+        );
+    }
+
+    #[test]
+    fn runtime_reconcile_product_detection_accepts_git_directory_or_worktree_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("mnscloud-db");
+        let env = temp.path().join("db-migration.env");
+        std::fs::create_dir(&repo).unwrap();
+        let available = |git: &std::path::Path| {
+            git.metadata()
+                .map(|metadata| metadata.is_dir() || metadata.is_file())
+                .unwrap_or(false)
+                && env.is_file()
+        };
+        assert!(!available(&repo.join(".git")));
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        assert!(!available(&repo.join(".git")));
+        std::fs::write(&env, "DB_NAME=clouddb\n").unwrap();
+        assert!(available(&repo.join(".git")));
+        std::fs::remove_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert!(available(&repo.join(".git")));
+    }
+
+    #[test]
+    fn workers_reconcile_selects_the_module_owned_adapter_and_fixed_env() {
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-workers",
+            "releaseTag": "v0.1.28",
+            "resource": "workers.handlers",
+            "stage": "plan",
+            "desired": { "WORKER_HANDLERS": "dns" }
+        }))
+        .unwrap();
+        let registry = runtime_reconcile_product(&request.product).unwrap();
+        assert_eq!(registry.repo, "/opt/mnscloud/mnscloud-workers");
+        assert_eq!(registry.env_path, "/etc/mnscloud/workers.env");
+        assert_eq!(registry.adapter, "scripts/reconcile-runtime-config.py");
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-workers",
+            "releaseTag": "v0.1.28",
+            "resource": "arbitrary.command",
+            "stage": "inspect"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn webapps_and_nginx_edge_reconcile_select_module_adapters_and_fixed_env_files() {
+        for (product, resource, key, value, repo, env) in [
+            (
+                "mnscloud-webapps",
+                "webapps.apps",
+                "WEBAPPS_ENABLED_APPS",
+                "phoneweb,pulse,customer-portal",
+                "/opt/mnscloud/mnscloud-webapps",
+                "/etc/mnscloud/webapps/webapps.env",
+            ),
+            (
+                "mnscloud-nginx",
+                "nginx.webapps",
+                "MNSCLOUD_CUSTOMER_PORTAL_PATH",
+                "",
+                "/opt/mnscloud/mnscloud-nginx",
+                "/etc/mnscloud/nginx.env",
+            ),
+        ] {
+            let request = parse_runtime_reconcile_job(&serde_json::json!({
+                "product": product,
+                "releaseTag": "v0.1.20",
+                "resource": resource,
+                "stage": "plan",
+                "desired": { key: value }
+            }))
+            .unwrap();
+            let registry = runtime_reconcile_product(&request.product).unwrap();
+            assert_eq!(registry.repo, repo);
+            assert_eq!(registry.env_path, env);
+            assert_eq!(registry.adapter, "scripts/reconcile-runtime-config.py");
+            assert!(parse_runtime_reconcile_job(&serde_json::json!({
+                "product": product,
+                "releaseTag": "v0.1.20",
+                "resource": "workers.handlers",
+                "stage": "inspect"
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn webapps_listener_reconcile_uses_the_webapps_adapter() {
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-webapps",
+            "releaseTag": "v0.1.16",
+            "resource": "webapps.listener",
+            "stage": "plan",
+            "desired": {
+                "WEBAPPS_LISTEN_HOST": "10.0.0.5",
+                "WEBAPPS_ALLOWED_CLIENTS": "10.0.0.9"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            runtime_reconcile_product(&request.product)
+                .unwrap()
+                .env_path,
+            "/etc/mnscloud/webapps/webapps.env"
+        );
+    }
+
+    #[test]
+    fn nginx_access_gateways_reconcile_is_accepted_for_nginx_only() {
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-nginx",
+            "releaseTag": "v0.1.32",
+            "resource": "nginx.access_gateways",
+            "stage": "plan",
+            "desired": {
+                "MNSCLOUD_ACCESS_GATEWAY_UPSTREAMS": "gw1=10.0.0.5:8443",
+                "MNSCLOUD_ACCESS_GATEWAY_FINGERPRINTS": "gw1=".to_owned() + &"a".repeat(64)
+            }
+        }))
+        .unwrap();
+        assert_eq!(request.resource, "nginx.access_gateways");
+        assert_eq!(
+            runtime_reconcile_product("mnscloud-nginx")
+                .unwrap()
+                .env_path,
+            "/etc/mnscloud/nginx.env"
+        );
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-workers",
+            "releaseTag": "v0.1.32",
+            "resource": "nginx.access_gateways",
+            "stage": "inspect"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn api_access_gateways_reconcile_is_accepted_for_api_only() {
+        let request = parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-api",
+            "releaseTag": "v1.3.990",
+            "resource": "api.access_gateways",
+            "stage": "plan",
+            "desired": {
+                "ACCESS_GATEWAY_EDGE_SOURCES": "10.0.0.5/32",
+                "ACCESS_GATEWAY_LAB_TARGETS": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(request.resource, "api.access_gateways");
+        assert_eq!(
+            runtime_reconcile_product("mnscloud-api").unwrap().env_path,
+            "/etc/mnscloud/api.env"
+        );
+        assert!(parse_runtime_reconcile_job(&serde_json::json!({
+            "product": "mnscloud-nginx",
+            "releaseTag": "v1.3.990",
+            "resource": "api.access_gateways",
+            "stage": "inspect"
+        }))
+        .is_err());
     }
     #[test]
     fn storage_guard_vectors_match_deno() {
