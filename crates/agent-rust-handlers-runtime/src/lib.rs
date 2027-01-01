@@ -9,12 +9,31 @@ pub const RUNTIME_UPDATE_JOB_TYPE: &str = "runtime.update";
 pub const RUNTIME_RECONCILE_CAPABILITY: &str = "mnscloud.runtime.reconcile.v1";
 pub const RUNTIME_RECONCILE_JOB_TYPE: &str = "runtime.reconcile";
 pub const LOGS_REFRESH_JOB_TYPE: &str = "logs.config.refresh";
+pub const DATABASE_SCHEMA_RECONCILE_CAPABILITY: &str = "mnscloud.database.schema.reconcile.v1";
+pub const DATABASE_SCHEMA_RECONCILE_JOB_TYPE: &str = "database.schema.reconcile";
+pub const DATABASE_TABLE_MAINTENANCE_CAPABILITY: &str = "mnscloud.database.table.maintenance.v1";
+pub const DATABASE_TABLE_MAINTENANCE_JOB_TYPE: &str = "database.table.maintenance";
+pub const SCHEMA_RECONCILE_FAILED: &str = "SCHEMA_RECONCILE_FAILED";
+pub const DATABASE_MAINTENANCE_FAILED: &str = "DATABASE_MAINTENANCE_FAILED";
+pub const DATABASE_MAINTENANCE_NOTHING_OPTIMIZED: &str = "DATABASE_MAINTENANCE_NOTHING_OPTIMIZED";
+pub const DATABASE_MAINTENANCE_ENV_PATH: &str = "/etc/mnscloud/db-migration.env";
+pub const DATABASE_ENV_PATH: &str = "/etc/mnscloud/db.env";
+pub const DATABASE_MAINTENANCE_TABLES: &[&str] = &[
+    "FreeSwitchCdr",
+    "AsteriskCdr",
+    "AsteriskCel",
+    "VoipPabxRecordingUploadJob",
+    "VoipCdrDiagnosticAttachment",
+    "VoipSbcCdr",
+    "VoipSoftswitchCdr",
+];
 pub const RUNTIME_UPDATE_FAILED: &str = "RUNTIME_UPDATE_FAILED";
 pub const INSUFFICIENT_DISK: &str = "INSUFFICIENT_DISK";
 pub const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const HOUSEKEEPING_INTERVAL_SECS: u64 = 24 * 3_600;
 pub const HOUSEKEEPING_JITTER_SECS: u64 = 2 * 3_600;
+pub const DATABASE_MAINTENANCE_TIMEOUT_SECS: u64 = 6 * 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeReconcileProduct {
@@ -82,6 +101,267 @@ pub fn runtime_reconcile_product(product: &str) -> Option<&'static RuntimeReconc
     RUNTIME_RECONCILE_PRODUCTS
         .iter()
         .find_map(|(name, spec)| (*name == product).then_some(spec))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SchemaReconcileRequest {
+    pub stage: String,
+    pub schema_sha256: String,
+    pub scopes: Vec<String>,
+    pub db_release_tag: Option<String>,
+    pub cluster_key: String,
+    pub env_path: String,
+    pub job_uuid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TableMaintenanceRequest {
+    pub action: String,
+    pub tables: Vec<String>,
+    pub job_uuid: String,
+}
+
+pub fn parse_schema_reconcile_job(
+    payload: &serde_json::Value,
+    job_uuid: &str,
+) -> Result<SchemaReconcileRequest, String> {
+    let parsed_uuid = uuid::Uuid::parse_str(job_uuid)
+        .map_err(|_| "job UUID must be a canonical UUID.".to_owned())?;
+    if parsed_uuid.to_string() != job_uuid {
+        return Err("job UUID must be a canonical UUID.".into());
+    }
+    let object = payload
+        .as_object()
+        .ok_or("schema payload must be an object")?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    let stage = if text("stage").is_empty() {
+        "inspect".to_owned()
+    } else {
+        text("stage").to_owned()
+    };
+    if !["inspect", "plan", "apply"].contains(&stage.as_str()) {
+        return Err("Unsupported schema reconcile stage.".into());
+    }
+    let schema_sha256 = text("schemaSha256").to_ascii_lowercase();
+    if schema_sha256.len() != 64 || !schema_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Valid schemaSha256 is required.".into());
+    }
+    let scopes = if let Some(values) = object.get("scopes").and_then(serde_json::Value::as_array) {
+        values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("scopes must be strings")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(scopes_json) = object.get("scopesJson").and_then(serde_json::Value::as_str) {
+        serde_json::from_str(scopes_json).map_err(|_| "scopesJson must be valid JSON.")?
+    } else {
+        vec!["schema-reconcile".into()]
+    };
+    if scopes.is_empty()
+        || scopes
+            .iter()
+            .any(|scope| scope.is_empty() || scope.len() > 128)
+    {
+        return Err("scopes must be a non-empty list of bounded strings.".into());
+    }
+    let secret_delivery = match object.get("secretDelivery") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_object()
+                .ok_or("secretDelivery must be an object")?,
+        ),
+    };
+    if let Some(delivery_object) = secret_delivery {
+        if delivery_object
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+            || delivery_object
+                .get("delivery")
+                .or_else(|| delivery_object.get("mode"))
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return Err(
+                "secretDelivery requires local-env delivery and an allowlisted path.".into(),
+            );
+        }
+    }
+    let delivery = secret_delivery
+        .and_then(|value| value.get("delivery").or_else(|| value.get("mode")))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("local-env");
+    let env_path = secret_delivery
+        .and_then(|value| value.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| text("migrationEnvPath"));
+    let env_path = if env_path.is_empty() {
+        DATABASE_MAINTENANCE_ENV_PATH
+    } else {
+        env_path
+    };
+    if env_path != DATABASE_MAINTENANCE_ENV_PATH && env_path != DATABASE_ENV_PATH {
+        return Err("Migration env path is not allowlisted.".into());
+    }
+    if delivery != "local-env" {
+        if delivery == "openvault" {
+            return Err("OpenVault unwrap for schema migration is not active on this Agent; use local-env delivery at /etc/mnscloud/db-migration.env.".into());
+        }
+        return Err("secretDelivery must use local-env delivery.".into());
+    }
+    let db_release_tag = text("dbReleaseTag");
+    let db_release_tag = (!db_release_tag.is_empty()).then_some(db_release_tag.to_owned());
+    if let Some(tag) = &db_release_tag {
+        if !valid_release_tag(tag) {
+            return Err("DB release must be an explicit semver tag.".into());
+        }
+    }
+    Ok(SchemaReconcileRequest {
+        stage,
+        schema_sha256,
+        scopes,
+        db_release_tag,
+        cluster_key: {
+            let value = text("clusterKey");
+            if value.is_empty() {
+                "primary".into()
+            } else {
+                value.into()
+            }
+        },
+        env_path: env_path.into(),
+        job_uuid: job_uuid.into(),
+    })
+}
+
+pub fn select_maintenance_tables(
+    requested: Option<&serde_json::Value>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = requested else {
+        return Ok(DATABASE_MAINTENANCE_TABLES
+            .iter()
+            .map(|v| (*v).into())
+            .collect());
+    };
+    let values = value
+        .as_array()
+        .ok_or("Maintenance table list must be a non-empty array.")?;
+    if values.is_empty() {
+        return Err("Maintenance table list must be a non-empty array.".into());
+    }
+    let mut result = Vec::new();
+    for item in values {
+        let table = item
+            .as_str()
+            .ok_or("Maintenance table names must be strings.")?;
+        if !DATABASE_MAINTENANCE_TABLES.contains(&table) {
+            return Err(format!("Table is not allowlisted for maintenance: {table}"));
+        }
+        if !result.iter().any(|value| value == table) {
+            result.push(table.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+pub fn parse_maintenance_env(text: &str) -> Result<(String, String), String> {
+    let mut password = String::new();
+    let mut database = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().strip_prefix("export ").unwrap_or(key.trim());
+        let mut value = raw_value.trim().to_owned();
+        if value.len() >= 2
+            && ((value.starts_with('\'') && value.ends_with('\''))
+                || (value.starts_with('"') && value.ends_with('"')))
+        {
+            value = value[1..value.len() - 1].into();
+        }
+        match key {
+            "DB_ROOT_PASSWORD" => password = value,
+            "DB_NAME" => database = value,
+            _ => {}
+        }
+    }
+    if password.is_empty() {
+        return Err("DB_ROOT_PASSWORD is missing from the migration env.".into());
+    }
+    if database.is_empty()
+        || database.len() > 64
+        || !database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("DB_NAME is missing or invalid in the migration env.".into());
+    }
+    Ok((password, database))
+}
+
+pub fn has_rebuild_disk_space(free_bytes: f64, table_bytes: f64) -> bool {
+    free_bytes.is_finite() && table_bytes.is_finite() && free_bytes >= table_bytes * 1.2
+}
+
+pub fn parse_batch_rows(stdout: &str) -> Vec<Vec<String>> {
+    stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect()
+}
+
+pub fn parse_maintenance_df_available(stdout: &str) -> f64 {
+    stdout
+        .split_whitespace()
+        .rfind(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(f64::NAN)
+}
+
+pub fn optimize_succeeded(rows: &[Vec<String>]) -> (bool, String) {
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.get(2).is_some_and(|v| v.eq_ignore_ascii_case("error")))
+    {
+        return (
+            false,
+            row.get(3)
+                .cloned()
+                .unwrap_or_else(|| "OPTIMIZE TABLE reported an error.".into()),
+        );
+    }
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.get(2).is_some_and(|v| v.eq_ignore_ascii_case("status")))
+    {
+        if row.get(3).is_some_and(|v| v.eq_ignore_ascii_case("OK")) {
+            return (true, "OK".into());
+        }
+        return (
+            false,
+            row.get(3)
+                .cloned()
+                .unwrap_or_else(|| "OPTIMIZE TABLE returned no status.".into()),
+        );
+    }
+    (false, "OPTIMIZE TABLE returned no status.".into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1400,5 +1680,100 @@ mod tests {
     fn openvault_non_success_is_unreachable_body() {
         assert!(openvault_response_body(503, Some(serde_json::json!({"sealed": false}))).is_none());
         assert!(openvault_response_body(200, Some(serde_json::json!({"sealed": false}))).is_some());
+    }
+
+    #[test]
+    fn schema_release_validates_tag_origin_digest_and_delivery_vectors() {
+        let digest = "a".repeat(64);
+        let valid = serde_json::json!({"stage":"plan", "schemaSha256":digest,
+            "dbReleaseTag":"v0.1.1", "scopes":["schema-reconcile"]});
+        assert!(parse_schema_reconcile_job(&valid, "11111111-1111-4111-8111-111111111111").is_ok());
+        for (key, value) in [
+            ("stage", "main"),
+            ("schemaSha256", "bad"),
+            ("dbReleaseTag", "v0.1;touch"),
+        ] {
+            let mut payload = valid.clone();
+            payload[key] = serde_json::Value::String(value.into());
+            assert!(
+                parse_schema_reconcile_job(&payload, "11111111-1111-4111-8111-111111111111")
+                    .is_err()
+            );
+        }
+        let mut openvault = valid;
+        openvault["secretDelivery"] =
+            serde_json::json!({"delivery":"openvault", "path":"/etc/mnscloud/db-migration.env"});
+        assert!(
+            parse_schema_reconcile_job(&openvault, "11111111-1111-4111-8111-111111111111")
+                .unwrap_err()
+                .contains("OpenVault")
+        );
+        let malformed_scopes =
+            serde_json::json!({"stage":"plan", "schemaSha256":"a".repeat(64), "scopesJson":"["});
+        assert!(parse_schema_reconcile_job(
+            &malformed_scopes,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_err());
+        assert!(parse_schema_reconcile_job(&malformed_scopes, "job/escape").is_err());
+    }
+
+    #[test]
+    fn maintenance_tables_default_dedupe_and_reject_vectors() {
+        assert_eq!(select_maintenance_tables(None).unwrap().len(), 7);
+        assert_eq!(
+            select_maintenance_tables(Some(&serde_json::json!(["FreeSwitchCdr", "FreeSwitchCdr"])))
+                .unwrap(),
+            vec!["FreeSwitchCdr"]
+        );
+        assert!(
+            select_maintenance_tables(Some(&serde_json::json!(["User"])))
+                .unwrap_err()
+                .contains("allowlisted")
+        );
+        assert!(select_maintenance_tables(Some(&serde_json::json!([]))).is_err());
+    }
+
+    #[test]
+    fn maintenance_env_reads_only_safe_credentials() {
+        assert_eq!(
+            parse_maintenance_env(
+                "# comment\nexport DB_ROOT_PASSWORD='s3cr=t'\nDB_NAME=\"clouddb\"\nOTHER=1\n"
+            )
+            .unwrap(),
+            ("s3cr=t".into(), "clouddb".into())
+        );
+        assert!(parse_maintenance_env("DB_NAME=clouddb\n")
+            .unwrap_err()
+            .contains("DB_ROOT_PASSWORD"));
+        assert!(
+            parse_maintenance_env("DB_ROOT_PASSWORD=x\nDB_NAME=cloud;db\n")
+                .unwrap_err()
+                .contains("DB_NAME")
+        );
+    }
+
+    #[test]
+    fn maintenance_disk_and_mariadb_output_vectors_match_deno() {
+        assert!(has_rebuild_disk_space(1200.0, 1000.0));
+        assert!(!has_rebuild_disk_space(1199.0, 1000.0));
+        assert!(!has_rebuild_disk_space(f64::NAN, 1000.0));
+        let rows = parse_batch_rows(
+            "db.FreeSwitchCdr\toptimize\tnote\tnote\ndb.FreeSwitchCdr\toptimize\tstatus\tOK\n",
+        );
+        assert_eq!(optimize_succeeded(&rows), (true, "OK".into()));
+        assert!(
+            !optimize_succeeded(&[vec![
+                "t".into(),
+                "optimize".into(),
+                "error".into(),
+                "Disk full".into()
+            ]])
+            .0
+        );
+        assert_eq!(
+            parse_batch_rows("a\tb\n"),
+            vec![vec![String::from("a"), String::from("b")]]
+        );
     }
 }

@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"action":{"enum":["inspect","optimize"]},"tables":{"type":"array","minItems":1,"items":{"enum":["FreeSwitchCdr","AsteriskCdr","AsteriskCel","VoipPabxRecordingUploadJob","VoipCdrDiagnosticAttachment","VoipSbcCdr","VoipSoftswitchCdr"]}}},"additionalProperties":false}

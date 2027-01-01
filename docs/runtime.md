@@ -35,6 +35,10 @@ in the helper/runtime registry; job input cannot provide a command, path, shell 
 environment path. `runtime.update` is intentionally not registered as a new leased handler in
 R5.1; R5.2 adds the execution handler and result reporting.
 
+Verified schema and runtime scripts are still executed by their explicit paths. This is an accepted
+residual risk: every ancestor directory is checked root-owned, non-writable by group/other, and
+symlink-free, so only root could swap the file after validation.
+
 The collector reads `/etc/mnscloud/openvault.env`, performs a five-second HTTPS seal-status read,
 and reports `unsealed`, `sealed`, `uninitialized`, or `unreachable`, with seal type and certificate
 expiry when available. An absent or invalid configuration reports no heartbeat field.
@@ -52,3 +56,18 @@ Before any privileged Git command, the helper opens the checkout `.git` director
 allowlist-only INI parser. Includes, filters, executable Git extensions, and `.git/info/attributes`
 entries defining `filter=` are refused. Git is also run with system/global configuration disabled,
 hooks disabled, and file transport enabled only for the already-validated private bundle.
+
+R5.4a adds `database.schema.reconcile` and `database.table.maintenance`. Schema jobs accept only
+the two local env paths used by Deno; OpenVault delivery is explicitly refused. The helper uses
+fixed database adapters and never returns `MYSQL_PWD`, env-file contents, or secret-bearing
+command errors. Table maintenance uses the closed seven-table allowlist, fixed `mariadb` argv,
+the 1.2x rebuild disk guard, and reports `DATABASE_MAINTENANCE_NOTHING_OPTIMIZED` when an
+optimize request cannot optimize any discovered table.
+
+The Rust helper intentionally merges only the allowlisted `result.json` fields and recursively
+redacts secret values, rather than merging arbitrary properties as Deno does; this contract-safe
+deviation prevents result files from leaking credentials.
+
+Database maintenance progress: the root helper optimizes all selected tables in one typed operation,
+so the Agent reports the start and a periodic heartbeat instead of Deno's per-table "Rebuilding"
+progress; the completion still lists every table with its own status, duration and reclaimed bytes.

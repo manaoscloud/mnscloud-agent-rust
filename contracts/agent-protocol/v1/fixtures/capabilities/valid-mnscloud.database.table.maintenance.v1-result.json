@@ -1,0 +1,1 @@
+{"action":"inspect","database":"clouddb","datadir":"/var/lib/mysql","freeBytesBefore":15032385536,"freeBytesAfter":15032385536,"totalReclaimedBytes":0,"tables":[{"table":"FreeSwitchCdr","estimatedRows":10,"dataBytes":1000,"indexBytes":200,"reclaimableBytes":0,"fileBytes":1200,"status":"inspected"}]}

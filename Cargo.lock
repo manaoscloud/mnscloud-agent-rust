@@ -106,6 +106,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "uuid",
  "x509-parser",
 ]
 

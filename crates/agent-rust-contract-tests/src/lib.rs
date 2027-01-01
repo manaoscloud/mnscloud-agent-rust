@@ -7,7 +7,9 @@ mod tests {
         ProtocolEnvelope,
     };
     use agent_rust_handlers_runtime::{
-        parse_runtime_reconcile_job, OpenVaultStatus, ProductUpdate, RuntimeProduct,
+        has_rebuild_disk_space, optimize_succeeded, parse_batch_rows,
+        parse_maintenance_df_available, parse_maintenance_env, parse_runtime_reconcile_job,
+        select_maintenance_tables, OpenVaultStatus, ProductUpdate, RuntimeProduct,
         RuntimeUpdateResult,
     };
     use jsonschema::validator_for;
@@ -240,6 +242,97 @@ mod tests {
         assert!(invalid
             .iter()
             .all(|case| parse_runtime_reconcile_job(case).is_err()));
+    }
+
+    #[test]
+    fn database_schema_and_maintenance_cases_match_deno_guards() {
+        let digest = "a".repeat(64);
+        let valid = serde_json::json!({"stage":"plan", "schemaSha256":digest, "dbReleaseTag":"v0.1.1", "scopes":["schema-reconcile"]});
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &valid,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_ok());
+        for (key, value) in [
+            ("stage", "main"),
+            ("schemaSha256", "bad"),
+            ("dbReleaseTag", "v0.1;touch"),
+        ] {
+            let mut payload = valid.clone();
+            payload[key] = serde_json::Value::String(value.into());
+            assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+                &payload,
+                "11111111-1111-4111-8111-111111111111"
+            )
+            .is_err());
+        }
+        let mut openvault = valid;
+        openvault["secretDelivery"] =
+            serde_json::json!({"delivery":"openvault", "path":"/etc/mnscloud/db-migration.env"});
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &openvault,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .unwrap_err()
+        .contains("OpenVault"));
+        let malformed_scopes =
+            serde_json::json!({"stage":"plan", "schemaSha256":"a".repeat(64), "scopesJson":"["});
+        assert!(agent_rust_handlers_runtime::parse_schema_reconcile_job(
+            &malformed_scopes,
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .is_err());
+        assert_eq!(select_maintenance_tables(None).unwrap().len(), 7);
+        assert_eq!(
+            select_maintenance_tables(Some(&serde_json::json!(["FreeSwitchCdr", "FreeSwitchCdr"])))
+                .unwrap(),
+            vec!["FreeSwitchCdr"]
+        );
+        assert!(select_maintenance_tables(Some(&serde_json::json!(["User"]))).is_err());
+        assert_eq!(
+            parse_maintenance_env(
+                "# comment\nexport DB_ROOT_PASSWORD='s3cr=t'\nDB_NAME=\"clouddb\"\n"
+            )
+            .unwrap(),
+            ("s3cr=t".into(), "clouddb".into())
+        );
+        assert!(parse_maintenance_env("DB_NAME=clouddb\n").is_err());
+        assert!(has_rebuild_disk_space(1200.0, 1000.0));
+        assert!(!has_rebuild_disk_space(f64::NAN, 1000.0));
+        let rows = parse_batch_rows(
+            "db.FreeSwitchCdr\toptimize\tnote\tnote\ndb.FreeSwitchCdr\toptimize\tstatus\tOK\n",
+        );
+        assert_eq!(optimize_succeeded(&rows), (true, "OK".into()));
+        assert_eq!(
+            parse_maintenance_df_available("   Avail\n15032385536\n"),
+            15032385536.0
+        );
+        assert!(parse_maintenance_df_available("Avail\n").is_nan());
+    }
+
+    #[test]
+    fn database_completion_results_match_contracts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agent-protocol/v1/capabilities");
+        for (name, value) in [
+            (
+                "mnscloud.database.schema.reconcile.v1-result",
+                serde_json::json!({"stage":"plan","schemaSha256":"a".repeat(64),"scopes":["schema-reconcile"],"status":"ok","dbReleaseTag":null,"clusterKey":"primary","stdout":""}),
+            ),
+            (
+                "mnscloud.database.table.maintenance.v1-result",
+                serde_json::json!({"action":"inspect","database":"clouddb","datadir":"/var/lib/mysql","freeBytesBefore":null,"freeBytesAfter":null,"totalReclaimedBytes":0,"tables":[]}),
+            ),
+        ] {
+            let schema: Value = serde_json::from_str(
+                &fs::read_to_string(root.join(format!("{name}.schema.json"))).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                validator_for(&schema).unwrap().is_valid(&value),
+                "{name}: {value}"
+            );
+        }
     }
 
     #[test]

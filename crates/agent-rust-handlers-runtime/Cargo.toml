@@ -16,6 +16,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "time"] }
 x509-parser = "0.16"
 time = { version = "0.3", features = ["formatting"] }
+uuid = "1"
 
 [dev-dependencies]
 serde_json.workspace = true
