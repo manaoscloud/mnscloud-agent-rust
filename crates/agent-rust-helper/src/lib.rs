@@ -123,6 +123,11 @@ pub enum Operation {
         packages: Vec<String>,
         timeout_seconds: u64,
     },
+    CyberSecurityPostureFacts,
+    CyberSecurityAntivirus {
+        action: CyberSecurityAntivirusAction,
+        backend: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,6 +148,15 @@ pub enum CyberSecurityScope {
     All,
     Security,
     Packages,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CyberSecurityAntivirusAction {
+    Update,
+    QuickScan,
+    FullScan,
+    Install,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,6 +208,18 @@ pub struct CommandStep {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Facts derived from root-only files. Secret contents never leave the helper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityPostureFacts {
+    pub empty_password_accounts: Vec<String>,
+    #[serde(default)]
+    pub shadow_readable: bool,
+    #[serde(rename = "shadowMode")]
+    pub shadow_mode: Option<u32>,
+    #[serde(rename = "shadowUid")]
+    pub shadow_uid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,6 +274,8 @@ pub enum ResultValue {
     Filesystem(FilesystemResult),
     ProductUpdate(CommandStep),
     CyberSecurity(CommandStep),
+    SecurityPostureFacts(SecurityPostureFacts),
+    CyberSecurityAntivirus(CommandStep),
     UpdateOutcome(Option<UpdateOutcome>),
 }
 
@@ -414,6 +442,16 @@ fn bounded_response(response: &Response) -> Response {
                 truncate_json_string(&mut step.stdout);
                 truncate_json_string(&mut step.stderr);
             }
+            ResultValue::SecurityPostureFacts(facts) => {
+                for account in &mut facts.empty_password_accounts {
+                    truncate_json_string(account);
+                }
+            }
+            ResultValue::CyberSecurityAntivirus(step) => {
+                truncate_json_string(&mut step.label);
+                truncate_json_string(&mut step.stdout);
+                truncate_json_string(&mut step.stderr);
+            }
         }
     }
     response
@@ -461,7 +499,7 @@ impl Default for HelperConfig {
             request_deadline: Duration::from_secs(5),
             version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
-            systemctl_path: "systemctl".into(),
+            systemctl_path: "/usr/bin/systemctl".into(),
             os_release_path: "/etc/os-release".into(),
             apt_get_path: "/usr/bin/apt-get".into(),
             dpkg_query_path: "/usr/bin/dpkg-query".into(),
@@ -813,6 +851,16 @@ async fn execute(
                 Ok(step) => Response::ok(ResultValue::CyberSecurity(step)),
                 Err((c, m)) => Response::error(c, m),
             },
+            Operation::CyberSecurityPostureFacts => match security_posture_facts() {
+                Ok(facts) => Response::ok(ResultValue::SecurityPostureFacts(facts)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::CyberSecurityAntivirus { action, backend } => {
+                match cyber_security_antivirus(&config, action, &backend, operation_deadline) {
+                    Ok(step) => Response::ok(ResultValue::CyberSecurityAntivirus(step)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
         }
     })
     .await
@@ -835,6 +883,10 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
     } = operation
     {
         default.max(Duration::from_secs((*timeout_seconds).min(9_000)))
+    } else if matches!(operation, Operation::CyberSecurityPostureFacts) {
+        default.max(Duration::from_secs(120))
+    } else if matches!(operation, Operation::CyberSecurityAntivirus { .. }) {
+        default.max(Duration::from_secs(9_600))
     } else {
         default
     }
@@ -2153,7 +2205,10 @@ fn package_family(config: &HelperConfig) -> Result<(&'static str, PathBuf), (Err
         .filter_map(|line| line.split_once('='))
         .filter(|(k, _)| *k == "id" || *k == "id_like")
         .any(|(_, v)| v.contains("debian") || v.contains("ubuntu"));
-    if debian && config.apt_get_path.is_file() && config.dpkg_query_path.is_file() {
+    if debian
+        && valid_configured_executable(&config.apt_get_path)
+        && valid_configured_executable(&config.dpkg_query_path)
+    {
         return Ok(("debian", config.apt_get_path.clone()));
     }
     let rhel = release
@@ -2165,11 +2220,11 @@ fn package_family(config: &HelperConfig) -> Result<(&'static str, PathBuf), (Err
                 .iter()
                 .any(|name| v.contains(name))
         });
-    if rhel && config.rpm_path.is_file() {
-        if config.dnf_path.is_file() {
+    if rhel && valid_configured_executable(&config.rpm_path) {
+        if valid_configured_executable(&config.dnf_path) {
             return Ok(("rhel", config.dnf_path.clone()));
         }
-        if config.yum_path.is_file() {
+        if valid_configured_executable(&config.yum_path) {
             return Ok(("rhel", config.yum_path.clone()));
         }
     }
@@ -2235,6 +2290,295 @@ fn package_operation(
         installed,
         steps,
     })
+}
+
+fn security_posture_facts() -> Result<SecurityPostureFacts, (ErrorCode, String)> {
+    let path = Path::new("/etc/shadow");
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let shadow_readable = fs::read_to_string(path).is_ok();
+    let empty_password_accounts = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let password = fields.next()?;
+            (password.is_empty() && !name.is_empty()).then(|| name.to_string())
+        })
+        .take(200)
+        .collect();
+    let metadata = fs::symlink_metadata(path).ok();
+    Ok(SecurityPostureFacts {
+        empty_password_accounts,
+        shadow_readable,
+        shadow_mode: metadata
+            .as_ref()
+            .map(|value| value.permissions().mode() & 0o7777),
+        shadow_uid: metadata.map(|value| {
+            use std::os::unix::fs::MetadataExt;
+            value.uid()
+        }),
+    })
+}
+
+fn cyber_security_antivirus(
+    config: &HelperConfig,
+    action: CyberSecurityAntivirusAction,
+    backend: &str,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    if !matches!(backend, "dpkg" | "rpm" | "apk") {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "unsupported package manager".into(),
+        ));
+    }
+    let (program, args, label) = match action {
+        CyberSecurityAntivirusAction::Update => (
+            fixed_executable_path("freshclam").ok_or((
+                ErrorCode::OperationFailed,
+                "freshclam executable not found".into(),
+            ))?,
+            vec!["--stdout".into()],
+            "freshclam",
+        ),
+        CyberSecurityAntivirusAction::QuickScan => (
+            quick_scan_program(config)?,
+            vec![
+                "-r".into(),
+                "--infected".into(),
+                "--no-summary".into(),
+                "--stdout".into(),
+                "--max-filesize=100M".into(),
+                "--max-scansize=200M".into(),
+            ],
+            "clamav-quick-scan",
+        ),
+        CyberSecurityAntivirusAction::FullScan => (
+            quick_scan_program(config)?,
+            vec![
+                "-r".into(),
+                "--infected".into(),
+                "--no-summary".into(),
+                "--stdout".into(),
+                "--max-filesize=100M".into(),
+                "--max-scansize=200M".into(),
+                "--exclude-dir=^/proc/".into(),
+                "--exclude-dir=^/sys/".into(),
+                "--exclude-dir=^/dev/".into(),
+                "--exclude-dir=^/run/".into(),
+                "--exclude-dir=^/var/lib/clamav/".into(),
+                "--exclude-dir=^/var/lib/docker/overlay2/".into(),
+                "--exclude-dir=^/snap/".into(),
+                "/".into(),
+            ],
+            "clamav-full-scan",
+        ),
+        CyberSecurityAntivirusAction::Install => {
+            if backend == "dpkg" {
+                (
+                    validated_configured_path(&config.apt_get_path)?,
+                    antivirus_install_arguments(backend)?,
+                    "clamav-install",
+                )
+            } else if backend == "rpm" {
+                (
+                    if valid_configured_executable(&config.dnf_path) {
+                        config.dnf_path.clone()
+                    } else {
+                        validated_configured_path(&config.yum_path)?
+                    },
+                    antivirus_install_arguments(backend)?,
+                    "clamav-install",
+                )
+            } else if backend == "apk" {
+                (
+                    fixed_executable_path("apk").ok_or((
+                        ErrorCode::OperationFailed,
+                        "apk executable not found".into(),
+                    ))?,
+                    antivirus_install_arguments(backend)?,
+                    "clamav-install",
+                )
+            } else {
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    "unsupported package manager".into(),
+                ));
+            }
+        }
+    };
+    let daemon_scan = matches!(
+        action,
+        CyberSecurityAntivirusAction::QuickScan | CyberSecurityAntivirusAction::FullScan
+    ) && program.file_name().and_then(|name| name.to_str()) == Some("clamdscan");
+    let (program, mut args) = if matches!(
+        action,
+        CyberSecurityAntivirusAction::QuickScan | CyberSecurityAntivirusAction::FullScan
+    ) {
+        clam_low_priority(program, args)
+    } else {
+        (program, args)
+    };
+    if matches!(
+        action,
+        CyberSecurityAntivirusAction::QuickScan | CyberSecurityAntivirusAction::FullScan
+    ) {
+        if daemon_scan {
+            args = vec![
+                "--multiscan".into(),
+                "--fdpass".into(),
+                "--infected".into(),
+                "--no-summary".into(),
+            ];
+        }
+        let roots = if matches!(action, CyberSecurityAntivirusAction::FullScan) {
+            vec!["/".to_string()]
+        } else {
+            [
+                "/tmp",
+                "/var/tmp",
+                "/dev/shm",
+                "/home",
+                "/root",
+                "/var/www",
+                "/srv",
+                "/usr/local/bin",
+            ]
+            .iter()
+            .filter(|root| Path::new(root).is_dir())
+            .map(|root| (*root).to_string())
+            .collect()
+        };
+        args.extend(roots);
+    }
+    if matches!(action, CyberSecurityAntivirusAction::Install) && backend == "dpkg" {
+        let update = run_bounded_until(config, &program, &["-q", "-y", "update"], deadline, true)?;
+        if !update.status.success() {
+            return Err((ErrorCode::OperationFailed, "apt-get update failed".into()));
+        }
+    }
+    let output = run_bounded_until(config, &program, &args, deadline, true)?;
+    if matches!(action, CyberSecurityAntivirusAction::Install)
+        && backend != "dpkg"
+        && output.status.success()
+    {
+        let freshclam = fixed_executable_path("freshclam").ok_or((
+            ErrorCode::OperationFailed,
+            "freshclam executable not found".into(),
+        ))?;
+        let freshclam_result =
+            run_bounded_until(config, &freshclam, &["--stdout"], deadline, true)?;
+        if !freshclam_result.status.success() && freshclam_result.status.code() != Some(1) {
+            return Ok(CommandStep {
+                label: "freshclam".into(),
+                code: freshclam_result.status.code().unwrap_or(-1),
+                stdout: tail_output(&freshclam_result.stdout),
+                stderr: tail_output(&freshclam_result.stderr),
+            });
+        }
+    }
+    if matches!(action, CyberSecurityAntivirusAction::Install) && output.status.success() {
+        let systemctl = validated_configured_path(&config.systemctl_path)?;
+        let _ = run_bounded_until(
+            config,
+            &systemctl,
+            &["enable", "--now", "clamav-freshclam"],
+            deadline,
+            false,
+        )?;
+    }
+    Ok(CommandStep {
+        label: label.into(),
+        code: output.status.code().unwrap_or(-1),
+        stdout: tail_output(&output.stdout),
+        stderr: tail_output(&output.stderr),
+    })
+}
+
+fn active_unit(config: &HelperConfig, unit: &str) -> bool {
+    run_bounded(config, &config.systemctl_path, &["is-active", unit])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn quick_scan_program(config: &HelperConfig) -> Result<PathBuf, (ErrorCode, String)> {
+    let daemon = ["clamav-daemon", "clamd@scan", "clamd"]
+        .iter()
+        .any(|unit| active_unit(config, unit));
+    if daemon {
+        fixed_executable_path("clamdscan").ok_or((
+            ErrorCode::OperationFailed,
+            "clamdscan executable not found".into(),
+        ))
+    } else {
+        fixed_executable_path("clamscan").ok_or((
+            ErrorCode::OperationFailed,
+            "clamscan executable not found".into(),
+        ))
+    }
+}
+
+fn antivirus_install_arguments(backend: &str) -> Result<Vec<String>, (ErrorCode, String)> {
+    match backend {
+        "dpkg" => Ok([
+            "-q",
+            "-y",
+            "--no-install-recommends",
+            "install",
+            "clamav",
+            "clamav-freshclam",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()),
+        "rpm" => Ok(["-y", "install", "clamav", "clamav-update"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()),
+        "apk" => Ok(["add", "clamav-scanner", "freshclam"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()),
+        _ => Err((
+            ErrorCode::InvalidRequest,
+            "unsupported package manager".into(),
+        )),
+    }
+}
+
+fn clam_low_priority(program: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
+    let Some(nice) = fixed_executable_path("nice") else {
+        return (program, args);
+    };
+    let Some(ionice) = fixed_executable_path("ionice") else {
+        return (
+            nice,
+            [
+                vec![
+                    "-n".into(),
+                    "19".into(),
+                    program.to_string_lossy().into_owned(),
+                ],
+                args,
+            ]
+            .concat(),
+        );
+    };
+    (
+        nice,
+        [
+            vec![
+                "-n".into(),
+                "19".into(),
+                ionice.to_string_lossy().into_owned(),
+                "-c".into(),
+                "3".into(),
+                program.to_string_lossy().into_owned(),
+            ],
+            args,
+        ]
+        .concat(),
+    )
 }
 
 fn cyber_security_operation(
@@ -2408,6 +2752,27 @@ fn fixed_executable_path(name: &str) -> Option<PathBuf> {
             metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         })
     })
+}
+
+fn valid_configured_executable(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        && path.symlink_metadata().ok().is_some_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        })
+}
+
+fn validated_configured_path(path: &Path) -> Result<PathBuf, (ErrorCode, String)> {
+    if valid_configured_executable(path) {
+        Ok(path.to_path_buf())
+    } else {
+        Err((
+            ErrorCode::InvalidRequest,
+            "configured executable path is invalid".into(),
+        ))
+    }
 }
 
 fn cyber_security_argv(
@@ -3523,5 +3888,55 @@ mod framing_tests {
             args.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["-r", "+2", "MNSCloud: reboot after security updates"]
         );
+    }
+
+    #[test]
+    fn clamav_install_argv_preserves_package_manager_order() {
+        assert_eq!(
+            antivirus_install_arguments("dpkg")
+                .expect("dpkg args")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "-q",
+                "-y",
+                "--no-install-recommends",
+                "install",
+                "clamav",
+                "clamav-freshclam"
+            ]
+        );
+        assert_eq!(
+            antivirus_install_arguments("rpm")
+                .expect("rpm args")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["-y", "install", "clamav", "clamav-update"]
+        );
+        assert_eq!(
+            antivirus_install_arguments("apk")
+                .expect("apk args")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["add", "clamav-scanner", "freshclam"]
+        );
+    }
+
+    #[test]
+    fn antivirus_rejects_unknown_backend_for_every_action() {
+        let config = HelperConfig::default();
+        for action in [
+            CyberSecurityAntivirusAction::Update,
+            CyberSecurityAntivirusAction::QuickScan,
+            CyberSecurityAntivirusAction::FullScan,
+            CyberSecurityAntivirusAction::Install,
+        ] {
+            let error = cyber_security_antivirus(&config, action, "unknown", Instant::now())
+                .expect_err("unknown backend must be rejected");
+            assert_eq!(error.0, ErrorCode::InvalidRequest);
+        }
     }
 }
