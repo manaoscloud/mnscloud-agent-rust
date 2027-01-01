@@ -158,9 +158,16 @@ pub enum NetworkDeviceError {
     Message(String),
 }
 type Result<T> = std::result::Result<T, NetworkDeviceError>;
-type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>>;
+pub type ResponseValidator = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<Zeroizing<Vec<u8>>>> + Send + 'a>>;
 pub trait Transport: Send + Sync {
-    fn send<'a>(&'a self, address: &'a str, port: u16, packet: &'a [u8]) -> TransportFuture<'a>;
+    fn send<'a>(
+        &'a self,
+        address: &'a str,
+        port: u16,
+        packet: &'a [u8],
+        validator: &'a ResponseValidator,
+    ) -> TransportFuture<'a>;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +265,11 @@ pub struct Node {
     pub value: Vec<u8>,
     pub children: Vec<Node>,
     value_offset: usize,
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 pub fn decode(data: &[u8]) -> Result<Node> {
     decode_at(data, 0).map(|(node, _)| node)
@@ -519,7 +531,7 @@ pub fn localize_key(protocol: AuthProtocol, password: &str, engine_id: &[u8]) ->
         }
     }
 }
-fn aes_cfb(key: &[u8], iv: &[u8], input: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+fn aes_cfb(key: &[u8], iv: &[u8], input: &[u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     if key.len() < 16 || iv.len() != 16 {
         return Err(NetworkDeviceError::Message(
             "invalid SNMPv3 AES parameters".into(),
@@ -529,7 +541,7 @@ fn aes_cfb(key: &[u8], iv: &[u8], input: &[u8], decrypt: bool) -> Result<Vec<u8>
         .map_err(|_| NetworkDeviceError::Message("invalid SNMPv3 AES key".into()))?;
     let mut feedback = [0u8; 16];
     feedback.copy_from_slice(iv);
-    let mut output = vec![0u8; input.len()];
+    let mut output = Zeroizing::new(vec![0u8; input.len()]);
     for (offset, chunk) in input.chunks(16).enumerate() {
         let mut block = feedback.into();
         cipher.encrypt_block(&mut block);
@@ -627,7 +639,7 @@ fn encode_v3(
     request_id: i32,
     oids: &[String],
     salt: &[u8; 8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let (auth_protocol, priv_enabled, user) = match credentials {
         Some(Credentials::V3 {
             user,
@@ -643,25 +655,25 @@ fn encode_v3(
     };
     let flags =
         (if auth_protocol.is_some() { 1 } else { 0 }) | (if priv_enabled { 2 } else { 0 }) | 4;
-    let scoped_plain = sequence(&[
+    let scoped_plain = Zeroizing::new(sequence(&[
         encode_octets(&engine.id),
         encode_octets(&[]),
         pdu(request_id, oids)?,
-    ]);
-    let (data, priv_params): (Vec<u8>, Vec<u8>) = if priv_enabled {
+    ]));
+    let (data, priv_params): (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>) = if priv_enabled {
         let key = priv_key
             .ok_or_else(|| NetworkDeviceError::Message("SNMPv3 privacy key missing".into()))?;
         (
-            salt.to_vec(),
-            encode_octets(&aes_cfb(
+            Zeroizing::new(salt.to_vec()),
+            Zeroizing::new(encode_octets(&aes_cfb(
                 key,
                 &aes_iv(engine.clone(), salt[..].as_ref())?,
                 &scoped_plain,
                 false,
-            )?),
+            )?)),
         )
     } else {
-        (scoped_plain, Vec::new())
+        (scoped_plain, Zeroizing::new(Vec::new()))
     };
     let header = sequence(&[
         encode_integer(message_id),
@@ -674,20 +686,29 @@ fn encode_v3(
             encode_integer(3),
             header.clone(),
             encode_octets(&usm(engine.clone(), user, auth, &priv_params)),
-            data.clone(),
+            data.to_vec(),
         ])
     };
-    let mut packet = build(&vec![0u8; auth_protocol.map_or(0, |p| auth_info(p).1)]);
+    let mut packet = Zeroizing::new(build(&vec![
+        0u8;
+        auth_protocol.map_or(0, |p| auth_info(p).1)
+    ]));
     if let (Some(protocol), Some(key)) = (auth_protocol, auth_key) {
         let digest = hmac_digest(protocol, key, &packet);
-        packet = build(&digest[..auth_info(protocol).1]);
+        packet = Zeroizing::new(build(&digest[..auth_info(protocol).1]));
     }
     Ok(packet)
 }
 
 struct UdpTransport;
 impl Transport for UdpTransport {
-    fn send<'a>(&'a self, address: &'a str, port: u16, packet: &'a [u8]) -> TransportFuture<'a> {
+    fn send<'a>(
+        &'a self,
+        address: &'a str,
+        port: u16,
+        packet: &'a [u8],
+        validator: &'a ResponseValidator,
+    ) -> TransportFuture<'a> {
         Box::pin(async move {
             let ip: IpAddr = address
                 .parse()
@@ -698,7 +719,6 @@ impl Transport for UdpTransport {
                     NetworkDeviceError::Message(format!("SNMP socket failed: {error}"))
                 })?;
             let target = (ip, port);
-            let expected_id = pdu_request_id(packet);
             let mut receive_error = None;
             for attempt in 0..2 {
                 if let Err(error) = socket.send_to(packet, target).await {
@@ -714,9 +734,8 @@ impl Transport for UdpTransport {
                 loop {
                     match timeout_at(deadline, socket.recv_from(&mut buffer)).await {
                         Ok(Ok((length, remote))) if remote.ip() == ip && remote.port() == port => {
-                            let response = buffer[..length].to_vec();
-                            let response_id = pdu_request_id(&response);
-                            if expected_id.is_none_or(|id| response_id == Some(id)) {
+                            let response = Zeroizing::new(buffer[..length].to_vec());
+                            if validator(&response) {
                                 return Ok(response);
                             }
                         }
@@ -799,10 +818,12 @@ impl<'a> Session<'a> {
         match &self.target.credentials {
             Credentials::V2c { community } => {
                 let id = self.next();
-                let packet = encode_v2c(&community.0, id, oids)?;
+                let packet = Zeroizing::new(encode_v2c(&community.0, id, oids)?);
+                let validator: ResponseValidator =
+                    Arc::new(move |response| decode_v2c(response, id).is_ok());
                 let response = self
                     .transport
-                    .send(&self.target.address, self.target.port, &packet)
+                    .send(&self.target.address, self.target.port, &packet, &validator)
                     .await?;
                 decode_v2c(&response, id)
             }
@@ -829,9 +850,11 @@ impl<'a> Session<'a> {
                         &[],
                         &[0; 8],
                     )?;
+                    let validator: ResponseValidator =
+                        Arc::new(move |response| decode_v3_engine(response, id).is_ok());
                     let response = self
                         .transport
-                        .send(&self.target.address, self.target.port, &packet)
+                        .send(&self.target.address, self.target.port, &packet, &validator)
                         .await?;
                     let engine = decode_v3_engine(&response, id)?;
                     self.auth_key = Some(Zeroizing::new(localize_key(
@@ -866,10 +889,31 @@ impl<'a> Session<'a> {
                         oids,
                         &salt,
                     )?;
+                    let credentials = self.target.credentials.clone();
+                    let auth_key = self.auth_key.clone();
+                    let priv_key = self.priv_key.clone();
                     let sent = Instant::now();
+                    let expected_engine = engine.clone();
+                    let validator: ResponseValidator = Arc::new(move |response| {
+                        let Ok(answer) = decode_v3(
+                            response,
+                            Some(&credentials),
+                            auth_key.as_ref().map(|key| key.as_slice()),
+                            priv_key.as_ref().map(|key| key.as_slice()),
+                            id,
+                        ) else {
+                            return false;
+                        };
+                        answer.report.is_some()
+                            || (answer.engine.boots == expected_engine.boots
+                                && answer.engine.time.abs_diff(expected_engine.time)
+                                    <= 150u32.saturating_add(
+                                        u32::try_from(sent.elapsed().as_secs()).unwrap_or(u32::MAX),
+                                    ))
+                    });
                     let response = self
                         .transport
-                        .send(&self.target.address, self.target.port, &packet)
+                        .send(&self.target.address, self.target.port, &packet, &validator)
                         .await?;
                     let answer = decode_v3(
                         &response,
@@ -927,7 +971,7 @@ fn salt() -> Result<[u8; 8]> {
 }
 fn decode_v3_engine(data: &[u8], request_id: i32) -> Result<Engine> {
     let message = decode(data)?;
-    if int(node(node(&message, 1)?, 0)?)? != i64::from(request_id) {
+    if v3_message_id(&message)? != request_id {
         return Err(NetworkDeviceError::Message(
             "SNMP answer to another request".into(),
         ));
@@ -963,6 +1007,11 @@ fn decode_v3(
     if int(node(&message, 0)?)? != 3 {
         return Err(NetworkDeviceError::Message(
             "Unexpected SNMP version".into(),
+        ));
+    }
+    if v3_message_id(&message)? != request_id {
+        return Err(NetworkDeviceError::Message(
+            "SNMP answer to another request".into(),
         ));
     }
     let flags = node(node(&message, 1)?, 2)?
@@ -1015,7 +1064,7 @@ fn decode_v3(
                 "SNMPv3 answer not authenticated".into(),
             ));
         }
-        let mut copy = data.to_vec();
+        let mut copy = Zeroizing::new(data.to_vec());
         let offset = security.value_offset + usm.value_offset + auth_params.value_offset;
         let end = offset
             .checked_add(auth_params.value.len())
@@ -1078,6 +1127,11 @@ fn decode_v3(
     })
 }
 
+fn v3_message_id(message: &Node) -> Result<i32> {
+    i32::try_from(int(node(node(message, 1)?, 0)?)?)
+        .map_err(|_| NetworkDeviceError::Message("Invalid SNMPv3 message ID".into()))
+}
+
 fn under(oid: &str, prefix: &str) -> bool {
     oid == prefix
         || oid
@@ -1090,22 +1144,30 @@ fn contains_word_case_insensitive(text: &str, word: &str) -> bool {
     lower.match_indices(&word).any(|(index, _)| {
         let before = lower[..index].chars().next_back();
         let after = lower[index + word.len()..].chars().next();
-        before.is_none_or(|ch| !ch.is_ascii_alphanumeric())
-            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        before.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+    })
+}
+fn contains_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + word.len()..].chars().next();
+        before.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
     })
 }
 pub fn detect_vendor(sys_object_id: Option<&str>, sys_descr: Option<&str>) -> Vendor {
     let oid = sys_object_id.unwrap_or("");
     let descr = sys_descr.unwrap_or("");
-    if under(oid, "1.3.6.1.4.1.14988")
-        || descr
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RouterOS"))
-            && descr
-                .get(8..)
-                .and_then(|rest| rest.chars().next())
-                .is_some_and(char::is_whitespace)
-    {
+    // Deno: /^RouterOS\b/i (anchored), /Adaptive Security Appliance/i and /IOS[- ]?XE/i
+    // (substrings), the others with word boundaries.
+    let lower = descr.to_ascii_lowercase();
+    let routeros = lower.starts_with("routeros")
+        && !lower
+            .as_bytes()
+            .get("routeros".len())
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    if under(oid, "1.3.6.1.4.1.14988") || routeros {
         Vendor::MikrotikRouteros
     } else if under(oid, "1.3.6.1.4.1.12356") || contains_word_case_insensitive(descr, "FortiGate")
     {
@@ -1116,14 +1178,11 @@ pub fn detect_vendor(sys_object_id: Option<&str>, sys_descr: Option<&str>) -> Ve
         Vendor::PaloaltoPanos
     } else if under(oid, "1.3.6.1.4.1.8741") || contains_word_case_insensitive(descr, "SonicWALL") {
         Vendor::SonicwallSonicos
-    } else if under(oid, "1.3.6.1.4.1.2636") || descr.contains("JUNOS") {
+    } else if under(oid, "1.3.6.1.4.1.2636") || contains_word(descr, "JUNOS") {
         Vendor::JuniperJunos
-    } else if contains_word_case_insensitive(descr, "Adaptive Security Appliance") {
+    } else if lower.contains("adaptive security appliance") {
         Vendor::CiscoAsa
-    } else if contains_word_case_insensitive(descr, "IOS-XE")
-        || contains_word_case_insensitive(descr, "IOS XE")
-        || contains_word_case_insensitive(descr, "IOSXE")
-    {
+    } else if lower.contains("ios-xe") || lower.contains("ios xe") || lower.contains("iosxe") {
         Vendor::CiscoIosxe
     } else {
         Vendor::Other
@@ -1265,6 +1324,7 @@ pub fn parse_model(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Op
                 .get(..8)
                 .filter(|prefix| prefix.eq_ignore_ascii_case("RouterOS"))
                 .and_then(|_| descr.get(8..))
+                .filter(|rest| rest.chars().next().is_some_and(char::is_whitespace))
                 .and_then(|rest| rest.split_whitespace().next())
                 .unwrap_or("")
                 .to_owned(),
@@ -1289,6 +1349,7 @@ pub fn parse_model(vendor: Vendor, descr: Option<&str>, raw: Option<&str>) -> Op
                 .get(.."Juniper Networks, Inc.".len())
                 .filter(|prefix| prefix.eq_ignore_ascii_case("Juniper Networks, Inc."))
                 .and_then(|_| descr.get("Juniper Networks, Inc.".len()..))
+                .filter(|rest| rest.chars().next().is_some_and(char::is_whitespace))
                 .and_then(|value| value.split_whitespace().next())
                 .unwrap_or("")
                 .to_owned(),
@@ -1310,6 +1371,18 @@ fn zeroize_value(value: &mut Value) {
         Value::Array(values) => values.iter_mut().for_each(zeroize_value),
         Value::Object(values) => values.values_mut().for_each(zeroize_value),
         _ => {}
+    }
+}
+
+struct MaterialGuard(Value);
+impl MaterialGuard {
+    fn new(value: Value) -> Self {
+        Self(value)
+    }
+}
+impl Drop for MaterialGuard {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.0);
     }
 }
 fn credentials(value: &mut Value, version: Option<&str>) -> Result<Credentials> {
@@ -1503,14 +1576,17 @@ impl CapabilityHandler for NetworkDeviceHandler {
         let client = self.client.clone();
         let identity = self.identity.clone();
         Box::pin(async move {
-            let mut material = client
-                .network_device_material(&job.job_uuid, &identity)
-                .await
-                .map_err(|error| HandlerError::Coded {
-                    code: NETWORK_DEVICE_FAILURE.into(),
-                    message: cap_failure(&format!("Network device collection failed: {error}")),
-                })?;
+            let mut material = MaterialGuard::new(
+                client
+                    .network_device_material(&job.job_uuid, &identity)
+                    .await
+                    .map_err(|error| HandlerError::Coded {
+                        code: NETWORK_DEVICE_FAILURE.into(),
+                        message: cap_failure(&format!("Network device collection failed: {error}")),
+                    })?,
+            );
             let data = material
+                .0
                 .get_mut("data")
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| HandlerError::Coded {
@@ -1586,14 +1662,6 @@ fn junos_release(value: &str) -> String {
     value[..at].to_string()
 }
 
-/// Request id of a community (v1/v2c) message; `None` for v3 or undecodable packets,
-/// whose identity is checked by the v3 decoder instead.
-fn pdu_request_id(packet: &[u8]) -> Option<i32> {
-    let message = decode(packet).ok()?;
-    let id = message.children.get(2)?.children.first()?;
-    i32::try_from(int(id).ok()?).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1626,6 +1694,40 @@ mod tests {
         assert!(parse_material(&mut value).is_err());
     }
     #[test]
+    fn command_and_capability_names_are_fixed() {
+        assert_eq!(
+            NETWORK_DEVICE_COMMAND,
+            "cyber.security.network-device.collect"
+        );
+        assert_eq!(
+            NETWORK_DEVICE_CAPABILITY,
+            "cyber.security.network-device.v1"
+        );
+    }
+    #[test]
+    fn credential_validation_matches_reference_matrix() {
+        let valid = serde_json::json!({
+            "deviceUUID": "D", "address": "10.0.0.1", "snmpVersion": "v3",
+            "credentials": {"user": "mns", "authProtocol": "sha256",
+            "authPassword": "authpass1", "privProtocol": "aes", "privPassword": "privpass1"}
+        });
+        let mut valid = valid;
+        assert!(parse_material(valid.as_object_mut().unwrap()).is_ok());
+        for (version, credentials) in [
+            ("v1", serde_json::json!({})),
+            ("v2c", serde_json::json!({})),
+            (
+                "v3",
+                serde_json::json!({"user": "u", "authProtocol": "md5"}),
+            ),
+        ] {
+            let mut value = serde_json::json!({
+                "address": "10.0.0.1", "snmpVersion": version, "credentials": credentials
+            });
+            assert!(parse_material(value.as_object_mut().unwrap()).is_err());
+        }
+    }
+    #[test]
     fn vendor_parsers_match_reference_examples() {
         assert_eq!(
             detect_vendor(Some("1.3.6.1.4.1.14988.1"), Some("RouterOS RB4011")),
@@ -1648,6 +1750,26 @@ mod tests {
                 Some("Cisco Adaptive Security Appliance Version 9.16(3)19")
             ),
             Vendor::CiscoAsa
+        );
+        assert_eq!(
+            detect_vendor(
+                Some("1.3.6.1.4.1.9.1.1208"),
+                Some(
+                    "Cisco IOS Software, C2960X Software (C2960X-UNIVERSALK9-M), Version 15.2(7)E4"
+                )
+            ),
+            Vendor::Other
+        );
+        assert_eq!(
+            detect_vendor(
+                Some("1.3.6.1.4.1.25461.2.3.38"),
+                Some("Palo Alto Networks PA-3200 series firewall")
+            ),
+            Vendor::PaloaltoPanos
+        );
+        assert_eq!(
+            detect_vendor(None, Some("Linux switch 5.10")),
+            Vendor::Other
         );
         assert_eq!(
             parse_version(
@@ -1708,6 +1830,7 @@ mod tests {
             _address: &'a str,
             _port: u16,
             packet: &'a [u8],
+            validator: &'a ResponseValidator,
         ) -> TransportFuture<'a> {
             let message = decode(packet).unwrap();
             let pdu = message.children.get(2).unwrap();
@@ -1747,7 +1870,9 @@ mod tests {
                     ]),
                 ),
             ]);
-            Box::pin(async move { Ok(response) })
+            assert!(!validator(&[0xff]));
+            assert!(validator(&response));
+            Box::pin(async move { Ok(Zeroizing::new(response)) })
         }
     }
     #[tokio::test]
@@ -1813,7 +1938,10 @@ mod tests {
         let iv = unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
         let plain = b"scoped PDU of 37 bytes for the test!!";
         let cipher = aes_cfb(&key, &iv, plain, false).unwrap();
-        assert_eq!(aes_cfb(&key, &iv, &cipher, true).unwrap(), plain);
+        assert_eq!(
+            aes_cfb(&key, &iv, &cipher, true).unwrap().as_slice(),
+            plain.as_slice()
+        );
         assert_eq!(
             hex(&aes_cfb(
                 &unhex("2b7e151628aed2a6abf7158809cf4f3c"),
@@ -1838,6 +1966,7 @@ mod tests {
             "ff02::1",
             "::ffff:127.0.0.1",
             "300.1.1.1",
+            "router.local",
         ] {
             assert!(!allowed_address(address), "{address}");
         }
