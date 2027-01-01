@@ -4,10 +4,11 @@
   "required": ["product", "targetRef", "targetVersion", "targetBuildRef", "installedRuntime", "scheduled", "diskCheck", "housekeeping", "stdout", "stderr"],
   "properties": {
     "product": {"type": "string"}, "targetRef": {"type": "string"}, "targetVersion": {"type": ["string", "null"]}, "targetBuildRef": {"type": ["string", "null"]},
-    "installedRuntime": {"type": ["object", "null"]}, "scheduled": {"type": "boolean"},
-    "diskCheck": {"type": ["object", "null"], "required": ["ok", "path", "requiredBytes", "freeBytesBefore", "freeBytesAfter", "housekeeping"], "properties": {"ok": {"type": "boolean"}, "path": {"type": "string"}, "requiredBytes": {"type": "integer", "minimum": 0}, "freeBytesBefore": {"type": ["integer", "null"], "minimum": 0}, "freeBytesAfter": {"type": ["integer", "null"], "minimum": 0}, "housekeeping": {"type": ["object", "null"]}}, "additionalProperties": false},
-    "housekeeping": {"type": ["object", "null"], "required": ["product", "ok", "code", "freedBytes", "results", "message"], "properties": {"product": {"type": "string"}, "ok": {"type": "boolean"}, "code": {"type": "integer"}, "freedBytes": {"type": "integer", "minimum": 0}, "results": {"type": "array"}, "message": {"type": ["string", "null"]}}, "additionalProperties": false},
+    "installedRuntime": {"type": ["object", "null"], "required": ["product", "version", "buildRef", "buildDate", "updateChannel"], "properties": {"product": {"type": "string"}, "version": {"type": "string"}, "buildRef": {"type": ["string", "null"]}, "buildDate": {"type": ["string", "null"]}, "updateChannel": {"type": ["string", "null"]}}, "additionalProperties": false}, "scheduled": {"type": "boolean"},
+    "diskCheck": {"type": ["object", "null"], "required": ["ok", "path", "requiredBytes", "freeBytesBefore", "freeBytesAfter", "housekeeping"], "properties": {"ok": {"type": "boolean"}, "path": {"type": "string"}, "requiredBytes": {"type": "integer", "minimum": 0}, "freeBytesBefore": {"type": ["integer", "null"], "minimum": 0}, "freeBytesAfter": {"type": ["integer", "null"], "minimum": 0}, "housekeeping": {"$ref": "#/$defs/housekeeping"}}, "additionalProperties": false},
+    "housekeeping": {"$ref": "#/$defs/housekeeping"},
     "stdout": {"type": "string"}, "stderr": {"type": "string"}
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {"housekeeping": {"type": ["object", "null"], "required": ["product", "ok", "code", "freedBytes", "results", "message"], "properties": {"product": {"type": "string"}, "ok": {"type": "boolean"}, "code": {"type": "integer"}, "freedBytes": {"type": "integer", "minimum": 0}, "results": {"type": "array", "items": {"type": "object", "additionalProperties": true}}, "message": {"type": ["string", "null"]}}, "additionalProperties": false}}
 }

@@ -37,6 +37,15 @@ mod tests {
             .expect("fixture validity prefix")
             .strip_suffix(".json")
             .expect("fixture JSON extension");
+        let name = if name.starts_with("runtime.update-")
+            && !matches!(
+                name,
+                "runtime.update-payload" | "runtime.update-result" | "runtime.update-failure"
+            ) {
+            "runtime.update-payload"
+        } else {
+            name
+        };
         let area = fixture
             .parent()
             .expect("fixture parent")

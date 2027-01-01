@@ -158,6 +158,8 @@ impl Webapp {
 pub struct ProductUpdate {
     pub product: RuntimeProduct,
     pub target_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_uuid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,6 +171,11 @@ pub struct ProductUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "targetArtifactUrl")]
     pub artifact_url: Option<String>,
+    #[serde(
+        rename = "targetArtifactSizeBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub artifact_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<Webapp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -414,7 +421,25 @@ pub fn insufficient_disk_message(label: &str, check: &DiskCheck) -> String {
         .free_bytes_after
         .map_or_else(|| "unknown".into(), format_bytes);
     let required = format_bytes(check.required_bytes);
-    format!("{label} update refused: {free} free on {}, {required} required. The running version was not changed.", check.path)
+    let housekeeping = check.housekeeping.as_ref().map_or_else(
+        || "This release ships no housekeeping script.".to_owned(),
+        |report| {
+            let outcome = if report.ok {
+                ".".to_owned()
+            } else {
+                format!(
+                    " (failed: {}).",
+                    report.message.as_deref().unwrap_or("unknown error")
+                )
+            };
+            format!(
+                "Housekeeping ran first and freed {}{}",
+                format_bytes(report.freed_bytes),
+                outcome
+            )
+        },
+    );
+    format!("{label} update refused: {free} free on {}, {required} required. The running version was not changed.\n{housekeeping}\nGuidance: free space on the host (or grow the disk), then retry the same version.", check.path)
 }
 fn format_bytes(value: u64) -> String {
     let units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -673,6 +698,44 @@ mod tests {
         let values = parse_housekeeping_output("log\n{\"freedBytes\":10}\n[1]\n");
         assert_eq!(values.len(), 1);
         assert_eq!(freed_bytes_of(&values), 10);
+        assert_eq!(required_free_bytes(None), MIN_FREE_BYTES);
+        assert_eq!(required_free_bytes(Some(0)), MIN_FREE_BYTES);
+        assert_eq!(
+            required_free_bytes(Some(400 * 1024 * 1024)),
+            1200 * 1024 * 1024
+        );
+        assert_eq!(parse_df_available(""), None);
+        assert_eq!(
+            parse_df_available("Filesystem\n/dev/root 1 2 nope 3% /"),
+            None
+        );
+        let bounded =
+            parse_housekeeping_output(&format!("{{\"freedBytes\":1}}\n{}", "x".repeat(2_001)));
+        assert_eq!(bounded.len(), 1);
+    }
+
+    #[test]
+    fn insufficient_disk_refusal_preserves_running_version_message() {
+        let check = DiskCheck {
+            ok: false,
+            path: "/opt/mnscloud/mnscloud-api".into(),
+            required_bytes: MIN_FREE_BYTES,
+            free_bytes_before: Some(10),
+            free_bytes_after: Some(20),
+            housekeeping: Some(HousekeepingReport {
+                product: "mnscloud-api".into(),
+                ok: true,
+                code: 0,
+                freed_bytes: 10,
+                results: vec![serde_json::json!({"freedBytes": 10})],
+                message: None,
+            }),
+        };
+        let message = insufficient_disk_message("API", &check);
+        assert!(!message.contains("INSUFFICIENT_DISK"));
+        assert!(message.contains("The running version was not changed."));
+        assert!(message.contains("Housekeeping ran first and freed 10 B."));
+        assert!(message.contains("Guidance: free space on the host"));
     }
     #[test]
     fn webapp_vectors_match_deno() {

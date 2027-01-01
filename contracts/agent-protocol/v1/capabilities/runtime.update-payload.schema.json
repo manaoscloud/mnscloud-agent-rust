@@ -7,8 +7,12 @@
     "targetRef": {"type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$"},
     "targetVersion": {"type": ["string", "null"]}, "targetArtifactUrl": {"type": ["string", "null"], "format": "uri"},
     "targetArtifactSha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
-    "targetArtifactName": {"type": ["string", "null"]}, "app": {"enum": ["phoneweb", "pulse", "pos", "infragis-mobile", "conversations-app", "customer-portal", "website", null]},
+    "targetArtifactName": {"type": ["string", "null"]}, "targetArtifactSizeBytes": {"type": ["integer", "string", "null"], "minimum": 0}, "app": {"enum": ["phoneweb", "pulse", "pos", "infragis-mobile", "conversations-app", "customer-portal", "website", null]},
     "appRef": {"type": ["string", "null"]}, "appArtifactSha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"}
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {"if": {"properties": {"product": {"const": "mnscloud-app"}}}, "then": {"required": ["targetArtifactUrl", "targetArtifactSha256"]}},
+    {"if": {"required": ["appArtifactSha256"]}, "then": {"required": ["app", "appRef"]}}
+  ]
 }
