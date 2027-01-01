@@ -6,6 +6,9 @@ mod tests {
         CompleteRequest, FailRequest, HeartbeatRequest, JobLeaseResponse, ProgressRequest,
         ProtocolEnvelope,
     };
+    use agent_rust_handlers_runtime::{
+        OpenVaultStatus, ProductUpdate, RuntimeProduct, RuntimeUpdateResult,
+    };
     use jsonschema::validator_for;
     use serde_json::Value;
     use std::{
@@ -116,6 +119,47 @@ mod tests {
             let round_tripped = serde_json::to_value(typed).unwrap();
             assert_eq!(round_tripped, original, "{}", fixture.display());
         }
+    }
+
+    #[test]
+    fn runtime_models_match_contract_fixtures() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agent-protocol/v1/fixtures/capabilities");
+        let runtime: RuntimeUpdateResult = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-runtime.update-result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runtime.product, RuntimeProduct::Api);
+        assert_eq!(
+            serde_json::to_value(runtime).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-runtime.update-result.json")).unwrap(),
+            )
+            .unwrap()
+        );
+        let status: OpenVaultStatus = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-openvault-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-openvault-status.json")).unwrap(),
+            )
+            .unwrap()
+        );
+        let payload: ProductUpdate = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-runtime.update-payload.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload.product, RuntimeProduct::Api);
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-runtime.update-payload.json")).unwrap(),
+            )
+            .unwrap()
+        );
     }
 
     #[test]

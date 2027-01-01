@@ -783,26 +783,22 @@ impl CapabilityHandler for LogsConfigRefreshHandler {
     }
     fn execute(&self, _job: HandlerJob, _progress: Arc<dyn ProgressReporter>) -> HandlerFuture {
         Box::pin(async move {
-            let unit = "mnscloud-logs-config.service";
-            let installed = [
-                format!("/etc/systemd/system/{unit}"),
-                format!("/lib/systemd/system/{unit}"),
-                format!("/usr/lib/systemd/system/{unit}"),
-            ]
-            .iter()
-            .any(|path| Path::new(path).is_file());
-            if !installed {
-                return Ok(serde_json::json!({"started": false}));
-            }
-            let started = Command::new("systemctl")
-                .args(["start", "--no-block", unit])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+            let helper = agent_rust_core::helper_client::HelperClient::new(
+                agent_rust_helper::DEFAULT_SOCKET,
+                Duration::from_secs(120),
+            );
+            let response = helper
+                .call(agent_rust_helper::Operation::LogsRefresh)
                 .await
-                .map(|status| status.success())
-                .unwrap_or(false);
-            Ok(serde_json::json!({"started": started}))
+                .map_err(|error| HandlerError::Message(error.to_string()))?;
+            match response.result {
+                Some(agent_rust_helper::ResultValue::LogsRefresh(started)) => {
+                    Ok(serde_json::json!({"started": started}))
+                }
+                _ => Err(HandlerError::Message(
+                    "helper returned an unexpected logs refresh result".into(),
+                )),
+            }
         })
     }
 }

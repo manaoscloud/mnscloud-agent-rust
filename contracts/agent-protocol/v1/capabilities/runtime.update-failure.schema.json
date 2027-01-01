@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["jobType", "errorCode", "message"],
+  "properties": {"jobType": {"const": "runtime.update"}, "errorCode": {"enum": ["RUNTIME_UPDATE_FAILED", "INSUFFICIENT_DISK"]}, "message": {"type": "string"}},
+  "additionalProperties": false
+}

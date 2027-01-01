@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["product", "targetRef"],
+  "properties": {
+    "product": {"enum": ["mnscloud-agent", "mnscloud-api", "mnscloud-app", "mnscloud-nginx", "mnscloud-rabbitmq", "mnscloud-workers", "mnscloud-authentication", "mnscloud-logs", "mnscloud-dns", "mnscloud-access-gateway", "mnscloud-isp-edge", "mnscloud-webapps", "mnscloud-openvault", "mnscloud-phoneweb", "mnscloud-pulse", "mnscloud-pos", "mnscloud-infragis-mobile", "mnscloud-conversations-app", "mnscloud-customer-portal", "mnscloud-website"]},
+    "targetRef": {"type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$"},
+    "targetVersion": {"type": ["string", "null"]}, "targetArtifactUrl": {"type": ["string", "null"], "format": "uri"},
+    "targetArtifactSha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"},
+    "targetArtifactName": {"type": ["string", "null"]}, "app": {"enum": ["phoneweb", "pulse", "pos", "infragis-mobile", "conversations-app", "customer-portal", "website", null]},
+    "appRef": {"type": ["string", "null"]}, "appArtifactSha256": {"type": ["string", "null"], "pattern": "^[0-9a-fA-F]{64}$"}
+  },
+  "additionalProperties": false
+}

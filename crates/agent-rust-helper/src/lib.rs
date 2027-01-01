@@ -1,5 +1,9 @@
 //! Typed privileged root helper for the unprivileged agent.
 
+use agent_rust_handlers_runtime::{
+    alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
+    ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
+};
 use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
 use nix::{
@@ -57,6 +61,9 @@ pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
     "crowdsec-firewall-bouncer.service",
 ];
 pub const DNS_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-dns/scripts/update-dns.sh";
+pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
+const GIT_PATH: &str = "/usr/bin/git";
+const RUNTIME_PACKAGE_DIR: &str = "/var/lib/mnscloud/agent/runtime-packages";
 
 const AGENT_STATUS_UNITS: &[&str] = &[
     "mnscloud-agent-rust.service",
@@ -119,6 +126,18 @@ pub enum Operation {
     DnsProductUpdate {
         target_ref: String,
     },
+    ProductUpdate {
+        product: RuntimeProduct,
+        target_ref: String,
+        target_version: Option<String>,
+        artifact_sha256: Option<String>,
+        artifact_name: Option<String>,
+        artifact_url: Option<String>,
+        app: Option<agent_rust_handlers_runtime::Webapp>,
+        app_ref: Option<String>,
+        app_artifact_sha256: Option<String>,
+    },
+    LogsRefresh,
     CyberSecurity {
         action: CyberSecurityAction,
         backend: String,
@@ -364,6 +383,7 @@ pub enum ResultValue {
     Packages(PackageResult),
     Filesystem(FilesystemResult),
     ProductUpdate(CommandStep),
+    LogsRefresh(bool),
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
     CyberSecurityAntivirus(CommandStep),
@@ -529,6 +549,7 @@ fn bounded_response(response: &Response) -> Response {
                 truncate_json_string(&mut step.stdout);
                 truncate_json_string(&mut step.stderr);
             }
+            ResultValue::LogsRefresh(_) => {}
             ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
                 truncate_json_string(&mut step.stdout);
@@ -820,6 +841,7 @@ async fn execute(
             ..
         } => Some(service_lock.clone()),
         Operation::DnsProductUpdate { .. } => Some(service_lock.clone()),
+        Operation::ProductUpdate { .. } | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
         | Operation::CyberSecurityRepoKeyInstallPinned { .. }
@@ -951,6 +973,38 @@ async fn execute(
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::ProductUpdate {
+                product,
+                target_ref,
+                target_version,
+                artifact_sha256,
+                artifact_name,
+                artifact_url,
+                app,
+                app_ref,
+                app_artifact_sha256,
+            } => match product_update(
+                &config,
+                RuntimeProductUpdate {
+                    product,
+                    target_ref,
+                    target_version,
+                    artifact_sha256,
+                    artifact_name,
+                    artifact_url,
+                    app,
+                    app_ref,
+                    app_artifact_sha256,
+                },
+                operation_deadline,
+            ) {
+                Ok(v) => Response::ok(ResultValue::ProductUpdate(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::LogsRefresh => match logs_refresh(&config, operation_deadline) {
+                Ok(v) => Response::ok(ResultValue::LogsRefresh(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
             Operation::CyberSecurity {
                 action,
                 backend,
@@ -1144,7 +1198,10 @@ async fn execute(
 }
 
 fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
-    if matches!(operation, Operation::DnsProductUpdate { .. }) {
+    if matches!(
+        operation,
+        Operation::DnsProductUpdate { .. } | Operation::ProductUpdate { .. }
+    ) {
         DNS_UPDATE_TIMEOUT.max(default)
     } else if let Operation::CyberSecurity {
         timeout_seconds, ..
@@ -2244,6 +2301,409 @@ fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String
         .success()
         .then_some(())
         .ok_or_else(|| format!("systemctl exited {}", output.status))
+}
+
+type ProductArgsResult = Result<Vec<String>, (ErrorCode, String)>;
+
+fn product_update_args(request: &RuntimeProductUpdate) -> ProductArgsResult {
+    validate_artifact_url(request.artifact_url.as_deref())
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let product = request.product;
+    let mut args = Vec::new();
+    if product == RuntimeProduct::Webapps || alias_webapp(product).is_some() {
+        args.extend(["--env".into(), "/etc/mnscloud/webapps/webapps.env".into()]);
+        if let Some(app) = request.app.or_else(|| alias_webapp(product)) {
+            args.extend(["--app".into(), app.as_str().into()]);
+        }
+        if let Some(reference) = request.app_ref.as_deref() {
+            args.extend(["--app-ref".into(), reference.into()]);
+        }
+        if let Some(digest) = request.app_artifact_sha256.as_deref() {
+            args.extend(["--app-sha256".into(), digest.to_ascii_lowercase()]);
+        }
+        return Ok(args);
+    }
+    match product {
+        RuntimeProduct::Agent => args.extend(["--ref".into(), request.target_ref.clone()]),
+        RuntimeProduct::Api => args.extend([
+            "--ref".into(),
+            request.target_ref.clone(),
+            "--env".into(),
+            "/etc/mnscloud/api.env".into(),
+        ]),
+        RuntimeProduct::App => {
+            let url = request.artifact_url.as_deref().ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "App artifact URL is required".into(),
+                )
+            })?;
+            let digest = request.artifact_sha256.as_deref().ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "App artifact SHA-256 is required".into(),
+                )
+            })?;
+            args.extend([
+                "--ref".into(),
+                request.target_ref.clone(),
+                "--artifact-url".into(),
+                url.into(),
+                "--artifact-sha256".into(),
+                digest.to_ascii_lowercase(),
+            ]);
+            if let Some(name) = request.artifact_name.as_deref() {
+                if name.is_empty()
+                    || Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name)
+                {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        "Invalid runtime artifact name".into(),
+                    ));
+                }
+                args.extend(["--artifact-name".into(), name.into()]);
+            }
+        }
+        RuntimeProduct::Openvault => args.extend([
+            "--ref".into(),
+            request.target_ref.clone(),
+            "--env".into(),
+            "/etc/mnscloud/openvault.env".into(),
+        ]),
+        RuntimeProduct::Nginx => args.extend(["--env".into(), "/etc/mnscloud/nginx.env".into()]),
+        RuntimeProduct::Rabbitmq => {
+            args.extend(["--env".into(), "/etc/mnscloud/rabbitmq.env".into()])
+        }
+        RuntimeProduct::Workers => {
+            args.extend(["--env".into(), "/etc/mnscloud/workers.env".into()])
+        }
+        RuntimeProduct::Authentication => {
+            args.extend(["--env".into(), "/etc/mnscloud/authentication.env".into()])
+        }
+        RuntimeProduct::Logs => args.extend(["--env".into(), "/etc/mnscloud/logs.env".into()]),
+        RuntimeProduct::Dns => args.extend(["--env".into(), "/etc/mnscloud/dns.env".into()]),
+        RuntimeProduct::AccessGateway => {
+            args.extend(["--env".into(), "/etc/mnscloud/access-gateway.env".into()])
+        }
+        RuntimeProduct::IspEdge => {
+            args.extend(["--env".into(), "/etc/mnscloud/isp-edge.env".into()])
+        }
+        RuntimeProduct::Phoneweb
+        | RuntimeProduct::Pulse
+        | RuntimeProduct::Pos
+        | RuntimeProduct::InfragisMobile
+        | RuntimeProduct::ConversationsApp
+        | RuntimeProduct::CustomerPortal
+        | RuntimeProduct::Website
+        | RuntimeProduct::Webapps => unreachable!("webapps and aliases handled above"),
+    }
+    Ok(args)
+}
+
+fn product_update(
+    config: &HelperConfig,
+    request: RuntimeProductUpdate,
+    deadline: Instant,
+) -> Result<CommandStep, (ErrorCode, String)> {
+    validate_target_ref(&request.target_ref)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    if request
+        .target_version
+        .as_deref()
+        .is_some_and(|version| request.target_ref != format!("v{version}"))
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Runtime update target version/ref mismatch.".into(),
+        ));
+    }
+    validate_webapp(
+        request.app,
+        request.app_ref.as_deref(),
+        request.app_artifact_sha256.as_deref(),
+    )
+    .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let product = request.product;
+    if let Some(alias) = alias_webapp(product) {
+        if request.app.is_some_and(|app| app != alias) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Webapp alias does not match app".into(),
+            ));
+        }
+    }
+    if let Some(digest) = request.artifact_sha256.as_deref() {
+        if digest.len() != 64 || !digest.chars().all(|value| value.is_ascii_hexdigit()) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Invalid runtime artifact SHA-256".into(),
+            ));
+        }
+    }
+    if let Some(name) = request.artifact_name.as_deref() {
+        if name.is_empty()
+            || Path::new(name).file_name().and_then(|value| value.to_str()) != Some(name)
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Invalid runtime artifact name".into(),
+            ));
+        }
+    }
+    let spec = if let Some(spec) = product_spec(product) {
+        spec
+    } else if let Some(spec) = product_spec(RuntimeProduct::Webapps) {
+        if alias_webapp(product).is_some() {
+            spec
+        } else {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("Unsupported runtime update product: {product}."),
+            ));
+        }
+    } else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Webapps runtime specification is unavailable".into(),
+        ));
+    };
+    let args = product_update_args(&request)?;
+    if product != RuntimeProduct::Agent {
+        checkout_runtime(config, spec, &request.target_ref, deadline)?;
+    }
+    let (checkout, script) = open_verified_product_script(spec)?;
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
+    if (product == RuntimeProduct::Webapps || alias_webapp(product).is_some())
+        && request.app_artifact_sha256.is_some()
+        && !fs::read_to_string(&proc_path)
+            .map(|source| source.contains("--app-sha256"))
+            .unwrap_or(false)
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "webapps runtime does not support catalog SHA-256 pins; update mnscloud-webapps first"
+                .into(),
+        ));
+    }
+    let output = run_bounded_until_in_dir(
+        config,
+        &proc_path,
+        &args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    drop(script);
+    drop(checkout);
+    Ok(CommandStep {
+        label: format!("{product} update"),
+        code: output.status.code().unwrap_or(-1),
+        stdout: truncate_output(&output.stdout),
+        stderr: truncate_output(&output.stderr),
+    })
+}
+
+fn logs_refresh(config: &HelperConfig, deadline: Instant) -> Result<bool, (ErrorCode, String)> {
+    const UNIT: &str = "mnscloud-logs-config.service";
+    let paths = [
+        format!("/etc/systemd/system/{UNIT}"),
+        format!("/lib/systemd/system/{UNIT}"),
+        format!("/usr/lib/systemd/system/{UNIT}"),
+    ];
+    if !paths.iter().any(|path| Path::new(path).is_file()) {
+        return Ok(false);
+    }
+    let output = run_bounded_until(
+        config,
+        Path::new(SYSTEMCTL_PATH),
+        &["start", "--no-block", UNIT],
+        deadline,
+        false,
+    )?;
+    Ok(output.status.success())
+}
+
+fn checkout_runtime(
+    config: &HelperConfig,
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+    target_ref: &str,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
+    let dirty = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &["status", "--porcelain", "--untracked-files=all"],
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !dirty.stdout.is_empty() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "runtime checkout is dirty".into(),
+        ));
+    }
+    let version = target_ref.strip_prefix('v').unwrap_or(target_ref);
+    let bundle = PathBuf::from(RUNTIME_PACKAGE_DIR)
+        .join(format!("{}-{version}.bundle", spec.product.as_str()));
+    let fetch_args = if matches!(spec.product, RuntimeProduct::Dns | RuntimeProduct::IspEdge)
+        && bundle.is_file()
+    {
+        vec![
+            "fetch".into(),
+            bundle.to_string_lossy().into_owned(),
+            "+refs/tags/*:refs/tags/*".into(),
+        ]
+    } else if spec.product == RuntimeProduct::App {
+        vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "origin".into(),
+            format!("+refs/tags/{target_ref}:refs/tags/{target_ref}"),
+        ]
+    } else {
+        vec![
+            "fetch".into(),
+            "--tags".into(),
+            "--prune".into(),
+            "origin".into(),
+        ]
+    };
+    let fetch_args_ref: Vec<&str> = fetch_args.iter().map(String::as_str).collect();
+    let fetch = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &fetch_args_ref,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !fetch.status.success() {
+        return Err((ErrorCode::OperationFailed, "git fetch failed".into()));
+    }
+    let checkout_args = ["checkout", target_ref];
+    let checked = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &checkout_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !checked.status.success() {
+        return Err((ErrorCode::OperationFailed, "git checkout failed".into()));
+    }
+    let resolved = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &["rev-parse", "HEAD"],
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    let tag = format!("refs/tags/{target_ref}^{{commit}}");
+    let expected = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &["rev-parse", "--verify", &tag],
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !resolved.status.success()
+        || !expected.status.success()
+        || String::from_utf8_lossy(&resolved.stdout).trim()
+            != String::from_utf8_lossy(&expected.stdout).trim()
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "checked out runtime tag did not resolve to HEAD".into(),
+        ));
+    }
+    drop(checkout);
+    Ok(())
+}
+
+fn open_verified_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    validate_root_directory(&parent)?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child = openat(
+            &parent,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        validate_root_directory(&child)?;
+        parent = child;
+    }
+    Ok(parent)
+}
+
+fn open_verified_product_script(
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+) -> Result<(OwnedFd, OwnedFd), (ErrorCode, String)> {
+    let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
+    let relative = Path::new(spec.update_script)
+        .strip_prefix(spec.checkout_path)
+        .map_err(|_| {
+            (
+                ErrorCode::NotFound,
+                "update script is outside its checkout".into(),
+            )
+        })?;
+    let mut parent = open_verified_directory(Path::new(spec.checkout_path))?;
+    let components: Vec<_> = relative.components().collect();
+    let file_name = components
+        .last()
+        .ok_or_else(|| (ErrorCode::NotFound, "update script is unavailable".into()))?;
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child = openat(
+            &parent,
+            *name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        validate_root_directory(&child)?;
+        parent = child;
+    }
+    let Component::Normal(name) = file_name else {
+        return Err((ErrorCode::NotFound, "invalid update script path".into()));
+    };
+    let script = openat(
+        &parent,
+        *name,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let stat = fstat(&script).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+        || stat.st_mode & 0o111 == 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "update script has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok((checkout, script))
 }
 
 fn dns_product_update(
@@ -4699,11 +5159,22 @@ fn run_package_bounded(
 const ETXTBSY: i32 = 26;
 
 fn run_bounded_until(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir(config, program, args, deadline, package_environment, None)
+}
+
+fn run_bounded_until_in_dir(
     _config: &HelperConfig,
     program: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
     deadline: Instant,
     package_environment: bool,
+    current_dir: Option<&str>,
 ) -> Result<std::process::Output, (ErrorCode, String)> {
     let mut command = Command::new(program);
     command
@@ -4713,6 +5184,7 @@ fn run_bounded_until(
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
+        .current_dir(current_dir.unwrap_or("/"))
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("NEEDRESTART_MODE", "a")
@@ -5766,5 +6238,91 @@ mod framing_tests {
         assert!(!valid_crowdsec_network("198.51.100.0/40", true));
         assert!(valid_crowdsec_duration("4h"));
         assert!(!valid_crowdsec_duration("0h"));
+    }
+
+    fn runtime_request(product: RuntimeProduct) -> RuntimeProductUpdate {
+        RuntimeProductUpdate {
+            product,
+            target_ref: "v1.2.3".into(),
+            target_version: Some("1.2.3".into()),
+            artifact_sha256: None,
+            artifact_name: None,
+            artifact_url: None,
+            app: None,
+            app_ref: None,
+            app_artifact_sha256: None,
+        }
+    }
+
+    #[test]
+    fn runtime_argv_matches_deno_per_product() {
+        assert_eq!(
+            product_update_args(&runtime_request(RuntimeProduct::Api)).unwrap(),
+            vec![
+                String::from("--ref"),
+                String::from("v1.2.3"),
+                String::from("--env"),
+                String::from("/etc/mnscloud/api.env")
+            ]
+        );
+        let mut app = runtime_request(RuntimeProduct::App);
+        app.artifact_url = Some(String::from("https://updates.example.invalid/app.tgz"));
+        app.artifact_sha256 = Some("A".repeat(64));
+        app.artifact_name = Some(String::from("app.tgz"));
+        let app_digest = "a".repeat(64);
+        assert_eq!(
+            product_update_args(&app).unwrap(),
+            vec![
+                String::from("--ref"),
+                String::from("v1.2.3"),
+                String::from("--artifact-url"),
+                String::from("https://updates.example.invalid/app.tgz"),
+                String::from("--artifact-sha256"),
+                app_digest,
+                String::from("--artifact-name"),
+                String::from("app.tgz")
+            ]
+        );
+        let mut webapps = runtime_request(RuntimeProduct::Webapps);
+        webapps.app = Some(agent_rust_handlers_runtime::Webapp::Pulse);
+        webapps.app_ref = Some(String::from("v2.0.0"));
+        webapps.app_artifact_sha256 = Some("B".repeat(64));
+        let webapp_digest = "b".repeat(64);
+        assert_eq!(
+            product_update_args(&webapps).unwrap(),
+            vec![
+                String::from("--env"),
+                String::from("/etc/mnscloud/webapps/webapps.env"),
+                String::from("--app"),
+                String::from("pulse"),
+                String::from("--app-ref"),
+                String::from("v2.0.0"),
+                String::from("--app-sha256"),
+                webapp_digest
+            ]
+        );
+    }
+
+    #[test]
+    fn verified_runtime_paths_reject_symlink_writable_and_wrong_owner() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("verified-runtime-")
+            .tempdir_in(root)
+            .unwrap();
+        let nested = dir.path().join("checkout");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::set_permissions(&nested, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        assert!(open_verified_directory(&nested).is_err());
+        let safe = dir.path().join("safe");
+        std::fs::create_dir(&safe).unwrap();
+        std::os::unix::fs::symlink(&nested, dir.path().join("linked")).unwrap();
+        assert!(open_verified_directory(&dir.path().join("linked")).is_err());
+        std::fs::set_permissions(&safe, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        nix::unistd::chown(&safe, Some(Uid::from_raw(1)), None).unwrap();
+        assert!(open_verified_directory(&safe).is_err());
     }
 }

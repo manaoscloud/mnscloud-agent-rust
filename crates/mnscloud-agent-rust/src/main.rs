@@ -14,6 +14,7 @@ use agent_rust_handlers_base::{
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
 use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
+use agent_rust_handlers_runtime::collect_openvault_status;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -644,7 +645,18 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         let security_inventory = (!config.shadow_mode)
             .then(|| serde_json::to_value(inventory::heartbeat_field(&inventory_cache)).ok())
             .flatten();
-        let request = heartbeat_request(&registry, security_inventory);
+        let openvault_status = if registry
+            .capabilities()
+            .iter()
+            .any(|capability| capability == "mnscloud.openvault.update")
+        {
+            collect_openvault_status("/etc/mnscloud/openvault.env")
+                .await
+                .and_then(|value| serde_json::to_value(value).ok())
+        } else {
+            None
+        };
+        let request = heartbeat_request(&registry, security_inventory, openvault_status);
         let heartbeat_response = match client.heartbeat(&request, &identity).await {
             Ok(response) => response,
             Err(e) => {
@@ -1367,6 +1379,7 @@ async fn run_job(
 fn heartbeat_request(
     registry: &HandlerRegistry,
     security_inventory: Option<Value>,
+    openvault_status: Option<Value>,
 ) -> HeartbeatRequest {
     let host = agent_rust_host::collect();
     let snapshot = serde_json::to_value(&host.host_snapshot).ok();
@@ -1415,6 +1428,7 @@ fn heartbeat_request(
         host_metrics: serde_json::to_value(host).ok(),
         host_snapshot: snapshot,
         security_inventory,
+        openvault_status,
         ..Default::default()
     }
 }
@@ -1615,6 +1629,14 @@ mod tests {
         );
         assert!(validate_runtime_update("mnscloud-agent-rust", "../v1.2.3", None).is_err());
         assert!(validate_runtime_update("mnscloud-agent-rust", "v1.2.3", Some("1.2.4")).is_err());
+    }
+
+    #[test]
+    fn r5_1_runtime_capabilities_are_not_advertised() {
+        let registry = HandlerRegistry::new();
+        assert!(!registry.capabilities().iter().any(|capability| capability
+            .starts_with("mnscloud.")
+            && capability.ends_with(".update")));
     }
 
     #[test]

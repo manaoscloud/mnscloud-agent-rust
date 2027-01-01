@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["product", "targetRef", "targetVersion", "targetBuildRef", "installedRuntime", "scheduled", "diskCheck", "housekeeping", "stdout", "stderr"],
+  "properties": {
+    "product": {"type": "string"}, "targetRef": {"type": "string"}, "targetVersion": {"type": ["string", "null"]}, "targetBuildRef": {"type": ["string", "null"]},
+    "installedRuntime": {"type": ["object", "null"]}, "scheduled": {"type": "boolean"},
+    "diskCheck": {"type": ["object", "null"], "required": ["ok", "path", "requiredBytes", "freeBytesBefore", "freeBytesAfter", "housekeeping"], "properties": {"ok": {"type": "boolean"}, "path": {"type": "string"}, "requiredBytes": {"type": "integer", "minimum": 0}, "freeBytesBefore": {"type": ["integer", "null"], "minimum": 0}, "freeBytesAfter": {"type": ["integer", "null"], "minimum": 0}, "housekeeping": {"type": ["object", "null"]}}, "additionalProperties": false},
+    "housekeeping": {"type": ["object", "null"], "required": ["product", "ok", "code", "freedBytes", "results", "message"], "properties": {"product": {"type": "string"}, "ok": {"type": "boolean"}, "code": {"type": "integer"}, "freedBytes": {"type": "integer", "minimum": 0}, "results": {"type": "array"}, "message": {"type": ["string", "null"]}}, "additionalProperties": false},
+    "stdout": {"type": "string"}, "stderr": {"type": "string"}
+  },
+  "additionalProperties": false
+}
