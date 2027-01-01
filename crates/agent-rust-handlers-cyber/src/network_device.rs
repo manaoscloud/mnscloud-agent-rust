@@ -819,8 +819,12 @@ impl<'a> Session<'a> {
             Credentials::V2c { community } => {
                 let id = self.next();
                 let packet = Zeroizing::new(encode_v2c(&community.0, id, oids)?);
-                let validator: ResponseValidator =
-                    Arc::new(move |response| decode_v2c(response, id).is_ok());
+                // Accept only answers carrying the community we sent, for our request id.
+                let expected = Zeroizing::new(community.0.as_bytes().to_vec());
+                let validator: ResponseValidator = Arc::new(move |response| {
+                    decode_v2c(response, id).is_ok()
+                        && v2c_community_matches(response, expected.as_slice())
+                });
                 let response = self
                     .transport
                     .send(&self.target.address, self.target.port, &packet, &validator)
@@ -971,6 +975,11 @@ fn salt() -> Result<[u8; 8]> {
 }
 fn decode_v3_engine(data: &[u8], request_id: i32) -> Result<Engine> {
     let message = decode(data)?;
+    if int(node(&message, 0)?)? != 3 {
+        return Err(NetworkDeviceError::Message(
+            "Unexpected SNMP version".into(),
+        ));
+    }
     if v3_message_id(&message)? != request_id {
         return Err(NetworkDeviceError::Message(
             "SNMP answer to another request".into(),
@@ -1662,6 +1671,24 @@ fn junos_release(value: &str) -> String {
     value[..at].to_string()
 }
 
+/// Whether a v1/v2c message carries exactly `community` (constant-time compare).
+fn v2c_community_matches(response: &[u8], community: &[u8]) -> bool {
+    decode(response)
+        .ok()
+        .and_then(|message| {
+            message.children.get(1).map(|node| {
+                node.value.len() == community.len()
+                    && node
+                        .value
+                        .iter()
+                        .zip(community)
+                        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+                        == 0
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2040,5 +2067,13 @@ mod tests {
                 u8::from_str_radix(std::str::from_utf8(pair).unwrap_or("00"), 16).unwrap_or(0)
             })
             .collect()
+    }
+    #[test]
+    fn v2c_validator_requires_matching_community() {
+        let packet = encode_v2c("public", 7, &["1.3.6.1.2.1.1.5.0".to_string()]).unwrap();
+        assert!(v2c_community_matches(&packet, b"public"));
+        assert!(!v2c_community_matches(&packet, b"private"));
+        assert!(!v2c_community_matches(&packet, b"publi"));
+        assert!(!v2c_community_matches(b"garbage", b"public"));
     }
 }
