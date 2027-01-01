@@ -253,6 +253,8 @@ pub enum HandlerError {
     Message(String),
     #[error("{0}")]
     InvalidRequest(String),
+    #[error("{message}")]
+    Coded { code: String, message: String },
     #[error("handler interrupted")]
     Interrupted,
 }

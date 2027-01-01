@@ -13,7 +13,7 @@ use agent_rust_handlers_base::{
     LogsConfigRefreshHandler, ProgressReporter, RealDnsNetwork, JOB_FAILED_ERROR,
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
-use agent_rust_handlers_cyber::{inventory, patch};
+use agent_rust_handlers_cyber::{inventory, patch, posture};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -562,6 +562,12 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             id: "cyber.security.patch.reboot",
             capability: patch::REBOOT_CAPABILITY,
         }));
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode {
+        registry.register(Arc::new(posture::PostureHandler::new_with_state_dir(
+            agent_rust_helper::DEFAULT_SOCKET,
+            &config.state_dir,
+        )));
     }
     if filesystem_transfer_runtime_available() {
         registry.register(Arc::new(FilesystemTransferHandler::new(
@@ -1304,6 +1310,8 @@ async fn run_job(
                         error_code: Some(
                             if stopping {
                                 SHUTDOWN_JOB_ERROR
+                            } else if let HandlerError::Coded { code, .. } = &error {
+                                code.as_str()
                             } else if filesystem_failure {
                                 "FILESYSTEM_TRANSFER_FAILED"
                             } else if cyber_failure

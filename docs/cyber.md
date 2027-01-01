@@ -26,6 +26,22 @@ capability entirely and never collects or uploads inventory.
 
 ## Patch apply, simulation and reboot
 
+## Security posture and ClamAV
+
+The Linux cyber lane advertises `cyber.security.posture.v1`. The platform submits
+`cyber.security.posture.collect` with `{}`, or `cyber.security.antivirus.run` with `action` set
+to `update`, `quick_scan`, `full_scan`, or `install`.
+
+Results contain `posture: 1`, `platform: "linux"`, the fixed 21-check baseline, ClamAV state,
+bounded threats, an optional action result, and `durationMs`. Evidence is clipped; password hashes
+and secret file contents never leave the host. Ordinary files and `/proc/sys` are read-only;
+shadow facts are reduced by the root helper to empty-account names and file metadata.
+
+ClamAV uses the Deno thresholds of 1,900,000 kB total and 1,200,000 kB available memory. Quick
+scans use fixed roots (`/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/root`, `/var/www`, `/srv`,
+`/usr/local/bin`); full scans use `/` with fixed excludes. Commands are typed, low priority,
+bounded, and time-limited. Findings are limited to 200.
+
 On Linux, when `apt-get`/`dpkg-query`, `rpm` plus `dnf` or `yum`, or `apk` is present, and the
 Agent is not in shadow mode, the heartbeat advertises `cyber.security.patch.v1`,
 `cyber.security.patch.simulate.v1`, and `cyber.security.patch.reboot.v1`. The leased

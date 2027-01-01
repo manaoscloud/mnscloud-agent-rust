@@ -93,6 +93,14 @@ the directory owner can write the recording directories. The remaining replace-a
 that random quarantine name is an accepted residual risk, and the Deno reference has no protection
 against it at all.
 
+## Security posture and antivirus operations
+
+`CyberSecurityPostureFacts` reads `/etc/shadow` in the helper and returns only empty-password
+account names plus shadow mode and uid. Hashes and file contents are never serialized.
+`CyberSecurityAntivirus{action, backend}` accepts only the fixed update, quick-scan, full-scan,
+and install actions and builds fixed ClamAV/package-manager argv vectors. Scan commands use
+`nice -n 19` and `ionice -c 3` when available, with bounded output and deadlines.
+
 ## Residual risks
 
 The DNS product updater has a dedicated one-hour deadline to match the Deno runtime. Its script is

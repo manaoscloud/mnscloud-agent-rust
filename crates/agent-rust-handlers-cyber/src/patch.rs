@@ -1,7 +1,7 @@
 //! Linux patch apply and simulation. Payload parsing and output parsing are pure and mirror the
 //! Deno security-patch lane; package mutations are restricted to typed helper operations.
 
-use crate::inventory;
+use crate::{inventory, posture};
 use agent_rust_core::helper_client::HelperClient;
 use agent_rust_handlers_base::{
     CapabilityHandler, HandlerError, HandlerFuture, HandlerJob, ProgressReporter,
@@ -10,7 +10,11 @@ use agent_rust_helper::{CyberSecurityAction, CyberSecurityScope, Operation, Resu
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration,
+    collections::HashSet,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -292,15 +296,24 @@ const SANITIZED_PATH: [&str; 6] = [
     "/bin",
 ];
 
-fn find_executable(name: &str) -> bool {
-    SANITIZED_PATH
+fn find_executable_in_dirs(name: &str, directories: &[&Path]) -> Option<PathBuf> {
+    directories
         .iter()
-        .map(|directory| Path::new(directory).join(name))
-        .any(|path| {
+        .map(|directory| directory.join(name))
+        .find(|path| {
             path.metadata().ok().is_some_and(|metadata| {
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
         })
+}
+
+pub(crate) fn find_executable_path(name: &str) -> Option<PathBuf> {
+    let directories = SANITIZED_PATH.map(Path::new);
+    find_executable_in_dirs(name, &directories)
+}
+
+fn find_executable(name: &str) -> bool {
+    find_executable_path(name).is_some()
 }
 
 pub fn linux_package_manager() -> Option<&'static str> {
@@ -502,6 +515,10 @@ impl CapabilityHandler for CyberSecurityHandler {
         let patch_lane = self.patch_lane.clone();
         Box::pin(async move {
             match job.action.as_deref().unwrap_or_default() {
+                posture::POSTURE_COMMAND => posture::collect_posture(helper.clone()).await,
+                posture::ANTIVIRUS_COMMAND => {
+                    posture::run_antivirus_action(job.payload, helper.clone()).await
+                }
                 PATCH_COMMAND => {
                     apply(
                         job.payload,
@@ -1141,6 +1158,7 @@ impl CapabilityHandler for CapabilityDeclaration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn valid_patch(scope: &str) -> Value {
         serde_json::json!({
@@ -1180,6 +1198,28 @@ mod tests {
             .map_err(|error| HandlerError::InvalidRequest(error.to_string()))
             .expect_err("invalid package list");
         assert!(matches!(error, HandlerError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn executable_resolver_uses_injected_directories_in_order() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).expect("first directory");
+        std::fs::create_dir_all(&second).expect("second directory");
+        let second_tool = second.join("tool");
+        std::fs::write(&second_tool, "#!/bin/sh\n").expect("tool");
+        std::fs::set_permissions(&second_tool, std::fs::Permissions::from_mode(0o755))
+            .expect("tool permissions");
+
+        assert_eq!(
+            find_executable_in_dirs("tool", &[first.as_path(), second.as_path()]),
+            Some(second_tool)
+        );
+        assert_eq!(
+            find_executable_in_dirs("missing", &[first.as_path(), second.as_path()]),
+            None
+        );
     }
 
     #[test]
