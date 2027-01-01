@@ -1,0 +1,1 @@
+{"jobType":"runtime.update","errorCode":"INSUFFICIENT_DISK","message":"API update refused: 512 MiB free on /opt/mnscloud/mnscloud-api, 1.0 GiB required. The running version was not changed."}

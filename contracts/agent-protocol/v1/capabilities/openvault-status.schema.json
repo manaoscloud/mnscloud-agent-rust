@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["state", "sealType", "tlsNotAfter"],
+  "properties": {"state": {"enum": ["unsealed", "sealed", "uninitialized", "unreachable"]}, "sealType": {"type": ["string", "null"]}, "tlsNotAfter": {"type": ["string", "null"]}},
+  "additionalProperties": false
+}

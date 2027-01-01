@@ -6,6 +6,9 @@ mod tests {
         CompleteRequest, FailRequest, HeartbeatRequest, JobLeaseResponse, ProgressRequest,
         ProtocolEnvelope,
     };
+    use agent_rust_handlers_runtime::{
+        OpenVaultStatus, ProductUpdate, RuntimeProduct, RuntimeUpdateResult,
+    };
     use jsonschema::validator_for;
     use serde_json::Value;
     use std::{
@@ -34,6 +37,15 @@ mod tests {
             .expect("fixture validity prefix")
             .strip_suffix(".json")
             .expect("fixture JSON extension");
+        let name = if name.starts_with("runtime.update-")
+            && !matches!(
+                name,
+                "runtime.update-payload" | "runtime.update-result" | "runtime.update-failure"
+            ) {
+            "runtime.update-payload"
+        } else {
+            name
+        };
         let area = fixture
             .parent()
             .expect("fixture parent")
@@ -119,6 +131,47 @@ mod tests {
     }
 
     #[test]
+    fn runtime_models_match_contract_fixtures() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/agent-protocol/v1/fixtures/capabilities");
+        let runtime: RuntimeUpdateResult = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-runtime.update-result.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runtime.product, RuntimeProduct::Api);
+        assert_eq!(
+            serde_json::to_value(runtime).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-runtime.update-result.json")).unwrap(),
+            )
+            .unwrap()
+        );
+        let status: OpenVaultStatus = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-openvault-status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-openvault-status.json")).unwrap(),
+            )
+            .unwrap()
+        );
+        let payload: ProductUpdate = serde_json::from_str(
+            &fs::read_to_string(root.join("valid-runtime.update-payload.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload.product, RuntimeProduct::Api);
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::from_str::<Value>(
+                &fs::read_to_string(root.join("valid-runtime.update-payload.json")).unwrap(),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn rust_request_builders_validate_against_protocol_schemas() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/agent-protocol/v1/protocol");
@@ -186,6 +239,43 @@ mod tests {
                 validator_for(&schema).unwrap().is_valid(&value),
                 "{name}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn runtime_update_schema_covers_every_product_lane_and_rejects_bad_refs() {
+        let schema_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../contracts/agent-protocol/v1/capabilities/runtime.update-result.schema.json",
+        );
+        let schema: Value =
+            serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
+        let validator = validator_for(&schema).unwrap();
+        let products = agent_rust_handlers_runtime::PRODUCT_SPECS
+            .iter()
+            .map(|spec| spec.product)
+            .chain([
+                RuntimeProduct::Phoneweb,
+                RuntimeProduct::Pulse,
+                RuntimeProduct::Pos,
+                RuntimeProduct::InfragisMobile,
+                RuntimeProduct::ConversationsApp,
+                RuntimeProduct::CustomerPortal,
+                RuntimeProduct::Website,
+            ]);
+        for product in products {
+            let result = serde_json::json!({
+                "product": product.as_str(), "targetRef": "v1.2.3", "targetVersion": null,
+                "targetBuildRef": null, "installedRuntime": null, "scheduled": false,
+                "diskCheck": null, "housekeeping": null, "stdout": "", "stderr": ""
+            });
+            assert!(validator.is_valid(&result), "{}", product.as_str());
+        }
+        for invalid in [
+            serde_json::json!({"product":"mnscloud-unknown","targetRef":"v1.2.3"}),
+            serde_json::json!({"product":"mnscloud-api","targetRef":"main"}),
+            serde_json::json!({"product":"mnscloud-api","targetRef":"v1.2"}),
+        ] {
+            assert!(!validator.is_valid(&invalid));
         }
     }
 

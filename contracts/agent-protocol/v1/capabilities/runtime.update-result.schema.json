@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["product", "targetRef", "targetVersion", "targetBuildRef", "installedRuntime", "scheduled", "diskCheck", "housekeeping", "stdout", "stderr"],
+  "properties": {
+    "product": {"enum": ["mnscloud-agent", "mnscloud-api", "mnscloud-app", "mnscloud-nginx", "mnscloud-rabbitmq", "mnscloud-workers", "mnscloud-authentication", "mnscloud-logs", "mnscloud-dns", "mnscloud-access-gateway", "mnscloud-isp-edge", "mnscloud-webapps", "mnscloud-openvault", "mnscloud-phoneweb", "mnscloud-pulse", "mnscloud-pos", "mnscloud-infragis-mobile", "mnscloud-conversations-app", "mnscloud-customer-portal", "mnscloud-website"]}, "targetRef": {"type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$"}, "targetVersion": {"type": ["string", "null"]}, "targetBuildRef": {"type": ["string", "null"]},
+    "installedRuntime": {"type": ["object", "null"], "required": ["product", "version", "buildRef", "buildDate", "updateChannel"], "properties": {"product": {"type": "string"}, "version": {"type": "string"}, "buildRef": {"type": ["string", "null"]}, "buildDate": {"type": ["string", "null"]}, "updateChannel": {"type": ["string", "null"]}}, "additionalProperties": false}, "scheduled": {"type": "boolean"},
+    "diskCheck": {"type": ["object", "null"], "required": ["ok", "path", "requiredBytes", "freeBytesBefore", "freeBytesAfter", "housekeeping"], "properties": {"ok": {"type": "boolean"}, "path": {"type": "string"}, "requiredBytes": {"type": "integer", "minimum": 0}, "freeBytesBefore": {"type": ["integer", "null"], "minimum": 0}, "freeBytesAfter": {"type": ["integer", "null"], "minimum": 0}, "housekeeping": {"$ref": "#/$defs/housekeeping"}}, "additionalProperties": false},
+    "housekeeping": {"$ref": "#/$defs/housekeeping"},
+    "stdout": {"type": "string"}, "stderr": {"type": "string"}
+  },
+  "additionalProperties": false,
+  "$defs": {"housekeeping": {"type": ["object", "null"], "required": ["product", "ok", "code", "freedBytes", "results", "message"], "properties": {"product": {"type": "string"}, "ok": {"type": "boolean"}, "code": {"type": "integer"}, "freedBytes": {"type": "integer", "minimum": 0}, "results": {"type": "array", "items": {"type": "object", "additionalProperties": true}}, "message": {"type": ["string", "null"]}}, "additionalProperties": false}}
+}

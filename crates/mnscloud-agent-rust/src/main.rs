@@ -14,6 +14,7 @@ use agent_rust_handlers_base::{
     LOGS_REFRESH_JOB_TYPE, SHUTDOWN_JOB_ERROR,
 };
 use agent_rust_handlers_cyber::{inventory, network_device, patch, posture};
+use agent_rust_handlers_runtime::{collect_openvault_status, product_spec, RuntimeProduct};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -36,7 +37,101 @@ fn dns_update_available() -> bool {
     let Ok(metadata) = fs::symlink_metadata(DNS_UPDATE_SCRIPT) else {
         return false;
     };
-    metadata.file_type().is_file() && metadata.permissions().mode() & 0o111 != 0
+    metadata.file_type().is_file()
+}
+
+fn runtime_product_available(product: RuntimeProduct) -> bool {
+    let Some(spec) = product_spec(product) else {
+        return false;
+    };
+    fs::symlink_metadata(spec.update_script)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn installed_runtime(product: &str, checkout_path: &str) -> Option<Value> {
+    let build = fs::read_to_string(std::path::Path::new(checkout_path).join("build.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let version = build
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            fs::read_to_string(std::path::Path::new(checkout_path).join("VERSION"))
+                .ok()
+                .map(|value| value.trim().to_owned())
+        })?;
+    if version == "0.0.0" || version.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "product": product,
+        "version": version,
+        "buildRef": build.get("buildRef").cloned().unwrap_or(Value::Null),
+        "buildDate": build.get("buildDate").cloned().unwrap_or(Value::Null),
+        "updateChannel": build.get("updateChannel").cloned().unwrap_or(Value::Null)
+    }))
+}
+
+async fn run_due_housekeeping(
+    config: &AgentConfig,
+    helper: &agent_rust_core::helper_client::HelperClient,
+    next_at: &mut Option<u64>,
+) {
+    let state_path = config.state_dir.join("housekeeping.json");
+    let now = unix_timestamp();
+    let last = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("lastRunAt").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let jitter = now % agent_rust_handlers_runtime::HOUSEKEEPING_JITTER_SECS;
+    let due = next_at.get_or_insert_with(|| {
+        if last == 0 {
+            now.saturating_add(jitter)
+        } else {
+            last.min(now)
+                .saturating_add(agent_rust_handlers_runtime::HOUSEKEEPING_INTERVAL_SECS)
+                .saturating_add(jitter)
+        }
+    });
+    if now < *due {
+        return;
+    }
+    *next_at = Some(
+        now.saturating_add(agent_rust_handlers_runtime::HOUSEKEEPING_INTERVAL_SECS)
+            .saturating_add(jitter),
+    );
+    for spec in agent_rust_handlers_runtime::PRODUCT_SPECS {
+        if spec.product == RuntimeProduct::Agent || !runtime_product_available(spec.product) {
+            continue;
+        }
+        match helper
+            .call_with_timeout(
+                agent_rust_helper::Operation::RuntimeHousekeeping {
+                    product: spec.product,
+                },
+                Duration::from_secs(agent_rust_handlers_runtime::HOUSEKEEPING_TIMEOUT_SECS + 30),
+            )
+            .await
+        {
+            Ok(response) => {
+                if let Some(agent_rust_helper::ResultValue::Housekeeping(Some(report))) =
+                    response.result
+                {
+                    eprintln!(
+                        "runtime housekeeping {}: ok={}, freedBytes={}",
+                        report.product, report.ok, report.freed_bytes
+                    );
+                }
+            }
+            Err(error) => eprintln!("runtime housekeeping {} failed: {error}", spec.product),
+        }
+    }
+    let _ = fs::write(&state_path, format!("{{\"lastRunAt\":{now}}}\n"));
 }
 
 #[cfg(target_env = "musl")]
@@ -605,6 +700,17 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             Duration::from_secs(10),
         ),
     }));
+    for spec in agent_rust_handlers_runtime::PRODUCT_SPECS {
+        if spec.product != RuntimeProduct::Agent
+            && spec.product != RuntimeProduct::Dns
+            && runtime_product_available(spec.product)
+        {
+            registry.register(Arc::new(patch::CapabilityDeclaration {
+                id: spec.capability,
+                capability: spec.capability,
+            }));
+        }
+    }
     registry.register(Arc::new(LogsConfigRefreshHandler));
     let journal_available = cfg!(target_os = "linux")
         && !config.shadow_mode
@@ -640,11 +746,27 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     // API failures never stop the process: they are retried with full-jitter backoff (1 s to 60 s).
     let mut failures = 0;
     let heartbeat_path = config.state_dir.join("last-heartbeat");
+    let helper = agent_rust_core::helper_client::HelperClient::new(
+        agent_rust_helper::DEFAULT_SOCKET,
+        Duration::from_secs(10),
+    );
+    let mut housekeeping_next_at = None;
     loop {
         let security_inventory = (!config.shadow_mode)
             .then(|| serde_json::to_value(inventory::heartbeat_field(&inventory_cache)).ok())
             .flatten();
-        let request = heartbeat_request(&registry, security_inventory);
+        let openvault_status = if registry
+            .capabilities()
+            .iter()
+            .any(|capability| capability == "mnscloud.openvault.update")
+        {
+            collect_openvault_status("/etc/mnscloud/openvault.env")
+                .await
+                .and_then(|value| serde_json::to_value(value).ok())
+        } else {
+            None
+        };
+        let request = heartbeat_request(&registry, security_inventory, openvault_status);
         let heartbeat_response = match client.heartbeat(&request, &identity).await {
             Ok(response) => response,
             Err(e) => {
@@ -660,6 +782,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         if fs::write(&heartbeat_path, format!("{}\n", unix_timestamp())).is_ok() {
             let _ = fs::set_permissions(&heartbeat_path, fs::Permissions::from_mode(0o600));
         }
+        run_due_housekeeping(&config, &helper, &mut housekeeping_next_at).await;
         if let Some(manager) = journal_manager.as_mut() {
             if last_journal_fetch.elapsed() >= Duration::from_secs(60) {
                 last_journal_fetch = std::time::Instant::now();
@@ -745,10 +868,6 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
                 }
             }
         }
-        let helper = agent_rust_core::helper_client::HelperClient::new(
-            agent_rust_helper::DEFAULT_SOCKET,
-            Duration::from_secs(10),
-        );
         let peeked = helper
             .call(agent_rust_helper::Operation::PeekUpdateOutcome)
             .await;
@@ -992,7 +1111,79 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "mnscloud-agent-rust".into());
+            let mut disk_check_value = None;
+            if product != "mnscloud-agent-rust" {
+                let requested = RuntimeProduct::parse(&product)
+                    .filter(|value| *value != RuntimeProduct::Agent)
+                    .ok_or_else(|| {
+                        HandlerError::Message(format!(
+                            "Unsupported runtime update product: {product}."
+                        ))
+                    })?;
+                let storage_product = if product_spec(requested).is_some() {
+                    requested
+                } else if agent_rust_handlers_runtime::alias_webapp(requested).is_some() {
+                    RuntimeProduct::Webapps
+                } else {
+                    return Err(HandlerError::Message(format!(
+                        "Unsupported runtime update product: {product}."
+                    )));
+                };
+                if !runtime_product_available(storage_product) {
+                    return Err(HandlerError::Message(format!(
+                        "Agent capability is disabled: {}.",
+                        product_spec(storage_product).map_or("unknown", |spec| spec.capability)
+                    )));
+                }
+                let release_bytes = job
+                    .payload
+                    .get("targetArtifactSizeBytes")
+                    .and_then(|value| {
+                        value
+                            .as_u64()
+                            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    });
+                let required_bytes =
+                    agent_rust_handlers_runtime::required_free_bytes(release_bytes);
+                let response = helper
+                    .call_with_timeout(
+                        agent_rust_helper::Operation::RuntimeDiskCheck {
+                            product: storage_product,
+                            required_bytes,
+                        },
+                        agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(|error| HandlerError::Message(error.to_string()))?;
+                let check = match response.result {
+                    Some(agent_rust_helper::ResultValue::DiskCheck(check)) => check,
+                    _ => {
+                        return Err(HandlerError::Message(
+                            "helper returned an unexpected disk check result".into(),
+                        ))
+                    }
+                };
+                if !check.ok {
+                    return Err(HandlerError::Coded {
+                        code: agent_rust_handlers_runtime::INSUFFICIENT_DISK.into(),
+                        message: agent_rust_handlers_runtime::insufficient_disk_message(
+                            product_spec(storage_product)
+                                .map_or(product.as_str(), |spec| spec.label),
+                            &check,
+                        ),
+                    });
+                }
+                disk_check_value = Some(
+                    serde_json::to_value(check)
+                        .map_err(|error| HandlerError::Message(error.to_string()))?,
+                );
+            }
             if product == "mnscloud-dns" {
+                if !runtime_product_available(RuntimeProduct::Dns) {
+                    return Err(HandlerError::Message(
+                        "Agent capability is disabled: mnscloud.dns.update.".into(),
+                    ));
+                }
                 let target_ref = job
                     .target_ref
                     .clone()
@@ -1003,36 +1194,276 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
+                let (bundle_path, bundle_sha256) = if update_source == "api" {
+                    let source = update::ApiPackageSource::new(&api_config, identity.clone())
+                        .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    source
+                        .download_runtime_package(
+                            "mnscloud-dns",
+                            job.target_version
+                                .as_deref()
+                                .unwrap_or_else(|| target_ref.trim_start_matches('v')),
+                            &state,
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .map(|(path, digest)| {
+                            (Some(path.to_string_lossy().into_owned()), Some(digest))
+                        })
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
                 let response = helper
                     .call_with_timeout(
-                        agent_rust_helper::Operation::DnsProductUpdate { target_ref },
+                        agent_rust_helper::Operation::DnsProductUpdate {
+                            job_uuid: job.job_uuid.clone(),
+                            target_ref,
+                            bundle_path: bundle_path.clone(),
+                            bundle_sha256,
+                        },
                         agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
                     )
                     .await
-                    .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    .map_err(|error| HandlerError::Message(error.to_string()));
+                if let Some(path) = bundle_path {
+                    let _ = fs::remove_file(path);
+                }
+                let response = response?;
                 return match response.result {
                     Some(agent_rust_helper::ResultValue::ProductUpdate(step)) if step.code == 0 => {
+                        let housekeeping = helper.call_with_timeout(
+                            agent_rust_helper::Operation::RuntimeHousekeeping { product: RuntimeProduct::Dns },
+                            agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                        ).await.map_err(|error| HandlerError::Message(error.to_string()))?;
+                        let housekeeping = match housekeeping.result {
+                            Some(agent_rust_helper::ResultValue::Housekeeping(report)) => report,
+                            _ => return Err(HandlerError::Message("helper returned an unexpected housekeeping result".into())),
+                        };
                         Ok(serde_json::json!({
                             "product": "mnscloud-dns",
                             "targetRef": job.target_ref.clone().or_else(|| job.payload.get("targetRef").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default(),
                             "targetVersion": job.target_version.clone().or_else(|| job.payload.get("targetVersion").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default(),
                             "targetBuildRef": job.target_build_ref,
-                            "installedRuntime": null,
+                            "installedRuntime": installed_runtime("mnscloud-dns", "/opt/mnscloud/mnscloud-dns"),
                             "scheduled": false,
-                            "diskCheck": null,
-                            "housekeeping": null,
+                            "diskCheck": disk_check_value,
+                            "housekeeping": housekeeping,
+                            "stdout": step.stdout,
+                            "stderr": step.stderr
+                        }))
+                    }
+                    Some(agent_rust_helper::ResultValue::ProductUpdate(step)) => Err(
+                        HandlerError::Coded {
+                            code: agent_rust_handlers_runtime::RUNTIME_UPDATE_FAILED.into(),
+                            message: format!(
+                                "mnscloud-dns updater exited with code {}.\nstdout:\n{}\nstderr:\n{}",
+                                step.code, step.stdout, step.stderr
+                            ),
+                        },
+                    ),
+                    _ => Err(HandlerError::Message(
+                        "helper returned an unexpected DNS update result".to_string(),
+                    )),
+                };
+            }
+            if product != "mnscloud-agent-rust" {
+                let requested_product = RuntimeProduct::parse(&product)
+                    .filter(|value| *value != RuntimeProduct::Agent)
+                    .ok_or_else(|| {
+                        HandlerError::Message(format!(
+                            "Unsupported runtime update product: {product}."
+                        ))
+                    })?;
+                let runtime_product = if product_spec(requested_product).is_some() {
+                    requested_product
+                } else if agent_rust_handlers_runtime::alias_webapp(requested_product).is_some() {
+                    RuntimeProduct::Webapps
+                } else {
+                    return Err(HandlerError::Message(format!(
+                        "Unsupported runtime update product: {product}."
+                    )));
+                };
+                let spec = product_spec(runtime_product).ok_or_else(|| {
+                    HandlerError::Message(format!("Unsupported runtime update product: {product}."))
+                })?;
+                if !runtime_product_available(runtime_product) {
+                    return Err(HandlerError::Message(format!(
+                        "Agent capability is disabled: {}.",
+                        spec.capability
+                    )));
+                }
+                let target_ref = job
+                    .target_ref
+                    .clone()
+                    .or_else(|| {
+                        job.payload
+                            .get("targetRef")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let target_version = job.target_version.clone().or_else(|| {
+                    job.payload
+                        .get("targetVersion")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                let request = agent_rust_helper::Operation::ProductUpdate {
+                    job_uuid: job.job_uuid.clone(),
+                    product: runtime_product,
+                    target_ref: target_ref.clone(),
+                    target_version: target_version.clone(),
+                    artifact_sha256: job
+                        .payload
+                        .get("targetArtifactSha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    artifact_name: job
+                        .payload
+                        .get("targetArtifactName")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    artifact_url: job
+                        .payload
+                        .get("targetArtifactUrl")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    artifact_size_bytes: job.payload.get("targetArtifactSizeBytes").and_then(
+                        |value| {
+                            value
+                                .as_u64()
+                                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                        },
+                    ),
+                    app: job
+                        .payload
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .and_then(agent_rust_handlers_runtime::Webapp::parse)
+                        .or_else(|| agent_rust_handlers_runtime::alias_webapp(requested_product)),
+                    app_ref: job
+                        .payload
+                        .get("appRef")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    app_artifact_sha256: job
+                        .payload
+                        .get("appArtifactSha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    bundle_path: None,
+                    bundle_sha256: None,
+                };
+                let (bundle_path, bundle_sha256) = if update_source == "api"
+                    && matches!(
+                        runtime_product,
+                        RuntimeProduct::Dns | RuntimeProduct::IspEdge
+                    ) {
+                    let source = update::ApiPackageSource::new(&api_config, identity.clone())
+                        .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    source
+                        .download_runtime_package(
+                            product.as_str(),
+                            target_version
+                                .as_deref()
+                                .unwrap_or_else(|| target_ref.trim_start_matches('v')),
+                            &state,
+                        )
+                        .await
+                        .unwrap_or_default()
+                        .map(|(path, digest)| {
+                            (Some(path.to_string_lossy().into_owned()), Some(digest))
+                        })
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                let request = match request {
+                    agent_rust_helper::Operation::ProductUpdate {
+                        job_uuid,
+                        product,
+                        target_ref,
+                        target_version,
+                        artifact_sha256,
+                        artifact_name,
+                        artifact_url,
+                        artifact_size_bytes,
+                        app,
+                        app_ref,
+                        app_artifact_sha256,
+                        ..
+                    } => agent_rust_helper::Operation::ProductUpdate {
+                        job_uuid,
+                        product,
+                        target_ref,
+                        target_version,
+                        artifact_sha256,
+                        artifact_name,
+                        artifact_url,
+                        artifact_size_bytes,
+                        app,
+                        app_ref,
+                        app_artifact_sha256,
+                        bundle_path: bundle_path.clone(),
+                        bundle_sha256: bundle_sha256.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let response = helper
+                    .call_with_timeout(
+                        request,
+                        agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(|error| HandlerError::Message(error.to_string()));
+                if let Some(path) = bundle_path {
+                    let _ = fs::remove_file(path);
+                }
+                let response = response?;
+                return match response.result {
+                    Some(agent_rust_helper::ResultValue::ProductUpdate(step)) if step.code == 0 => {
+                        let housekeeping = helper
+                            .call_with_timeout(
+                                agent_rust_helper::Operation::RuntimeHousekeeping {
+                                    product: runtime_product,
+                                },
+                                agent_rust_helper::DNS_UPDATE_TIMEOUT + Duration::from_secs(30),
+                            )
+                            .await
+                            .map_err(|error| HandlerError::Message(error.to_string()))?;
+                        let housekeeping = match housekeeping.result {
+                            Some(agent_rust_helper::ResultValue::Housekeeping(report)) => report,
+                            _ => {
+                                return Err(HandlerError::Message(
+                                    "helper returned an unexpected housekeeping result".into(),
+                                ))
+                            }
+                        };
+                        Ok(serde_json::json!({
+                            "product": product,
+                            "targetRef": target_ref,
+                            "targetVersion": target_version,
+                            "targetBuildRef": job.target_build_ref,
+                            "installedRuntime": installed_runtime(product.as_str(), spec.checkout_path),
+                            "scheduled": false,
+                            "diskCheck": disk_check_value,
+                            "housekeeping": housekeeping,
                             "stdout": step.stdout,
                             "stderr": step.stderr
                         }))
                     }
                     Some(agent_rust_helper::ResultValue::ProductUpdate(step)) => {
-                        Err(HandlerError::Message(format!(
-                            "mnscloud-dns updater exited with code {}.\nstdout:\n{}\nstderr:\n{}",
-                            step.code, step.stdout, step.stderr
-                        )))
+                        Err(HandlerError::Coded {
+                            code: agent_rust_handlers_runtime::RUNTIME_UPDATE_FAILED.into(),
+                            message: format!(
+                                "{} updater exited with code {}.\nstdout:\n{}\nstderr:\n{}",
+                                spec.label, step.code, step.stdout, step.stderr
+                            ),
+                        })
                     }
                     _ => Err(HandlerError::Message(
-                        "helper returned an unexpected DNS update result".to_string(),
+                        "helper returned an unexpected runtime update result".into(),
                     )),
                 };
             }
@@ -1099,7 +1530,7 @@ impl agent_rust_handlers_base::CapabilityHandler for SelfUpdateHandler {
             .await
             .map_err(HandlerError::Message)?;
             Ok(serde_json::json!({
-                "product": "mnscloud-agent-rust",
+                "product": product,
                 "targetRef": target_ref,
                 "targetVersion": version,
                 "targetBuildRef": job.target_build_ref,
@@ -1367,6 +1798,7 @@ async fn run_job(
 fn heartbeat_request(
     registry: &HandlerRegistry,
     security_inventory: Option<Value>,
+    openvault_status: Option<Value>,
 ) -> HeartbeatRequest {
     let host = agent_rust_host::collect();
     let snapshot = serde_json::to_value(&host.host_snapshot).ok();
@@ -1415,6 +1847,7 @@ fn heartbeat_request(
         host_metrics: serde_json::to_value(host).ok(),
         host_snapshot: snapshot,
         security_inventory,
+        openvault_status,
         ..Default::default()
     }
 }
@@ -1615,6 +2048,14 @@ mod tests {
         );
         assert!(validate_runtime_update("mnscloud-agent-rust", "../v1.2.3", None).is_err());
         assert!(validate_runtime_update("mnscloud-agent-rust", "v1.2.3", Some("1.2.4")).is_err());
+    }
+
+    #[test]
+    fn r5_1_runtime_capabilities_are_not_advertised() {
+        let registry = HandlerRegistry::new();
+        assert!(!registry.capabilities().iter().any(|capability| capability
+            .starts_with("mnscloud.")
+            && capability.ends_with(".update")));
     }
 
     #[test]

@@ -1,11 +1,16 @@
 //! Typed privileged root helper for the unprivileged agent.
 
+use agent_rust_handlers_runtime::{
+    alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
+    ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
+};
 use flate2::read::GzDecoder;
 use minisign_verify::{PublicKey, Signature};
 use nix::{
     fcntl::{fcntl, FcntlArg, OFlag},
     poll::{poll, PollFd, PollFlags, PollTimeout},
     sys::signal::{killpg, Signal},
+    sys::statvfs::statvfs,
     unistd::{fchown, Gid, Pid, Uid},
 };
 use rustix::fs::{
@@ -19,7 +24,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Cursor,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -44,6 +49,7 @@ pub const BUILD_TARGET: &str = env!("BUILD_TARGET");
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const DNS_UPDATE_TIMEOUT: Duration = Duration::from_secs(3600);
+const HOUSEKEEPING_TIMEOUT_SECS: u64 = 600;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_OUTPUT_TOTAL_BYTES: usize = MAX_OUTPUT_BYTES * 2;
 pub const FILESYSTEM_TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -56,7 +62,13 @@ pub const ALLOWED_SERVICE_UNITS: &[&str] = &[
     "crowdsec.service",
     "crowdsec-firewall-bouncer.service",
 ];
-pub const DNS_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-dns/scripts/update-dns.sh";
+pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
+const GIT_PATH: &str = "/usr/bin/git";
+const GIT_HOME: &str = "/run/mnscloud-agent-rust-git-home";
+const AGENT_STATE_PREFIXES: &[&str] = &[
+    "/var/lib/mnscloud/agent-rust/",
+    "/var/lib/mnscloud/agent-rust-shadow/",
+];
 
 const AGENT_STATUS_UNITS: &[&str] = &[
     "mnscloud-agent-rust.service",
@@ -117,8 +129,34 @@ pub enum Operation {
         expected_sha256: Option<String>,
     },
     DnsProductUpdate {
+        job_uuid: String,
         target_ref: String,
+        bundle_path: Option<String>,
+        bundle_sha256: Option<String>,
     },
+    ProductUpdate {
+        job_uuid: String,
+        product: RuntimeProduct,
+        target_ref: String,
+        target_version: Option<String>,
+        artifact_sha256: Option<String>,
+        artifact_name: Option<String>,
+        artifact_url: Option<String>,
+        artifact_size_bytes: Option<u64>,
+        app: Option<agent_rust_handlers_runtime::Webapp>,
+        app_ref: Option<String>,
+        app_artifact_sha256: Option<String>,
+        bundle_path: Option<String>,
+        bundle_sha256: Option<String>,
+    },
+    RuntimeDiskCheck {
+        product: RuntimeProduct,
+        required_bytes: u64,
+    },
+    RuntimeHousekeeping {
+        product: RuntimeProduct,
+    },
+    LogsRefresh,
     CyberSecurity {
         action: CyberSecurityAction,
         backend: String,
@@ -364,6 +402,9 @@ pub enum ResultValue {
     Packages(PackageResult),
     Filesystem(FilesystemResult),
     ProductUpdate(CommandStep),
+    DiskCheck(agent_rust_handlers_runtime::DiskCheck),
+    Housekeeping(Option<agent_rust_handlers_runtime::HousekeepingReport>),
+    LogsRefresh(bool),
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
     CyberSecurityAntivirus(CommandStep),
@@ -529,6 +570,24 @@ fn bounded_response(response: &Response) -> Response {
                 truncate_json_string(&mut step.stdout);
                 truncate_json_string(&mut step.stderr);
             }
+            ResultValue::DiskCheck(check) => {
+                truncate_json_string(&mut check.path);
+                if let Some(report) = &mut check.housekeeping {
+                    truncate_json_string(&mut report.product);
+                    if let Some(message) = &mut report.message {
+                        truncate_json_string(message);
+                    }
+                }
+            }
+            ResultValue::Housekeeping(report) => {
+                if let Some(report) = report {
+                    truncate_json_string(&mut report.product);
+                    if let Some(message) = &mut report.message {
+                        truncate_json_string(message);
+                    }
+                }
+            }
+            ResultValue::LogsRefresh(_) => {}
             ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
                 truncate_json_string(&mut step.stdout);
@@ -820,6 +879,10 @@ async fn execute(
             ..
         } => Some(service_lock.clone()),
         Operation::DnsProductUpdate { .. } => Some(service_lock.clone()),
+        Operation::ProductUpdate { .. }
+        | Operation::RuntimeDiskCheck { .. }
+        | Operation::RuntimeHousekeeping { .. }
+        | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
         | Operation::CyberSecurityRepoKeyInstallPinned { .. }
@@ -945,12 +1008,88 @@ async fn execute(
                 Ok(v) => Response::ok(ResultValue::Filesystem(v)),
                 Err((c, m)) => Response::error(c, m),
             },
-            Operation::DnsProductUpdate { target_ref } => {
-                match dns_product_update(&config, &target_ref, operation_deadline) {
+            Operation::DnsProductUpdate {
+                job_uuid,
+                target_ref,
+                bundle_path,
+                bundle_sha256,
+            } => {
+                match product_update(
+                    &config,
+                    RuntimeProductUpdate {
+                        product: RuntimeProduct::Dns,
+                        target_ref,
+                        target_version: None,
+                        artifact_sha256: None,
+                        artifact_name: None,
+                        artifact_url: None,
+                        artifact_size_bytes: None,
+                        app: None,
+                        app_ref: None,
+                        app_artifact_sha256: None,
+                        bundle_path,
+                        bundle_sha256,
+                        job_uuid,
+                    },
+                    operation_deadline,
+                ) {
                     Ok(v) => Response::ok(ResultValue::ProductUpdate(v)),
                     Err((c, m)) => Response::error(c, m),
                 }
             }
+            Operation::ProductUpdate {
+                job_uuid,
+                product,
+                target_ref,
+                target_version,
+                artifact_sha256,
+                artifact_name,
+                artifact_url,
+                artifact_size_bytes,
+                app,
+                app_ref,
+                app_artifact_sha256,
+                bundle_path,
+                bundle_sha256,
+            } => match product_update(
+                &config,
+                RuntimeProductUpdate {
+                    product,
+                    target_ref,
+                    target_version,
+                    artifact_sha256,
+                    artifact_name,
+                    artifact_url,
+                    artifact_size_bytes,
+                    app,
+                    app_ref,
+                    app_artifact_sha256,
+                    bundle_path,
+                    bundle_sha256,
+                    job_uuid,
+                },
+                operation_deadline,
+            ) {
+                Ok(v) => Response::ok(ResultValue::ProductUpdate(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::RuntimeDiskCheck {
+                product,
+                required_bytes,
+            } => match runtime_disk_check(&config, product, required_bytes, operation_deadline) {
+                Ok(v) => Response::ok(ResultValue::DiskCheck(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
+            Operation::RuntimeHousekeeping { product } => {
+                match runtime_housekeeping(&config, product, operation_deadline) {
+                    Ok(v) => Response::ok(ResultValue::Housekeeping(v)),
+                    Err((c, m)) => Response::error(c, m),
+                }
+            }
+            Operation::LogsRefresh => match logs_refresh(&config, operation_deadline) {
+                Ok(v) => Response::ok(ResultValue::LogsRefresh(v)),
+                Err((c, m)) => Response::error(c, m),
+            },
             Operation::CyberSecurity {
                 action,
                 backend,
@@ -1144,8 +1283,15 @@ async fn execute(
 }
 
 fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
-    if matches!(operation, Operation::DnsProductUpdate { .. }) {
+    if matches!(
+        operation,
+        Operation::DnsProductUpdate { .. }
+            | Operation::ProductUpdate { .. }
+            | Operation::RuntimeDiskCheck { .. }
+    ) {
         DNS_UPDATE_TIMEOUT.max(default)
+    } else if matches!(operation, Operation::RuntimeHousekeeping { .. }) {
+        Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS).max(default)
     } else if let Operation::CyberSecurity {
         timeout_seconds, ..
     } = operation
@@ -2246,44 +2392,317 @@ fn command(config: &HelperConfig, action: &str, unit: &str) -> Result<(), String
         .ok_or_else(|| format!("systemctl exited {}", output.status))
 }
 
-fn dns_product_update(
+type ProductArgsResult = Result<Vec<String>, (ErrorCode, String)>;
+
+fn product_update_args(request: &RuntimeProductUpdate) -> ProductArgsResult {
+    validate_artifact_url(request.artifact_url.as_deref())
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let product = request.product;
+    let mut args = Vec::new();
+    if product == RuntimeProduct::Webapps || alias_webapp(product).is_some() {
+        args.extend(["--env".into(), "/etc/mnscloud/webapps/webapps.env".into()]);
+        if let Some(app) = request.app.or_else(|| alias_webapp(product)) {
+            args.extend(["--app".into(), app.as_str().into()]);
+        }
+        if let Some(reference) = request.app_ref.as_deref() {
+            args.extend(["--app-ref".into(), reference.into()]);
+        }
+        if let Some(digest) = request.app_artifact_sha256.as_deref() {
+            args.extend(["--app-sha256".into(), digest.to_ascii_lowercase()]);
+        }
+        return Ok(args);
+    }
+    match product {
+        RuntimeProduct::Agent => args.extend(["--ref".into(), request.target_ref.clone()]),
+        RuntimeProduct::Api => args.extend([
+            "--ref".into(),
+            request.target_ref.clone(),
+            "--env".into(),
+            "/etc/mnscloud/api.env".into(),
+        ]),
+        RuntimeProduct::App => {
+            let url = request.artifact_url.as_deref().ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "App artifact URL is required".into(),
+                )
+            })?;
+            let digest = request.artifact_sha256.as_deref().ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "App artifact SHA-256 is required".into(),
+                )
+            })?;
+            args.extend([
+                "--ref".into(),
+                request.target_ref.clone(),
+                "--artifact-url".into(),
+                url.into(),
+                "--artifact-sha256".into(),
+                digest.to_ascii_lowercase(),
+            ]);
+            if let Some(name) = request.artifact_name.as_deref() {
+                if name.is_empty()
+                    || Path::new(name).file_name().and_then(|v| v.to_str()) != Some(name)
+                {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        "Invalid runtime artifact name".into(),
+                    ));
+                }
+                args.extend(["--artifact-name".into(), name.into()]);
+            }
+        }
+        RuntimeProduct::Openvault => args.extend([
+            "--ref".into(),
+            request.target_ref.clone(),
+            "--env".into(),
+            "/etc/mnscloud/openvault.env".into(),
+        ]),
+        RuntimeProduct::Nginx => args.extend(["--env".into(), "/etc/mnscloud/nginx.env".into()]),
+        RuntimeProduct::Rabbitmq => {
+            args.extend(["--env".into(), "/etc/mnscloud/rabbitmq.env".into()])
+        }
+        RuntimeProduct::Workers => {
+            args.extend(["--env".into(), "/etc/mnscloud/workers.env".into()])
+        }
+        RuntimeProduct::Authentication => {
+            args.extend(["--env".into(), "/etc/mnscloud/authentication.env".into()])
+        }
+        RuntimeProduct::Logs => args.extend(["--env".into(), "/etc/mnscloud/logs.env".into()]),
+        RuntimeProduct::Dns => args.extend(["--env".into(), "/etc/mnscloud/dns.env".into()]),
+        RuntimeProduct::AccessGateway => {
+            args.extend(["--env".into(), "/etc/mnscloud/access-gateway.env".into()])
+        }
+        RuntimeProduct::IspEdge => {
+            args.extend(["--env".into(), "/etc/mnscloud/isp-edge.env".into()])
+        }
+        RuntimeProduct::Phoneweb
+        | RuntimeProduct::Pulse
+        | RuntimeProduct::Pos
+        | RuntimeProduct::InfragisMobile
+        | RuntimeProduct::ConversationsApp
+        | RuntimeProduct::CustomerPortal
+        | RuntimeProduct::Website
+        | RuntimeProduct::Webapps => unreachable!("webapps and aliases handled above"),
+    }
+    Ok(args)
+}
+
+fn product_update(
     config: &HelperConfig,
-    target_ref: &str,
+    request: RuntimeProductUpdate,
     deadline: Instant,
 ) -> Result<CommandStep, (ErrorCode, String)> {
-    if target_ref.len() > 128
-        || !target_ref.starts_with('v')
-        || semver::Version::parse(&target_ref[1..]).is_err()
+    validate_target_ref(&request.target_ref)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    uuid::Uuid::parse_str(&request.job_uuid)
+        .map_err(|_| (ErrorCode::InvalidRequest, "job UUID is invalid".into()))?;
+    if request
+        .target_version
+        .as_deref()
+        .is_some_and(|version| request.target_ref != format!("v{version}"))
     {
-        return Err((ErrorCode::InvalidRequest, "invalid DNS update ref".into()));
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Runtime update target version/ref mismatch.".into(),
+        ));
     }
-    let (script, proc_path) = open_verified_dns_script()?;
-    let output = run_bounded_until(config, &proc_path, &["--ref", target_ref], deadline, false)?;
+    validate_webapp(
+        request.app,
+        request.app_ref.as_deref(),
+        request.app_artifact_sha256.as_deref(),
+    )
+    .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let product = request.product;
+    if let Some(alias) = alias_webapp(product) {
+        if request.app.is_some_and(|app| app != alias) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Webapp alias does not match app".into(),
+            ));
+        }
+    }
+    if let Some(digest) = request.artifact_sha256.as_deref() {
+        if digest.len() != 64 || !digest.chars().all(|value| value.is_ascii_hexdigit()) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Invalid runtime artifact SHA-256".into(),
+            ));
+        }
+    }
+    if let Some(name) = request.artifact_name.as_deref() {
+        if name.is_empty()
+            || Path::new(name).file_name().and_then(|value| value.to_str()) != Some(name)
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Invalid runtime artifact name".into(),
+            ));
+        }
+    }
+    let spec = if let Some(spec) = product_spec(product) {
+        spec
+    } else if let Some(spec) = product_spec(RuntimeProduct::Webapps) {
+        if alias_webapp(product).is_some() {
+            spec
+        } else {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("Unsupported runtime update product: {product}."),
+            ));
+        }
+    } else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Webapps runtime specification is unavailable".into(),
+        ));
+    };
+    let _ = canonical_origin(spec)?;
+    let args = product_update_args(&request)?;
+    let private_bundle = match (
+        request.bundle_path.as_deref(),
+        request.bundle_sha256.as_deref(),
+    ) {
+        (Some(path), Some(digest)) => Some(stage_private_bundle(config, Path::new(path), digest)?),
+        (None, None) => None,
+        _ => {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "bundle path and digest are paired".into(),
+            ))
+        }
+    };
+    let previous_commit = if product == RuntimeProduct::App {
+        let git_args = git_args(&["rev-parse", "HEAD"], false);
+        let output = run_bounded_until_in_dir(
+            config,
+            Path::new(GIT_PATH),
+            &git_args,
+            deadline,
+            false,
+            Some(spec.checkout_path),
+        )?;
+        if !output.status.success() {
+            return Err((
+                ErrorCode::OperationFailed,
+                "cannot read App previous commit".into(),
+            ));
+        }
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        None
+    };
+    if product != RuntimeProduct::Agent {
+        let checkout_result = checkout_runtime(
+            config,
+            spec,
+            &request.target_ref,
+            private_bundle.as_deref(),
+            deadline,
+        );
+        if let Some(path) = private_bundle.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        checkout_result?;
+    }
+    let (checkout, script) = open_verified_product_script(spec)?;
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
+    if (product == RuntimeProduct::Webapps || alias_webapp(product).is_some())
+        && request.app_artifact_sha256.is_some()
+        && !fs::read_to_string(&proc_path)
+            .map(|source| source.contains("--app-sha256"))
+            .unwrap_or(false)
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "webapps runtime does not support catalog SHA-256 pins; update mnscloud-webapps first"
+                .into(),
+        ));
+    }
+    let mut environment = vec![
+        ("MNSCLOUD_RUNTIME_UPDATE_IN_PROGRESS", "1".to_owned()),
+        ("MNSCLOUD_RUNTIME_UPDATE_JOB_UUID", request.job_uuid.clone()),
+        (
+            "MNSCLOUD_RUNTIME_UPDATE_PRODUCT",
+            product.as_str().to_owned(),
+        ),
+    ];
+    if let Some(commit) = previous_commit {
+        environment.push(("MNSCLOUD_APP_PREVIOUS_COMMIT", commit));
+    }
+    if matches!(
+        product,
+        RuntimeProduct::Nginx
+            | RuntimeProduct::Rabbitmq
+            | RuntimeProduct::Workers
+            | RuntimeProduct::Authentication
+    ) {
+        environment.push(("MNSCLOUD_SKIP_REPO_SYNC", "1".to_owned()));
+    }
+    let environment_refs: Vec<(&str, &str)> = environment
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let bash = Path::new("/bin/bash");
+    validate_root_regular_file(bash)?;
+    let mut bash_args = vec![proc_path.as_os_str().to_owned()];
+    bash_args.extend(args.iter().map(|arg| arg.as_str().into()));
+    let output = run_bounded_until_in_dir_with_env(
+        config,
+        bash,
+        &bash_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+        &environment_refs,
+    )?;
     drop(script);
+    drop(checkout);
     Ok(CommandStep {
-        label: "dns update".into(),
+        label: format!("{product} update"),
         code: output.status.code().unwrap_or(-1),
         stdout: truncate_output(&output.stdout),
         stderr: truncate_output(&output.stderr),
     })
 }
 
-fn open_verified_dns_script() -> Result<(OwnedFd, PathBuf), (ErrorCode, String)> {
-    let mut parent = openat(
-        CWD,
-        "/",
-        OFlags::DIRECTORY | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
-    validate_root_directory(&parent)?;
-    let components: Vec<_> = Path::new(DNS_UPDATE_SCRIPT).components().collect();
-    let file_name = components.last().ok_or_else(|| {
-        (
-            ErrorCode::NotFound,
-            "DNS update script is unavailable".into(),
-        )
-    })?;
+fn runtime_spec(
+    product: RuntimeProduct,
+) -> Result<&'static agent_rust_handlers_runtime::ProductSpec, (ErrorCode, String)> {
+    product_spec(product)
+        .or_else(|| alias_webapp(product).and_then(|_| product_spec(RuntimeProduct::Webapps)))
+        .ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                format!("unsupported runtime product: {product}"),
+            )
+        })
+}
+
+fn free_bytes(path: &str) -> Option<u64> {
+    let value = statvfs(path).ok()?;
+    value.blocks_available().checked_mul(value.block_size())
+}
+
+fn open_verified_runtime_script(
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+    script_path: &str,
+) -> Result<(OwnedFd, OwnedFd), (ErrorCode, String)> {
+    let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
+    let relative = Path::new(script_path)
+        .strip_prefix(spec.checkout_path)
+        .map_err(|_| {
+            (
+                ErrorCode::NotFound,
+                "runtime script is outside its checkout".into(),
+            )
+        })?;
+    let mut parent = open_verified_directory(Path::new(spec.checkout_path))?;
+    let components: Vec<_> = relative.components().collect();
+    let file_name = components
+        .last()
+        .ok_or_else(|| (ErrorCode::NotFound, "runtime script is unavailable".into()))?;
     for component in &components[..components.len() - 1] {
         let Component::Normal(name) = component else {
             continue;
@@ -2299,7 +2718,612 @@ fn open_verified_dns_script() -> Result<(OwnedFd, PathBuf), (ErrorCode, String)>
         parent = child;
     }
     let Component::Normal(name) = file_name else {
-        return Err((ErrorCode::NotFound, "invalid DNS update script path".into()));
+        return Err((ErrorCode::NotFound, "invalid runtime script path".into()));
+    };
+    let script = openat(
+        &parent,
+        *name,
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    let stat = fstat(&script).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "runtime script has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok((checkout, script))
+}
+
+fn runtime_housekeeping(
+    config: &HelperConfig,
+    product: RuntimeProduct,
+    deadline: Instant,
+) -> Result<Option<agent_rust_handlers_runtime::HousekeepingReport>, (ErrorCode, String)> {
+    let spec = runtime_spec(product)?;
+    let script_path = format!("{}/scripts/housekeeping.sh", spec.checkout_path);
+    if !Path::new(&script_path).is_file() {
+        return Ok(None);
+    }
+    let (checkout, script) = open_verified_runtime_script(spec, &script_path)?;
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
+    let housekeeping_deadline =
+        deadline.min(Instant::now() + Duration::from_secs(HOUSEKEEPING_TIMEOUT_SECS));
+    validate_root_regular_file(Path::new("/bin/bash"))?;
+    let output = run_bounded_until_in_dir(
+        config,
+        Path::new("/bin/bash"),
+        &[proc_path.as_os_str(), std::ffi::OsStr::new("--apply")],
+        housekeeping_deadline,
+        false,
+        Some(spec.checkout_path),
+    );
+    drop(script);
+    drop(checkout);
+    let output = output?;
+    let results = agent_rust_handlers_runtime::parse_housekeeping_output(&String::from_utf8_lossy(
+        &output.stdout,
+    ));
+    let message = if output.status.success() {
+        None
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Some(if stderr.is_empty() {
+            format!("exit code {}", output.status.code().unwrap_or(-1))
+        } else {
+            stderr
+                .chars()
+                .rev()
+                .take(1000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect()
+        })
+    };
+    Ok(Some(agent_rust_handlers_runtime::HousekeepingReport {
+        product: product.as_str().to_owned(),
+        ok: output.status.success(),
+        code: output.status.code().unwrap_or(-1),
+        freed_bytes: agent_rust_handlers_runtime::freed_bytes_of(&results),
+        results,
+        message,
+    }))
+}
+
+fn validate_root_regular_file(path: &Path) -> Result<(), (ErrorCode, String)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let stat = fstat(&file).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
+        || stat.st_uid != 0
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "bash has unsafe ownership or mode".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn runtime_disk_check(
+    config: &HelperConfig,
+    product: RuntimeProduct,
+    required_bytes: u64,
+    deadline: Instant,
+) -> Result<agent_rust_handlers_runtime::DiskCheck, (ErrorCode, String)> {
+    let spec = runtime_spec(product)?;
+    let path = if Path::new(spec.checkout_path).is_dir() {
+        spec.checkout_path
+    } else {
+        "/"
+    };
+    let before = free_bytes(path);
+    if before.is_none_or(|value| value >= required_bytes) {
+        return Ok(agent_rust_handlers_runtime::DiskCheck {
+            ok: true,
+            path: path.into(),
+            required_bytes,
+            free_bytes_before: before,
+            free_bytes_after: before,
+            housekeeping: None,
+        });
+    }
+    let housekeeping = runtime_housekeeping(config, product, deadline)?;
+    let after = if housekeeping.is_some() {
+        free_bytes(path)
+    } else {
+        before
+    };
+    Ok(agent_rust_handlers_runtime::DiskCheck {
+        ok: after.is_some_and(|value| value >= required_bytes),
+        path: path.into(),
+        required_bytes,
+        free_bytes_before: before,
+        free_bytes_after: after,
+        housekeeping,
+    })
+}
+
+fn logs_refresh(config: &HelperConfig, deadline: Instant) -> Result<bool, (ErrorCode, String)> {
+    const UNIT: &str = "mnscloud-logs-config.service";
+    let paths = [
+        format!("/etc/systemd/system/{UNIT}"),
+        format!("/lib/systemd/system/{UNIT}"),
+        format!("/usr/lib/systemd/system/{UNIT}"),
+    ];
+    if !paths.iter().any(|path| Path::new(path).is_file()) {
+        return Ok(false);
+    }
+    let output = run_bounded_until(
+        config,
+        Path::new(SYSTEMCTL_PATH),
+        &["start", "--no-block", UNIT],
+        deadline,
+        false,
+    )?;
+    Ok(output.status.success())
+}
+
+fn checkout_runtime(
+    config: &HelperConfig,
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+    target_ref: &str,
+    private_bundle: Option<&Path>,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
+    let origin = canonical_origin(spec)?;
+    ensure_git_home()?;
+    let status_args = git_args(&["status", "--porcelain", "--untracked-files=all"], false);
+    let dirty = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &status_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !dirty.stdout.is_empty() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "runtime checkout is dirty".into(),
+        ));
+    }
+    let fetch_args = if let Some(bundle) = private_bundle {
+        let bundle_path = bundle.to_str().ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                "private runtime bundle path is invalid".into(),
+            )
+        })?;
+        git_args(&["fetch", bundle_path, "+refs/tags/*:refs/tags/*"], true)
+    } else if spec.product == RuntimeProduct::App {
+        let refspec = format!("+refs/tags/{target_ref}:refs/tags/{target_ref}");
+        git_args(&["fetch", "--no-tags", origin.as_str(), &refspec], false)
+    } else {
+        git_args(&["fetch", "--tags", "--prune", origin.as_str()], false)
+    };
+    let fetch = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &fetch_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !fetch.status.success() {
+        return Err((ErrorCode::OperationFailed, "git fetch failed".into()));
+    }
+    let checkout_args = git_args(&["checkout", target_ref], false);
+    let checked = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &checkout_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !checked.status.success() {
+        return Err((ErrorCode::OperationFailed, "git checkout failed".into()));
+    }
+    let resolved_args = git_args(&["rev-parse", "HEAD"], false);
+    let resolved = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &resolved_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    let tag = format!("refs/tags/{target_ref}^{{commit}}");
+    let expected_args = git_args(&["rev-parse", "--verify", &tag], false);
+    let expected = run_bounded_until_in_dir(
+        config,
+        Path::new(GIT_PATH),
+        &expected_args,
+        deadline,
+        false,
+        Some(spec.checkout_path),
+    )?;
+    if !resolved.status.success()
+        || !expected.status.success()
+        || String::from_utf8_lossy(&resolved.stdout).trim()
+            != String::from_utf8_lossy(&expected.stdout).trim()
+    {
+        return Err((
+            ErrorCode::OperationFailed,
+            "checked out runtime tag did not resolve to HEAD".into(),
+        ));
+    }
+    drop(checkout);
+    Ok(())
+}
+
+fn git_args(args: &[&str], allow_file: bool) -> Vec<String> {
+    let mut result = vec![
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+        "-c".into(),
+        "protocol.allow=never".into(),
+        "-c".into(),
+        "protocol.https.allow=always".into(),
+        "-c".into(),
+        "core.sshCommand=/bin/false".into(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "protocol.file.allow=user".into(),
+        "-c".into(),
+        "credential.helper=".into(),
+    ];
+    if allow_file {
+        result.extend(["-c".into(), "protocol.file.allow=user".into()]);
+    }
+    result.extend(args.iter().map(|arg| (*arg).to_owned()));
+    result
+}
+
+fn ensure_git_home() -> Result<(), (ErrorCode, String)> {
+    fs::create_dir_all(GIT_HOME).map_err(|e| {
+        (
+            ErrorCode::OperationFailed,
+            format!("cannot create git HOME: {e}"),
+        )
+    })?;
+    fs::set_permissions(GIT_HOME, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        (
+            ErrorCode::OperationFailed,
+            format!("cannot protect git HOME: {e}"),
+        )
+    })
+}
+
+fn canonical_origin(
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+) -> Result<String, (ErrorCode, String)> {
+    let git = open_verified_directory(&Path::new(spec.checkout_path).join(".git"))?;
+    let config_fd = openat(
+        &git,
+        "config",
+        OFlags::RDONLY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            ErrorCode::OperationFailed,
+            format!("cannot open git config: {e}"),
+        )
+    })?;
+    let config_stat = fstat(&config_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(config_stat.st_mode) != rustix::fs::FileType::RegularFile
+        || config_stat.st_uid != 0
+        || config_stat.st_mode & 0o022 != 0
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "git config has unsafe ownership or mode".into(),
+        ));
+    }
+    let mut config_file = File::from(config_fd);
+    let mut text = String::new();
+    config_file
+        .read_to_string(&mut text)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    validate_git_config_text(&text)?;
+    if let Ok(info) = openat(
+        &git,
+        "info",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        if let Ok(attributes_fd) = openat(
+            &info,
+            "attributes",
+            OFlags::RDONLY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            let mut attributes = String::new();
+            File::from(attributes_fd)
+                .read_to_string(&mut attributes)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            if attributes.lines().any(|line| line.contains("filter=")) {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    "git info/attributes defines a filter".into(),
+                ));
+            }
+        }
+    }
+    let mut in_origin = false;
+    let mut origin = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+        } else if in_origin {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() == "url" {
+                origin = Some(value.trim().to_owned());
+                break;
+            }
+        }
+    }
+    let expected = format!(
+        "https://github.com/manaoscloud/{}.git",
+        spec.product.as_str()
+    );
+    if origin.as_deref() != Some(expected.as_str()) {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "runtime checkout origin is not the canonical HTTPS repository".into(),
+        ));
+    }
+    Ok(expected)
+}
+
+fn validate_git_config_text(text: &str) -> Result<(), (ErrorCode, String)> {
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            if !(matches!(section.as_str(), "core" | "remote \"origin\"")
+                || section.starts_with("branch \"") && section.ends_with('"'))
+            {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    format!("git config section is not allowlisted: {section}"),
+                ));
+            }
+            continue;
+        }
+        let Some((key, _value)) = line.split_once('=') else {
+            return Err((
+                ErrorCode::VerificationFailed,
+                "malformed git config entry".into(),
+            ));
+        };
+        let key = key.trim();
+        let allowed = match section.as_str() {
+            "core" => matches!(
+                key,
+                "repositoryformatversion"
+                    | "filemode"
+                    | "bare"
+                    | "logallrefupdates"
+                    | "ignorecase"
+                    | "precomposeunicode"
+            ),
+            "remote \"origin\"" => matches!(key, "url" | "fetch"),
+            _ if section.starts_with("branch \"") => matches!(key, "remote" | "merge"),
+            _ => false,
+        };
+        if !allowed {
+            return Err((
+                ErrorCode::VerificationFailed,
+                format!("git config key is not allowlisted: {section}.{key}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn stage_private_bundle(
+    config: &HelperConfig,
+    source: &Path,
+    expected: &str,
+) -> Result<PathBuf, (ErrorCode, String)> {
+    let source_text = source.to_str().unwrap_or_default();
+    if !source.is_absolute()
+        || !AGENT_STATE_PREFIXES
+            .iter()
+            .any(|prefix| source_text.starts_with(prefix))
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle must be under the Agent state directory".into(),
+        ));
+    }
+    if !valid_sha256(expected) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle digest must be 64 lowercase hex characters".into(),
+        ));
+    }
+    let source_fd = open_nofollow_file(source)?;
+    let stat = fstat(&source_fd).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "bundle is not a regular file".into(),
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > 100 * 1024 * 1024 {
+        return Err((ErrorCode::InvalidRequest, "bundle exceeds 100 MiB".into()));
+    }
+    fs::create_dir_all(config.root_state_dir.join("runtime-bundles"))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let private = config
+        .root_state_dir
+        .join("runtime-bundles")
+        .join(format!("bundle-{}", uuid::Uuid::new_v4()));
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&private)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut input = File::from(source_fd);
+    let mut digest = Sha256::new();
+    let copy_result = io::copy(&mut input, &mut output);
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&private);
+        let _ = fs::remove_file(source);
+        return Err((
+            ErrorCode::OperationFailed,
+            "cannot copy private bundle".into(),
+        ));
+    }
+    output
+        .sync_all()
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    input
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let mut bytes = Vec::new();
+    input
+        .read_to_end(&mut bytes)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    digest.update(&bytes);
+    let actual = format!("{:x}", digest.finalize());
+    let _ = fs::remove_file(source);
+    if actual != expected {
+        let _ = fs::remove_file(&private);
+        return Err((
+            ErrorCode::VerificationFailed,
+            "bundle digest mismatch".into(),
+        ));
+    }
+    own_root(&private)?;
+    Ok(private)
+}
+
+fn open_nofollow_file(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let is_last = component == path.components().next_back().unwrap();
+        parent = if is_last {
+            openat(
+                &parent,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| (ErrorCode::NotFound, e.to_string()))?
+        } else {
+            openat(
+                &parent,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| (ErrorCode::NotFound, e.to_string()))?
+        };
+    }
+    Ok(parent)
+}
+
+fn open_verified_directory(path: &Path) -> Result<OwnedFd, (ErrorCode, String)> {
+    let mut parent = openat(
+        CWD,
+        "/",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+    validate_root_directory(&parent)?;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child = openat(
+            &parent,
+            name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        validate_root_directory(&child)?;
+        parent = child;
+    }
+    Ok(parent)
+}
+
+fn open_verified_product_script(
+    spec: &agent_rust_handlers_runtime::ProductSpec,
+) -> Result<(OwnedFd, OwnedFd), (ErrorCode, String)> {
+    let checkout = open_verified_directory(Path::new(spec.checkout_path))?;
+    let relative = Path::new(spec.update_script)
+        .strip_prefix(spec.checkout_path)
+        .map_err(|_| {
+            (
+                ErrorCode::NotFound,
+                "update script is outside its checkout".into(),
+            )
+        })?;
+    let mut parent = open_verified_directory(Path::new(spec.checkout_path))?;
+    let components: Vec<_> = relative.components().collect();
+    let file_name = components
+        .last()
+        .ok_or_else(|| (ErrorCode::NotFound, "update script is unavailable".into()))?;
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let child = openat(
+            &parent,
+            *name,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| (ErrorCode::NotFound, e.to_string()))?;
+        validate_root_directory(&child)?;
+        parent = child;
+    }
+    let Component::Normal(name) = file_name else {
+        return Err((ErrorCode::NotFound, "invalid update script path".into()));
     };
     let script = openat(
         &parent,
@@ -2316,11 +3340,10 @@ fn open_verified_dns_script() -> Result<(OwnedFd, PathBuf), (ErrorCode, String)>
     {
         return Err((
             ErrorCode::OperationFailed,
-            "DNS update script has unsafe ownership or mode".into(),
+            "update script has unsafe ownership or mode".into(),
         ));
     }
-    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", script.as_raw_fd()));
-    Ok((script, proc_path))
+    Ok((checkout, script))
 }
 
 fn validate_root_directory(fd: &OwnedFd) -> Result<(), (ErrorCode, String)> {
@@ -4699,11 +5722,42 @@ fn run_package_bounded(
 const ETXTBSY: i32 = 26;
 
 fn run_bounded_until(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir(config, program, args, deadline, package_environment, None)
+}
+
+fn run_bounded_until_in_dir(
+    config: &HelperConfig,
+    program: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    deadline: Instant,
+    package_environment: bool,
+    current_dir: Option<&str>,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    run_bounded_until_in_dir_with_env(
+        config,
+        program,
+        args,
+        deadline,
+        package_environment,
+        current_dir,
+        &[],
+    )
+}
+
+fn run_bounded_until_in_dir_with_env(
     _config: &HelperConfig,
     program: &Path,
     args: &[impl AsRef<std::ffi::OsStr>],
     deadline: Instant,
     package_environment: bool,
+    current_dir: Option<&str>,
+    environment: &[(&str, &str)],
 ) -> Result<std::process::Output, (ErrorCode, String)> {
     let mut command = Command::new(program);
     command
@@ -4713,6 +5767,8 @@ fn run_bounded_until(
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
+        .envs(environment.iter().copied())
+        .current_dir(current_dir.unwrap_or("/"))
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("NEEDRESTART_MODE", "a")
@@ -4724,6 +5780,10 @@ fn run_bounded_until(
                 ""
             },
         )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", GIT_HOME)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.process_group(0);
@@ -5766,5 +6826,169 @@ mod framing_tests {
         assert!(!valid_crowdsec_network("198.51.100.0/40", true));
         assert!(valid_crowdsec_duration("4h"));
         assert!(!valid_crowdsec_duration("0h"));
+    }
+
+    fn runtime_request(product: RuntimeProduct) -> RuntimeProductUpdate {
+        RuntimeProductUpdate {
+            product,
+            target_ref: "v1.2.3".into(),
+            job_uuid: "11111111-1111-4111-8111-111111111111".into(),
+            target_version: Some("1.2.3".into()),
+            artifact_sha256: None,
+            artifact_name: None,
+            artifact_url: None,
+            artifact_size_bytes: None,
+            app: None,
+            app_ref: None,
+            app_artifact_sha256: None,
+            bundle_path: None,
+            bundle_sha256: None,
+        }
+    }
+
+    #[test]
+    fn runtime_argv_matches_deno_per_product() {
+        assert_eq!(
+            product_update_args(&runtime_request(RuntimeProduct::Api)).unwrap(),
+            vec![
+                String::from("--ref"),
+                String::from("v1.2.3"),
+                String::from("--env"),
+                String::from("/etc/mnscloud/api.env")
+            ]
+        );
+        let mut app = runtime_request(RuntimeProduct::App);
+        app.artifact_url = Some(String::from("https://updates.example.invalid/app.tgz"));
+        app.artifact_sha256 = Some("A".repeat(64));
+        app.artifact_name = Some(String::from("app.tgz"));
+        let app_digest = "a".repeat(64);
+        assert_eq!(
+            product_update_args(&app).unwrap(),
+            vec![
+                String::from("--ref"),
+                String::from("v1.2.3"),
+                String::from("--artifact-url"),
+                String::from("https://updates.example.invalid/app.tgz"),
+                String::from("--artifact-sha256"),
+                app_digest,
+                String::from("--artifact-name"),
+                String::from("app.tgz")
+            ]
+        );
+        let mut webapps = runtime_request(RuntimeProduct::Webapps);
+        webapps.app = Some(agent_rust_handlers_runtime::Webapp::Pulse);
+        webapps.app_ref = Some(String::from("v2.0.0"));
+        webapps.app_artifact_sha256 = Some("B".repeat(64));
+        let webapp_digest = "b".repeat(64);
+        assert_eq!(
+            product_update_args(&webapps).unwrap(),
+            vec![
+                String::from("--env"),
+                String::from("/etc/mnscloud/webapps/webapps.env"),
+                String::from("--app"),
+                String::from("pulse"),
+                String::from("--app-ref"),
+                String::from("v2.0.0"),
+                String::from("--app-sha256"),
+                webapp_digest
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_argv_table_covers_each_product_lane() {
+        let cases = [
+            (
+                RuntimeProduct::Nginx,
+                vec!["--env", "/etc/mnscloud/nginx.env"],
+            ),
+            (
+                RuntimeProduct::Rabbitmq,
+                vec!["--env", "/etc/mnscloud/rabbitmq.env"],
+            ),
+            (
+                RuntimeProduct::Workers,
+                vec!["--env", "/etc/mnscloud/workers.env"],
+            ),
+            (
+                RuntimeProduct::Authentication,
+                vec!["--env", "/etc/mnscloud/authentication.env"],
+            ),
+            (
+                RuntimeProduct::Logs,
+                vec!["--env", "/etc/mnscloud/logs.env"],
+            ),
+            (RuntimeProduct::Dns, vec!["--env", "/etc/mnscloud/dns.env"]),
+            (
+                RuntimeProduct::AccessGateway,
+                vec!["--env", "/etc/mnscloud/access-gateway.env"],
+            ),
+            (
+                RuntimeProduct::IspEdge,
+                vec!["--env", "/etc/mnscloud/isp-edge.env"],
+            ),
+            (
+                RuntimeProduct::Openvault,
+                vec!["--ref", "v1.2.3", "--env", "/etc/mnscloud/openvault.env"],
+            ),
+        ];
+        for (product, expected) in cases {
+            let actual = product_update_args(&runtime_request(product)).unwrap();
+            assert_eq!(
+                actual,
+                expected.into_iter().map(String::from).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(git_args(&["fetch", "origin"], false)[0], "-c");
+        assert!(git_args(&["fetch", "/bundle"], true)
+            .contains(&String::from("protocol.file.allow=user")));
+    }
+
+    #[test]
+    fn verified_runtime_paths_reject_symlink_writable_and_wrong_owner() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("verified-runtime-")
+            .tempdir_in(root)
+            .unwrap();
+        let nested = dir.path().join("checkout");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::set_permissions(&nested, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        assert!(open_verified_directory(&nested).is_err());
+        let safe = dir.path().join("safe");
+        std::fs::create_dir(&safe).unwrap();
+        std::os::unix::fs::symlink(&nested, dir.path().join("linked")).unwrap();
+        assert!(open_verified_directory(&dir.path().join("linked")).is_err());
+        std::fs::set_permissions(&safe, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        if nix::unistd::geteuid().is_root() {
+            nix::unistd::chown(&safe, Some(Uid::from_raw(1)), None).unwrap();
+        }
+        // Unprivileged runs already own `safe` as a non-root user, which must be refused too.
+        assert!(open_verified_directory(&safe).is_err());
+    }
+
+    #[test]
+    fn git_config_allowlist_accepts_clone_and_rejects_executable_settings() {
+        let normal = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n[remote \"origin\"]\n\turl = https://github.com/manaoscloud/mnscloud-api.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n";
+        assert!(validate_git_config_text(normal).is_ok());
+        for bad in [
+            "[include]\n\tpath = evil",
+            "[filter \"x\"]\n\tsmudge = evil",
+            "[core]\n\tfsmonitor = evil",
+            "[core]\n\tsshCommand = evil",
+            "[extensions]\n\tworktreeConfig = true",
+        ] {
+            assert!(validate_git_config_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn private_bundle_digest_validation_is_strict() {
+        assert!(valid_sha256(&"a".repeat(64)));
+        assert!(!valid_sha256(&"A".repeat(64)));
+        assert!(!valid_sha256("not-a-digest"));
     }
 }

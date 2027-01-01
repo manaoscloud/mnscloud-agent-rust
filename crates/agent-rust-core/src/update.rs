@@ -112,6 +112,70 @@ impl ApiPackageSource {
         }
         headers
     }
+
+    /// Mirrors the Deno `downloadRuntimePackage` flow for private Git bundles.
+    pub async fn download_runtime_package(
+        &self,
+        product: &str,
+        version: &str,
+        state_dir: &Path,
+    ) -> Result<Option<(PathBuf, String)>, ReleaseSourceError> {
+        if !matches!(product, "mnscloud-dns" | "mnscloud-isp-edge")
+            || semver::Version::parse(version).is_err()
+        {
+            return Ok(None);
+        }
+        let url = format!(
+            "{}/api/v1/agent/runtime/packages/{}/{}",
+            self.base, product, version
+        );
+        let response = self.client.get(url).headers(self.headers()).send().await?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let expected = response
+            .headers()
+            .get("X-Content-SHA256")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|value| {
+                value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let directory = state_dir.join("runtime-packages");
+        crate::installer::create_dir_mode_if_missing(&directory, 0o700)?;
+        let target = directory.join(format!("{}-{}.bundle", product, version));
+        let temp = directory.join(format!(".{}.tmp-{}", product, uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await? {
+            size = size.saturating_add(chunk.len() as u64);
+            if size > 100 * 1024 * 1024 {
+                let _ = fs::remove_file(&temp);
+                return Ok(None);
+            }
+            hasher.update(&chunk);
+            use std::io::Write;
+            file.write_all(&chunk)?;
+        }
+        file.sync_all()?;
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != expected {
+            let _ = fs::remove_file(&temp);
+            return Ok(None);
+        }
+        fs::rename(temp, &target)?;
+        Ok(Some((target, expected)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
