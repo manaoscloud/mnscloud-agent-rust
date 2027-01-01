@@ -1,3 +1,4 @@
+use crate::policy;
 use agent_rust_core::helper_client::HelperClient;
 use agent_rust_handlers_base::{HandlerError, ProgressReporter};
 use agent_rust_helper::{
@@ -9,6 +10,7 @@ use tokio::process::Command;
 
 pub const STATUS_COMMAND: &str = "cyber.security.status";
 pub const INSTALL_COMMAND: &str = "cyber.security.install";
+pub const PROFILE_APPLY_COMMAND: &str = "cyber.security.profile.apply";
 pub const NFTABLES_CAPABILITY: &str = "security.nftables.manage";
 pub const CROWDSEC_CAPABILITY: &str = "security.crowdsec.manage";
 const UNSUPPORTED: &str = "Unsupported Linux distribution for automatic install: ";
@@ -54,9 +56,395 @@ pub async fn execute(
     match action {
         STATUS_COMMAND => status(helper).await,
         INSTALL_COMMAND => install(payload, helper, progress).await,
+        PROFILE_APPLY_COMMAND => apply_profile(payload, helper, progress).await,
         _ => Err(HandlerError::Message(
             "unsupported cyber security command".into(),
         )),
+    }
+}
+
+async fn apply_profile(
+    payload: Value,
+    helper: HelperClient,
+    progress: Arc<dyn ProgressReporter>,
+) -> Result<Value, HandlerError> {
+    let timeout_ms = payload
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(600_000)
+        .clamp(120_000, 1_800_000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let profile_name = payload
+        .get("profileName")
+        .and_then(Value::as_str)
+        .unwrap_or("Security profile")
+        .to_owned();
+    let bouncer_enabled = payload
+        .get("bouncerEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if super::patch::find_executable_path("cscli").is_none() {
+        return Err(HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: "CrowdSec cscli is not available. Install protection first.".into(),
+        });
+    }
+    let level = policy::level(payload.get("level"));
+    let mode = policy::mode(payload.get("mode"), bouncer_enabled);
+    let decision_duration = policy::duration(payload.get("defaultDecisionDuration"));
+    let source_services = payload
+        .get("services")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let services = policy::selected_services(level, &source_services);
+    let policy_services = policy::policy_services(&services);
+    let collection_values = payload
+        .get("collections")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let collections = policy::selected_collections(level, &collection_values);
+    let allowlist = payload
+        .get("allowlist")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let trusted = payload
+        .get("trustedNetworks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let blocklist = payload
+        .get("blocklist")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unsupported = payload
+        .get("unsupported")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    progress
+        .report(
+            "Validate CrowdSec profile prerequisites",
+            10,
+            Some(&format!("Preparing to apply {profile_name}.")),
+        )
+        .await?;
+    let (acquisition_content, acquisition) = policy::acquisition(&services);
+    progress
+        .report(
+            "Configure CrowdSec log acquisition",
+            22,
+            Some("Writing log acquisition for selected services."),
+        )
+        .await?;
+    let mut artifacts = policy::artifacts(
+        &policy_services,
+        level,
+        mode,
+        &decision_duration,
+        policy::whitelist_content(&allowlist, &trusted),
+    );
+    artifacts.push((policy::ACQUISITION_PATH.into(), Some(acquisition_content)));
+    let mut backups = Vec::new();
+    for (path, _) in &artifacts {
+        let response = helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecReadOwnedFile { path: path.clone() },
+                timeout,
+            )
+            .await
+            .map_err(|error| HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            })?;
+        let backup = match response.result {
+            Some(ResultValue::CyberSecurityQuery(step)) if step.code == 0 => Some(step.stdout),
+            Some(ResultValue::CyberSecurityQuery(step)) if step.code == 1 => None,
+            _ => {
+                return Err(HandlerError::Coded {
+                    code: CYBER_COMMAND_FAILED.into(),
+                    message: "Unable to back up CrowdSec policy artifacts".into(),
+                });
+            }
+        };
+        backups.push((path.clone(), backup));
+    }
+    let write_result = write_artifacts(&helper, &artifacts, timeout).await;
+    if let Err(error) = write_result {
+        restore_artifacts(&helper, &backups, timeout).await;
+        return Err(error);
+    }
+    let policy_artifacts = artifacts
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let validation = match helper
+        .call_with_timeout(Operation::CyberSecurityCrowdSecValidate, timeout)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            restore_artifacts(&helper, &backups, timeout).await;
+            return Err(HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            });
+        }
+    };
+    let mut steps = Vec::new();
+    if let Some(ResultValue::CyberSecurityQuery(step)) = validation.result {
+        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+        if step.code != 0 {
+            restore_artifacts(&helper, &backups, timeout).await;
+            return Err(HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: "CrowdSec policy validation failed".into(),
+            });
+        }
+    } else {
+        restore_artifacts(&helper, &backups, timeout).await;
+        return Err(HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: "CrowdSec policy validation returned no result".into(),
+        });
+    }
+    let hub = helper
+        .call_with_timeout(
+            Operation::CyberSecurityCrowdSecHubUpdate,
+            timeout.min(Duration::from_secs(75)),
+        )
+        .await
+        .map_err(|error| HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: error.to_string(),
+        })?;
+    if let Some(ResultValue::CyberSecurityQuery(step)) = hub.result {
+        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+    }
+    let mut installed_collections = Vec::new();
+    for collection in &collections {
+        let response = helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecInstallCollection {
+                    collection: collection.clone(),
+                },
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|error| HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            })?;
+        if let Some(ResultValue::CyberSecurityQuery(step)) = response.result {
+            let ok = step.code == 0;
+            steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+            if !ok {
+                return Err(HandlerError::Coded {
+                    code: CYBER_COMMAND_FAILED.into(),
+                    message: format!("CrowdSec collection install failed: {collection}"),
+                });
+            }
+            installed_collections.push(collection.clone());
+        }
+    }
+    let reload = helper
+        .call_with_timeout(
+            Operation::CyberSecurityCrowdSecSystemdReloadRestart {
+                unit: "crowdsec.service".into(),
+            },
+            Duration::from_secs(90),
+        )
+        .await
+        .map_err(|error| HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: error.to_string(),
+        })?;
+    if let Some(ResultValue::CyberSecurityQuery(step)) = reload.result {
+        steps.push(json!({"label": step.label, "code": step.code, "stdout": step.stdout, "stderr": step.stderr}));
+        if step.code != 0 {
+            return Err(HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: "CrowdSec reload failed".into(),
+            });
+        }
+    }
+    let mut lists = apply_blocklist(&blocklist, bouncer_enabled, &helper, timeout).await?;
+    if let Some(object) = lists.as_object_mut() {
+        object.insert("allowlistCount".into(), json!(allowlist.len()));
+        object.insert("trustedNetworksCount".into(), json!(trusted.len()));
+        object.insert("unsupported".into(), unsupported.clone());
+    }
+    let status = status(helper.clone()).await?;
+    let mut output = status.as_object().cloned().unwrap_or_default();
+    output.extend([
+        ("profileName".into(), json!(profile_name)),
+        ("mode".into(), json!(mode)),
+        ("level".into(), json!(level)),
+        ("decisionDuration".into(), json!(decision_duration)),
+        ("bouncerEnabled".into(), json!(bouncer_enabled)),
+        ("services".into(), Value::Array(services)),
+        ("installedCollections".into(), json!(installed_collections)),
+        ("policyArtifacts".into(), json!(policy_artifacts)),
+        ("acquisitions".into(), json!(acquisition)),
+        ("lists".into(), lists),
+        ("steps".into(), Value::Array(steps)),
+    ]);
+    output.insert(
+        "protectionStatus".into(),
+        json!(if output.get("firewallStatus") == Some(&json!("running"))
+            && output.get("crowdsecStatus") == Some(&json!("running"))
+            && output.get("bouncerStatus") == Some(&json!("running"))
+        {
+            "protected"
+        } else {
+            output
+                .get("protectionStatus")
+                .and_then(Value::as_str)
+                .unwrap_or("unprotected")
+        }),
+    );
+    Ok(Value::Object(output))
+}
+
+async fn write_artifacts(
+    helper: &HelperClient,
+    artifacts: &[(String, Option<String>)],
+    timeout: Duration,
+) -> Result<(), HandlerError> {
+    for (path, content) in artifacts {
+        let operation = match content {
+            Some(content) => Operation::CyberSecurityCrowdSecWriteOwnedFile {
+                path: path.clone(),
+                content: content.clone(),
+            },
+            None => Operation::CyberSecurityCrowdSecRemoveOwnedFile { path: path.clone() },
+        };
+        let response = helper
+            .call_with_timeout(operation, timeout)
+            .await
+            .map_err(|error| HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            })?;
+        if let Some(ResultValue::CyberSecurityQuery(step)) = response.result {
+            if step.code != 0 {
+                return Err(HandlerError::Coded {
+                    code: CYBER_COMMAND_FAILED.into(),
+                    message: "CrowdSec artifact write failed".into(),
+                });
+            }
+        } else {
+            return Err(HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: "CrowdSec artifact write returned no result".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn restore_artifacts(
+    helper: &HelperClient,
+    backups: &[(String, Option<String>)],
+    timeout: Duration,
+) {
+    for (path, content) in backups {
+        let operation = match content {
+            Some(content) => Operation::CyberSecurityCrowdSecWriteOwnedFile {
+                path: path.clone(),
+                content: content.clone(),
+            },
+            None => Operation::CyberSecurityCrowdSecRemoveOwnedFile { path: path.clone() },
+        };
+        let _ = helper.call_with_timeout(operation, timeout).await;
+    }
+}
+
+async fn apply_blocklist(
+    blocklist: &[Value],
+    enabled: bool,
+    helper: &HelperClient,
+    timeout: Duration,
+) -> Result<Value, HandlerError> {
+    if !enabled {
+        return Ok(json!({"blocklistStatus":"skipped","blocked":[],"unblocked":[]}));
+    }
+    let response = helper
+        .call_with_timeout(Operation::CyberSecurityCrowdSecDecisionsList, timeout)
+        .await
+        .map_err(|error| HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: error.to_string(),
+        })?;
+    let current = match response.result {
+        Some(ResultValue::CyberSecurityQuery(step)) => {
+            if step.code != 0 {
+                return Err(HandlerError::Coded {
+                    code: CYBER_COMMAND_FAILED.into(),
+                    message: "CrowdSec decisions list failed".into(),
+                });
+            }
+            policy::managed_decisions(&parse_json_list(&step.stdout, 500))
+        }
+        _ => {
+            return Err(HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: "CrowdSec decisions list returned no result".into(),
+            })
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| {
+            i64::try_from(value.as_millis()).unwrap_or(i64::MAX)
+        });
+    let (adds, deletes, removed, applied) = policy::blocklist_plan(blocklist, &current, now);
+    for (value, cidr, duration) in adds {
+        helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecDecisionAdd {
+                    value,
+                    cidr,
+                    duration,
+                    reason: policy::LIST_REASON.into(),
+                },
+                timeout,
+            )
+            .await
+            .map_err(|error| HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            })
+            .and_then(|response| check_decision_step(response, "CrowdSec decision add"))?;
+    }
+    for (id, _) in deletes {
+        helper
+            .call_with_timeout(
+                Operation::CyberSecurityCrowdSecDecisionDelete { id },
+                timeout,
+            )
+            .await
+            .map_err(|error| HandlerError::Coded {
+                code: CYBER_COMMAND_FAILED.into(),
+                message: error.to_string(),
+            })
+            .and_then(|response| check_decision_step(response, "CrowdSec decision delete"))?;
+    }
+    Ok(json!({"blocklistStatus":"applied","blocked":applied,"unblocked":removed}))
+}
+
+fn check_decision_step(
+    response: agent_rust_helper::Response,
+    label: &str,
+) -> Result<agent_rust_helper::Response, HandlerError> {
+    match &response.result {
+        Some(ResultValue::CyberSecurityQuery(step)) if step.code == 0 => Ok(response),
+        _ => Err(HandlerError::Coded {
+            code: CYBER_COMMAND_FAILED.into(),
+            message: format!("{label} failed"),
+        }),
     }
 }
 
