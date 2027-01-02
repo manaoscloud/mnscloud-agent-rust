@@ -3951,6 +3951,15 @@ mod tests {
     }
 
     #[test]
+    fn r56_adapter_api_base_accepts_both_configured_forms() {
+        // The authentication adapters normalize either form; Rust passes the Deno-style origin.
+        assert_eq!(adapter_api_base("https://api.example/api/v1"), "https://api.example");
+        assert_eq!(adapter_api_base("https://api.example/api/v1/"), "https://api.example");
+        assert_eq!(adapter_api_base("https://api.example/"), "https://api.example");
+        assert_eq!(adapter_api_base("https://api.example"), "https://api.example");
+    }
+
+    #[test]
     fn r56_openvault_result_merge_overrides_adapter_fields() {
         let result = openvault_tls_result(
             serde_json::json!({
