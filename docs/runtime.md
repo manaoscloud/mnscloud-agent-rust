@@ -144,6 +144,14 @@ uses a root-owned 0700 directory and typed helper operations rather than a share
 Agent. Capability availability is inferred from verified executable/script/config files; there are no
 `[capabilities]` flags in the Rust Agent.
 
+`website.edge.ensure` is orchestrated by the Agent: it reads the wildcard expiry, activates the HTTP edge,
+renews a missing or under-30-day certificate through the helper's single background certbot run, waits for
+the API-published DNS-01 value to be visible from every authoritative nameserver, and activates TLS. The
+helper owns `/var/lib/mnscloud-agent-rust/website-acme`, validates hook requests against the requested base,
+enforces one run and a 30-minute process-group timeout, and reuses the R5.5a nginx test/reload transaction.
+The result is `{base, issued, expiresAt, path}`; certificate reporting failures are warnings, while an
+ensure failure is reported to the API and fails the job.
+
 Failures use `CERTBOT_COMMAND_NOT_IMPLEMENTED`, `CERTBOT_COMMAND_FAILED`, `WEBSITE_SITE_INSTALL_FAILED`,
 and `WEBSITE_SITE_REMOVE_FAILED` (the latter two messages are bounded to 500 characters). This Rust
 implementation deliberately uses no shell for privileged command execution; that and the fixed deploy

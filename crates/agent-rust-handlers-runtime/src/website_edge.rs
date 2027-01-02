@@ -233,6 +233,45 @@ mod tests {
             certbot_wildcard_args("example.com", "/hook.sh", Some("ops@example.com")).unwrap()[0],
             "certonly"
         );
+        assert!(website_acme_hook_script().contains("$dir/req.$id"));
+        assert!(website_acme_hook_script().contains("$dir/cleanup.$id"));
+        assert!(!website_acme_hook_script().contains("curl"));
+    }
+
+    #[test]
+    fn openssl_date_and_renewal_window_match_reference() {
+        let now = time::OffsetDateTime::parse(
+            "2026-10-24T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_openssl_end_date("notAfter=Jan 18 12:00:00 2027 GMT\n")
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+            "2027-01-18T12:00:00Z"
+        );
+        assert!(parse_openssl_end_date("garbage").is_none());
+        assert!(needs_wildcard_renewal(None, now));
+        assert!(needs_wildcard_renewal(
+            Some(now + time::Duration::days(27)),
+            now
+        ));
+        assert!(!needs_wildcard_renewal(
+            Some(now + time::Duration::days(38)),
+            now
+        ));
+    }
+
+    #[test]
+    fn hook_request_rejects_wrong_base_and_bad_values() {
+        let value = "A".repeat(43);
+        assert!(
+            parse_hook_request(&format!("*.evil.example.com\n{value}\n"), "dev.example.com")
+                .is_err()
+        );
+        assert!(parse_hook_request("*.dev.example.com\nbad value\n", "dev.example.com").is_err());
     }
 
     #[test]
