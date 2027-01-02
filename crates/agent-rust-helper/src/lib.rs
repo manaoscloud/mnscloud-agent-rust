@@ -1540,8 +1540,7 @@ fn nginx_edge_operation_with_inputs(
             for path in [
                 Path::new(&nginx_config.ssl_live_dir).join(&domain),
                 Path::new(&nginx_config.ssl_archive_dir).join(&domain),
-]
-            {
+            ] {
                 remove_path_nofollow(&path)
                     .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             }
