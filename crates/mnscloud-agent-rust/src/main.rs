@@ -6,6 +6,7 @@ use agent_rust_core::{
     CompleteRequest, FailRequest, HeartbeatRequest, ProgressRequest,
 };
 use agent_rust_core::{installer, systemd, update};
+use agent_rust_handlers_base::dns::DnsNetwork;
 use agent_rust_handlers_base::{
     fetch_journal_config, DnsMonitorHandler, DnsProbeHandler, DnsUpdateDeclaration,
     FilesystemTransferHandler, HandlerError, HandlerJob, HandlerRegistry, JournalShipDeclaration,
@@ -28,14 +29,19 @@ use agent_rust_handlers_runtime::{
 };
 use agent_rust_handlers_runtime::{NginxEdgeRequest, NGINX_EDGE_CAPABILITY, NGINX_EDGE_JOB_TYPE};
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
+    future::Future,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 
 const AGENT_VERSION: &str = env!("MNSCLOUD_AGENT_VERSION");
 const FILESYSTEM_ROOTS: [&str; 3] = [
@@ -119,6 +125,703 @@ struct RuntimeReconcileHandler {
 
 struct NginxEdgeHandler {
     helper: agent_rust_core::helper_client::HelperClient,
+}
+
+struct CertbotHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    client: ProtocolClient,
+    identity: StoredIdentity,
+    dns: Arc<dyn DnsNetwork>,
+}
+
+async fn website_txt_visible(dns: &dyn DnsNetwork, name: &str, value: &str) -> bool {
+    let Some(base) = name.strip_prefix("_acme-challenge.") else {
+        return false;
+    };
+    let Ok(nameservers) = dns
+        .resolve(base.to_owned(), "NS", None, Duration::from_secs(3))
+        .await
+    else {
+        return false;
+    };
+    if nameservers.is_empty() {
+        return false;
+    }
+    for nameserver in nameservers {
+        let Ok(addresses) = dns
+            .resolve(
+                nameserver.trim_end_matches('.').to_owned(),
+                "A",
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+        else {
+            return false;
+        };
+        let mut visible = false;
+        for address in addresses {
+            if dns
+                .resolve(
+                    name.to_owned(),
+                    "TXT",
+                    Some(address),
+                    Duration::from_secs(3),
+                )
+                .await
+                .map(|values| values.iter().any(|candidate| candidate == value))
+                .unwrap_or(false)
+            {
+                visible = true;
+                break;
+            }
+        }
+        if !visible {
+            return false;
+        }
+    }
+    true
+}
+
+type WebsiteChallengeFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+
+trait WebsiteChallengeApi: Send + Sync {
+    fn create<'a>(
+        &'a self,
+        name: &'a str,
+        value: &'a str,
+        identity: &'a StoredIdentity,
+    ) -> WebsiteChallengeFuture<'a>;
+    fn get<'a>(&'a self, uuid: &'a str, identity: &'a StoredIdentity)
+        -> WebsiteChallengeFuture<'a>;
+}
+
+trait WebsiteChallengeClock: Send + Sync {
+    fn now(&self) -> std::time::Instant;
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+struct TokioWebsiteChallengeClock;
+
+impl WebsiteChallengeClock for TokioWebsiteChallengeClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+impl WebsiteChallengeApi for ProtocolClient {
+    fn create<'a>(
+        &'a self,
+        name: &'a str,
+        value: &'a str,
+        identity: &'a StoredIdentity,
+    ) -> WebsiteChallengeFuture<'a> {
+        Box::pin(async move {
+            self.website_acme_create(name, value, identity)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        uuid: &'a str,
+        identity: &'a StoredIdentity,
+    ) -> WebsiteChallengeFuture<'a> {
+        Box::pin(async move {
+            self.website_acme_get(uuid, identity)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+async fn publish_website_challenge<
+    A: WebsiteChallengeApi + ?Sized,
+    C: WebsiteChallengeClock + ?Sized,
+>(
+    api: &A,
+    identity: &StoredIdentity,
+    dns: &dyn DnsNetwork,
+    clock: &C,
+    name: &str,
+    value: &str,
+) -> Result<String, String> {
+    let created = api.create(name, value, identity).await?;
+    let uuid = created
+        .get("challengeUUID")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "website challenge response omitted challengeUUID".to_owned())?
+        .to_owned();
+    let deadline = clock.now() + Duration::from_secs(10 * 60);
+    let mut state = created
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_owned();
+    while state != "published" {
+        if matches!(state.as_str(), "failed" | "released") {
+            return Err(format!(
+                "DNS-01 challenge {state} by the platform DNS worker"
+            ));
+        }
+        if clock.now() > deadline {
+            return Err("DNS-01 challenge was not published in time".into());
+        }
+        clock.sleep(Duration::from_secs(5)).await;
+        let current = api.get(&uuid, identity).await?;
+        state = current
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_owned();
+    }
+    while !website_txt_visible(dns, name, value).await {
+        if clock.now() > deadline {
+            return Err("DNS-01 TXT is not visible on every authoritative nameserver".into());
+        }
+        clock.sleep(Duration::from_secs(5)).await;
+    }
+    Ok(uuid)
+}
+
+async fn issue_website_wildcard(
+    handler: &CertbotHandler,
+    base: &str,
+    email: &str,
+) -> Result<(), HandlerError> {
+    let response = handler
+        .helper
+        .call_with_timeout(
+            agent_rust_helper::Operation::WebsiteWildcardStart {
+                base: base.into(),
+                email: email.into(),
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(|error| HandlerError::Message(error.to_string()))?;
+    let run_id = response
+        .result
+        .and_then(|result| match result {
+            agent_rust_helper::ResultValue::Certbot(value) => value
+                .get("runId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .ok_or_else(|| HandlerError::Message("helper returned no wildcard run id".into()))?;
+    let mut open = BTreeMap::new();
+    let clock = TokioWebsiteChallengeClock;
+    let outcome = async {
+        loop {
+            let response = handler
+                .helper
+                .call_with_timeout(
+                    agent_rust_helper::Operation::WebsiteWildcardPoll {
+                        run_id: run_id.clone(),
+                    },
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|error| HandlerError::Message(error.to_string()))?;
+            let value = match response.result {
+                Some(agent_rust_helper::ResultValue::Certbot(value)) => value,
+                _ => {
+                    return Err(HandlerError::Message(
+                        "helper returned no wildcard poll".into(),
+                    ))
+                }
+            };
+            if let Some(requests) = value.get("requests").and_then(Value::as_array) {
+                let futures = requests.iter().filter_map(|request| {
+                    let id = request.get("id")?.as_str()?.to_owned();
+                    let name = request
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let challenge_value = request
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Some(async {
+                        let result = match (name, challenge_value) {
+                            (Some(name), Some(challenge_value)) => {
+                                publish_website_challenge(
+                                    &handler.client,
+                                    &handler.identity,
+                                    handler.dns.as_ref(),
+                                    &clock,
+                                    &name,
+                                    &challenge_value,
+                                )
+                                .await
+                            }
+                            _ => Err("invalid hook request".into()),
+                        };
+                        (id, result)
+                    })
+                });
+                for (id, result) in futures_util::future::join_all(futures).await {
+                    let (ok, message) = match result {
+                        Ok(uuid) => {
+                            open.insert(id.clone(), uuid);
+                            (true, String::new())
+                        }
+                        Err(error) => (false, error),
+                    };
+                    handler
+                        .helper
+                        .call_with_timeout(
+                            agent_rust_helper::Operation::WebsiteWildcardAnswer {
+                                run_id: run_id.clone(),
+                                id,
+                                ok,
+                                message: message.clone(),
+                            },
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        .map_err(|error| HandlerError::Message(error.to_string()))?;
+                    if !ok {
+                        return Err(HandlerError::Message(message));
+                    }
+                }
+            }
+            if let Some(cleanups) = value.get("cleanup").and_then(Value::as_array) {
+                for id in cleanups.iter().filter_map(Value::as_str) {
+                    if let Some(uuid) = open.remove(id) {
+                        let _ = handler
+                            .client
+                            .website_acme_release(&uuid, &handler.identity)
+                            .await;
+                    }
+                }
+            }
+            if let Some(code) = value.get("exitCode").and_then(Value::as_i64) {
+                if code != 0 {
+                    let excerpt = value
+                        .get("stderr")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .or_else(|| value.get("stdout").and_then(Value::as_str))
+                        .unwrap_or("certbot failed");
+                    return Err(HandlerError::Message(excerpt.to_owned()));
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok::<(), HandlerError>(())
+    }
+    .await;
+    for (_, uuid) in open {
+        if let Err(error) = handler
+            .client
+            .website_acme_release(&uuid, &handler.identity)
+            .await
+        {
+            eprintln!("warning: Website ACME release failed: {error}");
+        }
+    }
+    outcome
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for CertbotHandler {
+    fn id(&self) -> &'static str {
+        agent_rust_handlers_runtime::website_edge::CERTBOT_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        agent_rust_handlers_runtime::website_edge::CERTBOT_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let client = self.client.clone();
+        let identity = self.identity.clone();
+        let dns = self.dns.clone();
+        Box::pin(async move {
+            let command = job
+                .payload
+                .get("commandType")
+                .and_then(Value::as_str)
+                .or_else(|| job.payload.get("command").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            progress
+                .report("prepare", 10, Some("Certbot operation started."))
+                .await?;
+            let operation = match command.as_str() {
+                "certbot.certificate.issue" => agent_rust_helper::Operation::CertbotIssue {
+                    domain: agent_rust_handlers_runtime::nginx_edge::payload_string(
+                        &job.payload,
+                        "domain",
+                        "",
+                    ),
+                    email: agent_rust_handlers_runtime::nginx_edge::payload_string(
+                        &job.payload,
+                        "email",
+                        "",
+                    ),
+                },
+                "certbot.certificates.renew" => agent_rust_helper::Operation::CertbotRenew,
+                "certbot.certificate.inspect" => agent_rust_helper::Operation::CertbotInspect {
+                    domain: agent_rust_handlers_runtime::nginx_edge::payload_string(
+                        &job.payload,
+                        "domain",
+                        "",
+                    ),
+                },
+                "website.edge.ensure" => {
+                    let base = agent_rust_handlers_runtime::website_edge::website_base(
+                        &agent_rust_handlers_runtime::nginx_edge::payload_string(
+                            &job.payload,
+                            "base",
+                            "",
+                        ),
+                    )
+                    .map_err(|message| HandlerError::Coded {
+                        code: "CERTBOT_COMMAND_FAILED".into(),
+                        message,
+                    })?;
+                    let email = agent_rust_handlers_runtime::nginx_edge::payload_string(
+                        &job.payload,
+                        "email",
+                        "",
+                    );
+                    let handler = CertbotHandler {
+                        helper: helper.clone(),
+                        client: client.clone(),
+                        identity: identity.clone(),
+                        dns: dns.clone(),
+                    };
+                    let report = |status: &str, expires_at: Option<&str>, error: Option<&str>| {
+                        let body = serde_json::json!({
+                            "base": base.clone(),
+                            "status": status,
+                            "expiresAt": expires_at,
+                            "error": error,
+                        });
+                        let client = &client;
+                        let identity = &identity;
+                        async move {
+                            if let Err(report_error) =
+                                client.website_edge_certificate(&body, identity).await
+                            {
+                                eprintln!("warning: Website edge certificate report failed: {report_error}");
+                            }
+                        }
+                    };
+                    let result = async {
+                        let expiry = helper
+                            .call_with_timeout(
+                                agent_rust_helper::Operation::WebsiteEdgeExpiry {
+                                    base: base.clone(),
+                                },
+                                Duration::from_secs(30),
+                            )
+                            .await
+                            .map_err(|error| HandlerError::Message(error.to_string()))?;
+                        let mut expires_at = match expiry.result {
+                            Some(agent_rust_helper::ResultValue::Certbot(value)) => value
+                                .get("expiresAt")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            _ => None,
+                        };
+                        helper
+                            .call_with_timeout(
+                                agent_rust_helper::Operation::WebsiteEdgeActivate {
+                                    base: base.clone(),
+                                    ssl: expires_at.is_some(),
+                                },
+                                Duration::from_secs(180),
+                            )
+                            .await
+                            .map_err(|error| HandlerError::Message(error.to_string()))?;
+                        let mut issued = false;
+                        let renew = expires_at.as_deref().is_none_or(|value| {
+                            time::OffsetDateTime::parse(
+                                value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .map(|date| {
+                                (date - time::OffsetDateTime::now_utc()).whole_seconds()
+                                    < agent_rust_handlers_runtime::website_edge::WEBSITE_RENEW_BEFORE_SECS
+                            })
+                            .unwrap_or(true)
+                        });
+                        if renew {
+                            issue_website_wildcard(&handler, &base, &email).await?;
+                            let refreshed = helper
+                                .call_with_timeout(
+                                    agent_rust_helper::Operation::WebsiteEdgeExpiry {
+                                        base: base.clone(),
+                                    },
+                                    Duration::from_secs(30),
+                                )
+                                .await
+                                .map_err(|error| HandlerError::Message(error.to_string()))?;
+                            expires_at = match refreshed.result {
+                                Some(agent_rust_helper::ResultValue::Certbot(value)) => value
+                                    .get("expiresAt")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                _ => None,
+                            };
+                            if expires_at.is_none() {
+                                return Err(HandlerError::Message(format!(
+                                    "certbot finished without wildcard.{base}"
+                                )));
+                            }
+                            issued = true;
+                        }
+                        let edge = helper
+                            .call_with_timeout(
+                                agent_rust_helper::Operation::WebsiteEdgeActivate {
+                                    base: base.clone(),
+                                    ssl: true,
+                                },
+                                Duration::from_secs(180),
+                            )
+                            .await
+                            .map_err(|error| HandlerError::Message(error.to_string()))?;
+                        if issued
+                            && edge
+                                .result
+                                .as_ref()
+                                .and_then(|result| match result {
+                                    agent_rust_helper::ResultValue::Certbot(value) => value
+                                        .get("changed")
+                                        .and_then(Value::as_bool),
+                                    _ => None,
+                                })
+                                == Some(false)
+                        {
+                            helper
+                                .call_with_timeout(
+                                    agent_rust_helper::Operation::NginxEdge {
+                                        request: NginxEdgeRequest {
+                                            command: "nginx.edge.reload".into(),
+                                            domain: None,
+                                            domains: None,
+                                            root_domains: None,
+                                        },
+                                    },
+                                    Duration::from_secs(180),
+                                )
+                                .await
+                                .map_err(|error| HandlerError::Message(error.to_string()))?;
+                        }
+                        report("issued", expires_at.as_deref(), None).await;
+                        Ok(serde_json::json!({
+                            "base": base,
+                            "issued": issued,
+                            "expiresAt": expires_at,
+                            "path": edge.result.and_then(|result| match result {
+                                agent_rust_helper::ResultValue::Certbot(value) => value.get("path").cloned(),
+                                _ => None,
+                            }),
+                        }))
+                    }
+                    .await;
+                    match result {
+                        Ok(value) => return Ok(value),
+                        Err(error) => {
+                            let message = error.to_string().chars().take(500).collect::<String>();
+                            report("failed", None, Some(&message)).await;
+                            return Err(HandlerError::Coded {
+                                code: "CERTBOT_COMMAND_FAILED".into(),
+                                message,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(HandlerError::Coded {
+                        code: "CERTBOT_COMMAND_NOT_IMPLEMENTED".into(),
+                        message: format!(
+                            "{} is not implemented by this agent version.",
+                            if command.is_empty() {
+                                "unknown"
+                            } else {
+                                &command
+                            }
+                        ),
+                    })
+                }
+            };
+            let response = helper
+                .call_with_timeout(operation, Duration::from_secs(600))
+                .await
+                .map_err(|error| HandlerError::Coded {
+                    code: "CERTBOT_COMMAND_FAILED".into(),
+                    message: error.to_string(),
+                })?;
+            match response.result {
+                Some(agent_rust_helper::ResultValue::Certbot(value)) => {
+                    progress
+                        .report("complete", 100, Some("Certbot operation completed."))
+                        .await?;
+                    Ok(value)
+                }
+                _ => Err(HandlerError::Coded {
+                    code: "CERTBOT_COMMAND_FAILED".into(),
+                    message: "helper returned an unexpected certbot result".into(),
+                }),
+            }
+        })
+    }
+}
+
+struct WebsiteSiteHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    config: AgentConfig,
+    identity: StoredIdentity,
+}
+
+fn website_site_failed(command: &str, message: impl Into<String>) -> HandlerError {
+    HandlerError::Coded {
+        code: if command == "remove" {
+            "WEBSITE_SITE_REMOVE_FAILED"
+        } else {
+            "WEBSITE_SITE_INSTALL_FAILED"
+        }
+        .into(),
+        message: message.into().chars().take(500).collect(),
+    }
+}
+
+struct WebsiteSiteStagingGuard(std::path::PathBuf);
+
+impl Drop for WebsiteSiteStagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for WebsiteSiteHandler {
+    fn id(&self) -> &'static str {
+        agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        _progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let config = self.config.clone();
+        let identity = self.identity.clone();
+        Box::pin(async move {
+            let command = job
+                .payload
+                .get("commandType")
+                .and_then(Value::as_str)
+                .or_else(|| job.payload.get("command").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let outcome: Result<Value, String> = async {
+                let site = agent_rust_handlers_runtime::website_edge::website_site_command(
+                    &command,
+                    &job.payload,
+                    &config.api_base,
+                )?;
+                let archive = if site.artifact_url.is_empty() {
+                    None
+                } else {
+                    let dir = config
+                        .state_dir
+                        .join(format!("website-site-{}", uuid::Uuid::new_v4()));
+                    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                    let _guard = WebsiteSiteStagingGuard(dir.clone());
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                    let path = dir.join("site.tar.gz");
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(300))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let mut request = client.get(&site.artifact_url);
+                    let api_origin = reqwest::Url::parse(&config.api_base)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    let artifact_origin = reqwest::Url::parse(&site.artifact_url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    if api_origin.is_some() && api_origin == artifact_origin {
+                        request = request
+                            .bearer_auth(&identity.agent_token)
+                            .header("x-mnscloud-agent-uuid", &identity.agent_uuid);
+                    }
+                    let response = request.send().await.map_err(|e| e.to_string())?;
+                    if !response.status().is_success() {
+                        return Err(format!(
+                            "Website snapshot download returned HTTP {}",
+                            response.status()
+                        ));
+                    }
+                    let mut file = tokio::fs::File::create(&path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut stream = response.bytes_stream();
+                    let mut total = 0_u64;
+                    let mut hasher = Sha256::new();
+                    while let Some(chunk) = stream.next().await {
+                        let chunk = chunk.map_err(|e| e.to_string())?;
+                        total += chunk.len() as u64;
+                        if total
+                            > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
+                        {
+                            return Err("Website snapshot exceeds 100 MB".into());
+                        }
+                        hasher.update(&chunk);
+                        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                    }
+                    file.flush().await.map_err(|e| e.to_string())?;
+                    let actual = format!("{:x}", hasher.finalize());
+                    if actual != site.sha256 {
+                        return Err(format!("Website snapshot checksum mismatch: got {actual}"));
+                    }
+                    Some((path, _guard))
+                };
+                let response = helper
+                    .call_with_timeout(
+                        agent_rust_helper::Operation::WebsiteSite {
+                            command: command.clone(),
+                            site: site.site,
+                            version: site.version,
+                            sha256: site.sha256,
+                            hosts: site.hosts,
+                            archive: archive
+                                .as_ref()
+                                .map(|(path, _)| path.to_string_lossy().into_owned()),
+                        },
+                        Duration::from_secs(600),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                match response.result {
+                    Some(agent_rust_helper::ResultValue::WebsiteSite(value)) => Ok(value),
+                    _ => Err("helper returned an unexpected website.site result".into()),
+                }
+            }
+            .await;
+            outcome.map_err(|message| website_site_failed(&command, message))
+        })
+    }
 }
 
 impl agent_rust_handlers_base::CapabilityHandler for NginxEdgeHandler {
@@ -1314,7 +2017,7 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
     }
     let dns_network = Arc::new(RealDnsNetwork::new()?);
     registry.register(Arc::new(DnsProbeHandler::new(dns_network.clone())));
-    registry.register(Arc::new(DnsMonitorHandler::new(dns_network)));
+    registry.register(Arc::new(DnsMonitorHandler::new(dns_network.clone())));
     if dns_update_available() {
         registry.register(Arc::new(DnsUpdateDeclaration));
     }
@@ -1365,6 +2068,24 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         {
             eprintln!("ThemeDomain render revision update failed; vhosts kept. {error}");
         }
+        if certbot_available() {
+            registry.register(Arc::new(CertbotHandler {
+                helper: helper.clone(),
+                client: client.clone(),
+                identity: identity.clone(),
+                dns: dns_network.clone(),
+            }));
+        }
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode && website_site_available() {
+        registry.register(Arc::new(WebsiteSiteHandler {
+            helper: agent_rust_core::helper_client::HelperClient::new(
+                agent_rust_helper::DEFAULT_SOCKET,
+                Duration::from_secs(610),
+            ),
+            config: config.clone(),
+            identity: identity.clone(),
+        }));
     }
     if cfg!(target_os = "linux") && !config.shadow_mode {
         if verified_capability_file(
@@ -1710,6 +2431,38 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
 fn nginx_edge_available() -> bool {
     verified_capability_file(std::path::Path::new("/usr/sbin/nginx"), true)
         && verified_real_nginx_dir(std::path::Path::new("/etc/nginx/mnscloud"))
+}
+
+fn certbot_available() -> bool {
+    if !nginx_edge_available() {
+        return false;
+    }
+    let text = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH)
+        .unwrap_or_default();
+    let section = agent_rust_handlers_runtime::nginx_edge::ini_section(&text, "certbot");
+    let configured = section
+        .get("command")
+        .map(String::as_str)
+        .unwrap_or("certbot");
+    ["/usr/bin/certbot", "/snap/bin/certbot"]
+        .iter()
+        .any(|path| {
+            (configured == "certbot" || configured == *path)
+                && verified_capability_file(std::path::Path::new(path), true)
+        })
+}
+
+fn website_site_available() -> bool {
+    verified_capability_file(
+        std::path::Path::new("/opt/mnscloud/mnscloud-webapps/scripts/site-install.sh"),
+        true,
+    ) && verified_capability_file(
+        std::path::Path::new("/opt/mnscloud/mnscloud-webapps/scripts/site-remove.sh"),
+        true,
+    ) && verified_capability_file(
+        std::path::Path::new("/etc/mnscloud/webapps/webapps.env"),
+        false,
+    )
 }
 
 fn verified_real_nginx_dir(path: &std::path::Path) -> bool {
@@ -2859,5 +3612,17 @@ mod tests {
         load_or_create_enrollment_uuid(dir.path()).unwrap();
         clear_enrollment_uuid(dir.path()).unwrap();
         assert!(!enrollment_uuid_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn website_site_staging_guard_removes_directory_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("website-site-test");
+        fs::create_dir(&staging).unwrap();
+        {
+            let _guard = WebsiteSiteStagingGuard(staging.clone());
+            fs::write(staging.join("partial.tar.gz"), b"partial").unwrap();
+        }
+        assert!(!staging.exists());
     }
 }

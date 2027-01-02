@@ -94,6 +94,14 @@ impl DnsNetwork for RealDnsNetwork {
         timeout: Duration,
     ) -> DnsFuture<Vec<String>> {
         Box::pin(async move {
+            let server = server.or_else(|| {
+                std::fs::read_to_string("/etc/resolv.conf")
+                    .ok()?
+                    .lines()
+                    .find_map(|line| line.strip_prefix("nameserver "))
+                    .map(str::trim)
+                    .map(str::to_owned)
+            });
             time::timeout(timeout, resolve_dns(&name, typ, server.as_deref()))
                 .await
                 .map_err(|_| DnsError::Timeout)?
@@ -720,7 +728,9 @@ fn parse_dns_response(buf: &[u8], id: u16, name: &str, typ: &str) -> Result<Vec<
                     out.push(value);
                 }
             } else if typ == "NS" {
-                out.push("ns".into())
+                if let Ok((value, _)) = parse_dns_name(buf, pos) {
+                    out.push(value);
+                }
             }
         }
         pos += rdlen

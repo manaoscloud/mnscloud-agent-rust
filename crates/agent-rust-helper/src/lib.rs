@@ -40,6 +40,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tar::Archive;
@@ -177,6 +178,42 @@ pub enum Operation {
     },
     NginxEdgeRerender,
     NginxEdgeRenderRevision,
+    CertbotIssue {
+        domain: String,
+        email: String,
+    },
+    CertbotRenew,
+    CertbotInspect {
+        domain: String,
+    },
+    WebsiteEdgeExpiry {
+        base: String,
+    },
+    WebsiteEdgeActivate {
+        base: String,
+        ssl: bool,
+    },
+    WebsiteWildcardStart {
+        base: String,
+        email: String,
+    },
+    WebsiteWildcardPoll {
+        run_id: String,
+    },
+    WebsiteWildcardAnswer {
+        run_id: String,
+        id: String,
+        ok: bool,
+        message: String,
+    },
+    WebsiteSite {
+        command: String,
+        site: String,
+        version: String,
+        sha256: String,
+        hosts: Vec<String>,
+        archive: Option<String>,
+    },
     SchemaReleasePrepare {
         request: SchemaReconcileRequest,
     },
@@ -442,6 +479,8 @@ pub enum ResultValue {
     Housekeeping(Option<agent_rust_handlers_runtime::HousekeepingReport>),
     RuntimeReconcile(serde_json::Value),
     NginxEdge(serde_json::Value),
+    Certbot(serde_json::Value),
+    WebsiteSite(serde_json::Value),
     DatabasePrincipal(serde_json::Value),
     AuthenticationDatabasePrincipal(serde_json::Value),
     LogsRefresh(bool),
@@ -628,7 +667,10 @@ fn bounded_response(response: &Response) -> Response {
                     }
                 }
             }
-            ResultValue::RuntimeReconcile(_) | ResultValue::NginxEdge(_) => {}
+            ResultValue::RuntimeReconcile(_)
+            | ResultValue::NginxEdge(_)
+            | ResultValue::Certbot(_)
+            | ResultValue::WebsiteSite(_) => {}
             ResultValue::DatabasePrincipal(_) | ResultValue::AuthenticationDatabasePrincipal(_) => {
             }
             ResultValue::LogsRefresh(_) => {}
@@ -674,8 +716,12 @@ pub struct HelperConfig {
     pub request_deadline: Duration,
     pub version: String,
     pub watchdog_deadline_secs: u64,
+    pub website_wildcard_limit_secs: u64,
     pub systemctl_path: PathBuf,
     pub nginx_path: PathBuf,
+    pub certbot_path: PathBuf,
+    pub openssl_path: PathBuf,
+    pub website_acme_dir: PathBuf,
     pub os_release_path: PathBuf,
     pub apt_get_path: PathBuf,
     pub dpkg_query_path: PathBuf,
@@ -702,8 +748,12 @@ impl Default for HelperConfig {
             request_deadline: Duration::from_secs(5),
             version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
+            website_wildcard_limit_secs: 30 * 60,
             systemctl_path: "/usr/bin/systemctl".into(),
             nginx_path: "/usr/sbin/nginx".into(),
+            certbot_path: "/usr/bin/certbot".into(),
+            openssl_path: "/usr/bin/openssl".into(),
+            website_acme_dir: agent_rust_handlers_runtime::website_edge::WEBSITE_ACME_DIR.into(),
             os_release_path: "/etc/os-release".into(),
             apt_get_path: "/usr/bin/apt-get".into(),
             dpkg_query_path: "/usr/bin/dpkg-query".into(),
@@ -1162,6 +1212,73 @@ async fn execute(
                     Err((code, message)) => Response::error(code, message),
                 }
             }
+            Operation::CertbotIssue { domain, email } => {
+                match certbot_issue(&config, &domain, &email, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::CertbotRenew => match certbot_renew(&config, operation_deadline) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::CertbotInspect { domain } => match certbot_inspect(&config, &domain) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::WebsiteEdgeExpiry { base } => match website_edge_expiry(&config, &base) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::WebsiteEdgeActivate { base, ssl } => {
+                match website_edge_activate(&config, &base, ssl, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::WebsiteWildcardStart { base, email } => {
+                match website_wildcard_start(&config, &base, &email) {
+                    Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::WebsiteWildcardPoll { run_id } => {
+                match website_wildcard_poll(&config, &run_id) {
+                    Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::WebsiteWildcardAnswer {
+                run_id,
+                id,
+                ok,
+                message,
+            } => match website_wildcard_answer(&config, &run_id, &id, ok, &message) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::WebsiteSite {
+                command,
+                site,
+                version,
+                sha256,
+                hosts,
+                archive,
+            } => match website_site(
+                &config,
+                WebsiteSiteInput {
+                    command: &command,
+                    site: &site,
+                    version: &version,
+                    sha256: &sha256,
+                    hosts: &hosts,
+                    archive: archive.as_deref().map(Path::new),
+                },
+                operation_deadline,
+            ) {
+                Ok(value) => Response::ok(ResultValue::WebsiteSite(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
             Operation::SchemaReleasePrepare { request }
             | Operation::SchemaReconcile { request } => {
                 match schema_reconcile(&config, &request, operation_deadline) {
@@ -1629,6 +1746,718 @@ fn trusted_command(path: &Path) -> Result<(), (ErrorCode, String)> {
         ));
     }
     Ok(())
+}
+
+fn certbot_path(config: &HelperConfig) -> Result<PathBuf, (ErrorCode, String)> {
+    if config.certbot_path != Path::new("/usr/bin/certbot") {
+        trusted_command(&config.certbot_path)?;
+        return Ok(config.certbot_path.clone());
+    }
+    let text = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH)
+        .unwrap_or_default();
+    let configured = agent_rust_handlers_runtime::nginx_edge::ini_section(&text, "certbot")
+        .remove("command")
+        .unwrap_or_else(|| "certbot".into());
+    let path = match configured.as_str() {
+        "certbot" => ["/usr/bin/certbot", "/snap/bin/certbot"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
+        "/usr/bin/certbot" | "/snap/bin/certbot" => Some(configured.into()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "certbot executable is not allowlisted".into(),
+        )
+    })?;
+    trusted_command(&path)?;
+    Ok(path)
+}
+
+fn certbot_run(
+    config: &HelperConfig,
+    args: &[String],
+    deadline: Instant,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    let path = certbot_path(config)?;
+    run_bounded_until(config, &path, args, deadline, false)
+}
+
+fn output_text(bytes: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(bytes).chars().take(limit).collect()
+}
+
+fn certbot_issue(
+    config: &HelperConfig,
+    domain: &str,
+    email: &str,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let domain = agent_rust_handlers_runtime::nginx_edge::validate_domain(domain)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    if email.trim().is_empty() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Certificate email is required.".into(),
+        ));
+    }
+    let request = NginxEdgeRequest {
+        command: "nginx.edge.domain.activate".into(),
+        domain: Some(domain.clone()),
+        domains: None,
+        root_domains: None,
+    };
+    nginx_edge_operation(config, &request, deadline)?;
+    let nginx = load_nginx_edge_config()?;
+    let args = vec![
+        "certonly".into(),
+        "--webroot".into(),
+        "-w".into(),
+        nginx.acme_root,
+        "-d".into(),
+        domain.clone(),
+        "--email".into(),
+        email.trim().into(),
+        "--agree-tos".into(),
+        "--non-interactive".into(),
+        "--keep-until-expiring".into(),
+    ];
+    let output = certbot_run(config, &args, deadline)?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            output_text(
+                if output.stderr.is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                },
+                2_000,
+            ),
+        ));
+    }
+    nginx_edge_operation(config, &request, deadline)?;
+    let path =
+        agent_rust_handlers_runtime::nginx_edge::config_path(&load_nginx_edge_config()?, &domain);
+    Ok(
+        serde_json::json!({"domain": domain, "path": path, "sslEnabled": true, "email": email.trim(), "stdout": output_text(&output.stdout, MAX_OUTPUT_BYTES)}),
+    )
+}
+
+fn certbot_renew(config: &HelperConfig, deadline: Instant) -> Result<Value, (ErrorCode, String)> {
+    let nginx = load_nginx_edge_config()?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    let (_, test_args) = configured_nginx_command_with_inputs(config, false, &inputs)?;
+    let (_, reload_args) = configured_nginx_command_with_inputs(config, true, &inputs)?;
+    let fixed = format!(
+        "{} && {}",
+        test_args
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
+        reload_args
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let args = vec![
+        "renew".into(),
+        "--webroot".into(),
+        "-w".into(),
+        nginx.acme_root,
+        "--deploy-hook".into(),
+        fixed,
+    ];
+    let output = certbot_run(config, &args, deadline)?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            output_text(
+                if output.stderr.is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                },
+                2_000,
+            ),
+        ));
+    }
+    Ok(
+        serde_json::json!({"stdout": output_text(&output.stdout, MAX_OUTPUT_BYTES), "stderr": output_text(&output.stderr, MAX_OUTPUT_BYTES)}),
+    )
+}
+
+fn certbot_inspect(_config: &HelperConfig, domain: &str) -> Result<Value, (ErrorCode, String)> {
+    let domain = agent_rust_handlers_runtime::nginx_edge::validate_domain(domain)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let nginx = load_nginx_edge_config()?;
+    Ok(
+        serde_json::json!({"domain": domain, "sslEnabled": agent_rust_handlers_runtime::nginx_edge::has_certificate(&nginx.ssl_live_dir, &domain), "livePath": format!("{}/{domain}", nginx.ssl_live_dir.trim_end_matches('/')), "renewalPath": format!("{}/{domain}.conf", nginx.ssl_renewal_dir.trim_end_matches('/'))}),
+    )
+}
+
+struct WildcardRun {
+    id: String,
+    base: String,
+    dir: PathBuf,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    child: std::process::Child,
+    started: Instant,
+}
+
+static WILDCARD_RUN: OnceLock<Mutex<Option<WildcardRun>>> = OnceLock::new();
+
+/// Serializes the tests that use the process-wide wildcard run slot.
+#[cfg(test)]
+static WILDCARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn wildcard_run() -> &'static Mutex<Option<WildcardRun>> {
+    WILDCARD_RUN.get_or_init(|| Mutex::new(None))
+}
+
+fn bounded_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn prepare_website_acme_dir(config: &HelperConfig) -> Result<PathBuf, (ErrorCode, String)> {
+    let dir = &config.website_acme_dir;
+    ensure_nginx_directory(dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let metadata = fs::symlink_metadata(dir)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if !metadata.file_type().is_dir() || metadata.uid() != 0 {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "website ACME directory must be a root-owned directory".into(),
+        ));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let hook = dir.join("hook.sh");
+    for entry in
+        fs::read_dir(dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        if entry.file_name() != "hook.sh" {
+            fs::remove_file(entry.path())
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        }
+    }
+    let script = agent_rust_handlers_runtime::website_edge::website_acme_hook_script();
+    if let Ok(metadata) = fs::symlink_metadata(&hook) {
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            fs::remove_file(&hook)
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        }
+    }
+    let temporary = dir.join(format!(".hook.sh.tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new();
+    file.write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = file
+        .open(&temporary)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.write_all(script.as_bytes())
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    fs::rename(&temporary, &hook)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    Ok(hook)
+}
+
+fn website_edge_expiry(config: &HelperConfig, base: &str) -> Result<Value, (ErrorCode, String)> {
+    let base = agent_rust_handlers_runtime::website_edge::website_base(base)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let nginx = load_nginx_edge_config()?;
+    let path = Path::new(&nginx.ssl_live_dir)
+        .join(
+            agent_rust_handlers_runtime::website_edge::wildcard_cert_name(&base)
+                .map_err(|message| (ErrorCode::InvalidRequest, message))?,
+        )
+        .join("fullchain.pem");
+    if !path.is_file() {
+        return Ok(serde_json::json!({"expiresAt": null}));
+    }
+    trusted_command(&config.openssl_path)?;
+    let output = Command::new(&config.openssl_path)
+        .args(["x509", "-enddate", "-noout", "-in"])
+        .arg(&path)
+        .output()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if !output.status.success() {
+        return Err((ErrorCode::OperationFailed, output_text(&output.stderr, 500)));
+    }
+    let expires = agent_rust_handlers_runtime::website_edge::parse_openssl_end_date(&output_text(
+        &output.stdout,
+        2_000,
+    ))
+    .ok_or_else(|| {
+        (
+            ErrorCode::OperationFailed,
+            "invalid openssl certificate date".into(),
+        )
+    })?;
+    Ok(
+        serde_json::json!({"expiresAt": expires.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()}),
+    )
+}
+
+fn website_edge_activate(
+    config: &HelperConfig,
+    base: &str,
+    ssl: bool,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let base = agent_rust_handlers_runtime::website_edge::website_base(base)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    let nginx = load_nginx_edge_config_with_inputs(&inputs)?;
+    let path =
+        agent_rust_handlers_runtime::nginx_edge::website_config_file(&nginx.website_dir, &base)
+            .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let rendered = agent_rust_handlers_runtime::nginx_edge::render_website_edge(&nginx, &base, ssl)
+        .map_err(|message| (ErrorCode::OperationFailed, message))?;
+    for directory in [&nginx.website_dir, &nginx.acme_root] {
+        ensure_nginx_directory(Path::new(directory))
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    }
+    let previous = read_optional_nginx_file(Path::new(&path))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    if previous.as_deref() == Some(rendered.as_bytes()) {
+        return Ok(serde_json::json!({"path": path, "changed": false}));
+    }
+    apply_nginx_change_with_inputs(
+        config,
+        &nginx,
+        vec![(PathBuf::from(&path), Some(rendered.into_bytes()))],
+        deadline,
+        true,
+        &inputs,
+    )?;
+    Ok(serde_json::json!({"path": path, "changed": true}))
+}
+
+fn website_wildcard_start(
+    config: &HelperConfig,
+    base: &str,
+    email: &str,
+) -> Result<Value, (ErrorCode, String)> {
+    let base = agent_rust_handlers_runtime::website_edge::website_base(base)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let mut active = wildcard_run().lock().map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "wildcard run lock poisoned".into(),
+        )
+    })?;
+    if let Some(run) = active.as_mut() {
+        let exited = run
+            .child
+            .try_wait()
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+            .is_some();
+        if exited
+            || run.started.elapsed() >= Duration::from_secs(config.website_wildcard_limit_secs)
+        {
+            if !exited {
+                let _ = killpg(Pid::from_raw(run.child.id() as i32), Signal::SIGKILL);
+                let _ = run.child.wait();
+            }
+            *active = None;
+        } else {
+            return Err((
+                ErrorCode::OperationFailed,
+                "a wildcard certbot run is already in progress".into(),
+            ));
+        }
+    }
+    let hook = prepare_website_acme_dir(config)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let stdout = config.website_acme_dir.join(format!("stdout.{id}"));
+    let stderr = config.website_acme_dir.join(format!("stderr.{id}"));
+    let stdout_file =
+        File::create(&stdout).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let stderr_file =
+        File::create(&stderr).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let args = agent_rust_handlers_runtime::website_edge::certbot_wildcard_args(
+        &base,
+        &hook.to_string_lossy(),
+        Some(email),
+    )
+    .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let path = certbot_path(config)?;
+    let setsid = Path::new("/usr/bin/setsid");
+    trusted_command(setsid)?;
+    let child = Command::new(setsid)
+        .arg(&path)
+        .args(&args)
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let child_pid = child.id();
+    *active = Some(WildcardRun {
+        id: id.clone(),
+        base,
+        dir: config.website_acme_dir.clone(),
+        stdout,
+        stderr,
+        child,
+        started: Instant::now(),
+    });
+    let run_id = id.clone();
+    let limit = Duration::from_secs(config.website_wildcard_limit_secs);
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let Ok(mut active) = wildcard_run().lock() else {
+            return;
+        };
+        let Some(run) = active.as_mut().filter(|run| run.id == run_id) else {
+            return;
+        };
+        if run.child.try_wait().ok().flatten().is_none() {
+            let _ = killpg(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
+            let _ = run.child.wait();
+        }
+    });
+    Ok(serde_json::json!({"runId": id}))
+}
+
+fn atomic_answer(path: &Path, content: &str) -> Result<(), (ErrorCode, String)> {
+    let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    fs::rename(temporary, path).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))
+}
+
+fn website_wildcard_poll(
+    config: &HelperConfig,
+    run_id: &str,
+) -> Result<Value, (ErrorCode, String)> {
+    let mut active = wildcard_run().lock().map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "wildcard run lock poisoned".into(),
+        )
+    })?;
+    let run = active
+        .as_mut()
+        .ok_or_else(|| (ErrorCode::NotFound, "wildcard run not found".into()))?;
+    if run.id != run_id {
+        return Err((ErrorCode::NotFound, "wildcard run not found".into()));
+    }
+    if run.started.elapsed() >= Duration::from_secs(config.website_wildcard_limit_secs)
+        && run.child.try_wait().ok().flatten().is_none()
+    {
+        let _ = killpg(Pid::from_raw(run.child.id() as i32), Signal::SIGKILL);
+        let _ = run.child.wait();
+    }
+    let mut requests = Vec::new();
+    for entry in
+        fs::read_dir(&run.dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_prefix("req.") else {
+            continue;
+        };
+        if !bounded_id(id) {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        let _ = fs::remove_file(entry.path());
+        match agent_rust_handlers_runtime::website_edge::parse_hook_request(&text, &run.base) {
+            Ok((name, value)) => {
+                requests.push(serde_json::json!({"id": id, "name": name, "value": value}))
+            }
+            Err(message) => {
+                atomic_answer(
+                    &run.dir.join(format!("err.{id}")),
+                    &format!("{}\n", message.chars().take(500).collect::<String>()),
+                )?;
+                requests.push(serde_json::json!({"id": id, "error": message}));
+            }
+        }
+    }
+    let mut cleanup = Vec::new();
+    for entry in
+        fs::read_dir(&run.dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_prefix("cleanup.") else {
+            continue;
+        };
+        if !bounded_id(id) {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
+        cleanup.push(id.to_owned());
+    }
+    let exit_code = run
+        .child
+        .try_wait()
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+        .map(|status| status.code().unwrap_or(-1));
+    let stdout = output_text(&fs::read(&run.stdout).unwrap_or_default(), 2_000);
+    let stderr = output_text(&fs::read(&run.stderr).unwrap_or_default(), 2_000);
+    let result = serde_json::json!({"requests": requests, "cleanup": cleanup, "exitCode": exit_code, "stdout": stdout, "stderr": stderr});
+    if exit_code.is_some() {
+        *active = None;
+    }
+    Ok(result)
+}
+
+fn website_wildcard_answer(
+    _config: &HelperConfig,
+    run_id: &str,
+    id: &str,
+    ok: bool,
+    message: &str,
+) -> Result<Value, (ErrorCode, String)> {
+    if !bounded_id(id) {
+        return Err((ErrorCode::InvalidRequest, "invalid hook request id".into()));
+    }
+    let active = wildcard_run().lock().map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "wildcard run lock poisoned".into(),
+        )
+    })?;
+    let run = active
+        .as_ref()
+        .filter(|run| run.id == run_id)
+        .ok_or_else(|| (ErrorCode::NotFound, "wildcard run not found".into()))?;
+    let path = run.dir.join(if ok {
+        format!("ok.{id}")
+    } else {
+        format!("err.{id}")
+    });
+    let content = if ok {
+        "ok\n".to_owned()
+    } else {
+        format!("{}\n", message.chars().take(500).collect::<String>())
+    };
+    atomic_answer(&path, &content)?;
+    Ok(serde_json::json!({"id": id, "ok": ok}))
+}
+
+struct WebsiteSiteInput<'a> {
+    command: &'a str,
+    site: &'a str,
+    version: &'a str,
+    sha256: &'a str,
+    hosts: &'a [String],
+    archive: Option<&'a Path>,
+}
+
+struct RemoveDirectoryOnDrop(PathBuf);
+
+impl Drop for RemoveDirectoryOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_website_archive(source: &Path, target: &Path) -> Result<(), (ErrorCode, String)> {
+    let src = open_verified_regular_file(source)?;
+    let stat = fstat(&src).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    if stat.st_size < 0
+        || stat.st_size as u64
+            > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "Website snapshot exceeds 100 MB".into(),
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut dst = options
+        .open(target)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let copied = io::copy(
+        &mut src
+            .take(agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES + 1),
+        &mut dst,
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if copied > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "Website snapshot exceeds 100 MB".into(),
+        ));
+    }
+    dst.sync_all()
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
+}
+
+fn website_site(
+    config: &HelperConfig,
+    input: WebsiteSiteInput<'_>,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let script_name = if input.command == "install" {
+        "site-install.sh"
+    } else if input.command == "remove" {
+        "site-remove.sh"
+    } else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!("Unknown website site command: {}", input.command),
+        ));
+    };
+    if input.site.len() != 32 || !input.site.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Website site id must be 32 hex characters".into(),
+        ));
+    }
+    if input.command == "install" {
+        if input.version.is_empty()
+            || input.version.len() > 64
+            || !input.version.bytes().enumerate().all(|(index, byte)| {
+                (index == 0 && byte.is_ascii_alphanumeric())
+                    || (index > 0
+                        && (byte.is_ascii_alphanumeric()
+                            || byte == b'.'
+                            || byte == b'_'
+                            || byte == b'-'))
+            })
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot version is invalid".into(),
+            ));
+        }
+        if input.sha256.len() != 64
+            || !input.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || input.sha256.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot SHA-256 is invalid".into(),
+            ));
+        }
+        if input.hosts.is_empty()
+            || input.hosts.len() > 20
+            || input
+                .hosts
+                .iter()
+                .any(|host| agent_rust_handlers_runtime::nginx_edge::validate_domain(host).is_err())
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot hosts are invalid".into(),
+            ));
+        }
+    }
+    let script = Path::new("/opt/mnscloud/mnscloud-webapps/scripts").join(script_name);
+    trusted_command(&script).map_err(|_| {
+        (
+            ErrorCode::NotFound,
+            format!("{script_name} is missing; update mnscloud-webapps first"),
+        )
+    })?;
+    let work = config
+        .root_state_dir
+        .join(format!("website-site-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&work).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let _work_guard = RemoveDirectoryOnDrop(work.clone());
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let result = (|| {
+        let mut args = vec![
+            script.to_string_lossy().into_owned(),
+            "--env".into(),
+            "/etc/mnscloud/webapps/webapps.env".into(),
+            "--site".into(),
+            input.site.into(),
+        ];
+        if input.command == "install" {
+            args.extend([
+                "--version".into(),
+                input.version.into(),
+                "--sha256".into(),
+                input.sha256.into(),
+            ]);
+            for host in input.hosts {
+                args.extend(["--host".into(), host.clone()]);
+            }
+            let source = input.archive.ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "Website snapshot archive is required".into(),
+                )
+            })?;
+            let target = work.join("site.tar.gz");
+            copy_website_archive(source, &target)?;
+            let actual = sha256_file(&target)?;
+            if actual != input.sha256 {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    format!("Website snapshot checksum mismatch: got {actual}"),
+                ));
+            }
+            args.extend(["--archive".into(), target.to_string_lossy().into_owned()]);
+        }
+        let output = run_bounded_until(config, Path::new("/bin/bash"), &args, deadline, false)?;
+        if !output.status.success() {
+            return Err((
+                ErrorCode::OperationFailed,
+                output_text(
+                    if output.stderr.is_empty() {
+                        &output.stdout
+                    } else {
+                        &output.stderr
+                    },
+                    2_000,
+                ),
+            ));
+        }
+        Ok(
+            serde_json::json!({"command": input.command, "output": output_text(&output.stdout, 2_000)}),
+        )
+    })();
+    result
+}
+
+fn sha256_file(path: &Path) -> Result<String, (ErrorCode, String)> {
+    let mut file = File::open(path).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let size = file
+            .read(&mut buf)
+            .map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buf[..size]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn verify_nginx_ancestors(path: &Path) -> Result<(), (ErrorCode, String)> {
@@ -2127,6 +2956,10 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::NginxEdge { .. }
             | Operation::NginxEdgeRerender
             | Operation::NginxEdgeRenderRevision
+            | Operation::CertbotIssue { .. }
+            | Operation::CertbotRenew
+            | Operation::CertbotInspect { .. }
+            | Operation::WebsiteSite { .. }
             | Operation::SchemaReleasePrepare { .. }
             | Operation::SchemaReconcile { .. }
             | Operation::DatabasePrincipal { .. }
@@ -10280,5 +11113,171 @@ mod framing_tests {
             .unwrap(),
             "https://github.com/manaoscloud/mnscloud-api.git"
         );
+    }
+
+    #[test]
+    fn website_hook_round_trip_uses_root_owned_state() {
+        let _serial = WILDCARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-acme-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let certbot = temp.path().join("certbot");
+        fs::write(
+            &certbot,
+            "#!/bin/sh\nset -eu\nhook=\"${6% auth}\"\nCERTBOT_DOMAIN=\"*.example.com\" CERTBOT_VALIDATION=\"ABCDEFGHIJKLMNOPQRST\" \"$hook\" auth\ncleanup=\"${8% cleanup}\"\nCERTBOT_VALIDATION=\"ABCDEFGHIJKLMNOPQRST\" \"$cleanup\" cleanup\n",
+        )
+        .unwrap();
+        fs::set_permissions(&certbot, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = HelperConfig {
+            certbot_path: certbot,
+            website_acme_dir: temp.path().join("acme"),
+            ..Default::default()
+        };
+        let started = website_wildcard_start(&config, "example.com", "").unwrap();
+        let run_id = started["runId"].as_str().unwrap();
+        let mut pending = website_wildcard_poll(&config, run_id).unwrap();
+        for _ in 0..100 {
+            if pending["requests"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            pending = website_wildcard_poll(&config, run_id).unwrap();
+        }
+        let request = &pending["requests"][0];
+        assert_eq!(request["name"], "_acme-challenge.example.com");
+        website_wildcard_answer(&config, run_id, request["id"].as_str().unwrap(), true, "")
+            .unwrap();
+        // The hook checks for its answer once a second; cleanup ids may arrive in any poll.
+        let mut cleanup = 0;
+        let mut finished = website_wildcard_poll(&config, run_id).unwrap();
+        for _ in 0..100 {
+            cleanup += finished["cleanup"].as_array().map_or(0, Vec::len);
+            if finished["exitCode"].is_number() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            finished = website_wildcard_poll(&config, run_id).unwrap();
+        }
+        assert_eq!(cleanup, 1);
+        assert_eq!(finished["exitCode"], 0);
+        assert_eq!(
+            fs::metadata(config.website_acme_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn website_site_revalidates_version_and_hosts() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let config = HelperConfig::default();
+        let hosts = vec!["example.com".to_owned()];
+        let invalid_version = WebsiteSiteInput {
+            command: "install",
+            site: "0123456789abcdef0123456789abcdef",
+            version: "../bad",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hosts: &hosts,
+            archive: None,
+        };
+        assert!(website_site(&config, invalid_version, Instant::now()).is_err());
+        let invalid_hosts = vec!["bad host".to_owned()];
+        let invalid_host = WebsiteSiteInput {
+            command: "install",
+            site: "0123456789abcdef0123456789abcdef",
+            version: "v1",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hosts: &invalid_hosts,
+            archive: None,
+        };
+        assert!(website_site(&config, invalid_host, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn website_archive_copy_refuses_over_cap() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-archive-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let source = temp.path().join("source.tar.gz");
+        File::create(&source)
+            .unwrap()
+            .set_len(agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES + 1)
+            .unwrap();
+        let target = temp.path().join("copy.tar.gz");
+        assert!(copy_website_archive(&source, &target).is_err());
+    }
+
+    #[test]
+    fn wildcard_start_reaps_exited_and_watchdog_kills_runs() {
+        let _serial = WILDCARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-watchdog-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let certbot = temp.path().join("certbot");
+        fs::write(&certbot, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&certbot, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = HelperConfig {
+            certbot_path: certbot,
+            website_acme_dir: temp.path().join("acme"),
+            website_wildcard_limit_secs: 1,
+            ..Default::default()
+        };
+        let first = website_wildcard_start(&config, "example.com", "").unwrap();
+        assert!(website_wildcard_start(&config, "example.com", "").is_err());
+        std::thread::sleep(Duration::from_millis(1_200));
+        let second = website_wildcard_start(&config, "example.com", "").unwrap();
+        assert_ne!(first["runId"], second["runId"]);
+        std::thread::sleep(Duration::from_millis(1_200));
+        let third = website_wildcard_start(&config, "example.com", "").unwrap();
+        std::thread::sleep(Duration::from_millis(1_200));
+        let _ = website_wildcard_poll(&config, third["runId"].as_str().unwrap());
+    }
+
+    #[test]
+    fn website_acme_dir_rejects_symlinked_ancestor() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-ancestor-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let config = HelperConfig {
+            website_acme_dir: link.join("acme"),
+            ..Default::default()
+        };
+        assert!(prepare_website_acme_dir(&config).is_err());
     }
 }

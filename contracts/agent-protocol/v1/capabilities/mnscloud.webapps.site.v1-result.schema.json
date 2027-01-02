@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["command","output"],"properties":{"command":{"enum":["install","remove"]},"output":{"type":"string","maxLength":2000}},"additionalProperties":false}

@@ -100,6 +100,46 @@ impl ProtocolClient {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+    async fn request<R: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        identity: Option<&StoredIdentity>,
+    ) -> Result<R, ClientError> {
+        let response = self
+            .client
+            .request(method, format!("{}/api/v1{}", self.base, path))
+            .headers(Self::headers(identity))
+            .timeout(self.timeout)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?.to_vec();
+        if bytes.len() > JSON_RESPONSE_LIMIT {
+            return Err(ClientError::BodyTooLarge(JSON_RESPONSE_LIMIT));
+        }
+        if !status.is_success() {
+            return Err(ClientError::Http {
+                status,
+                message: String::from_utf8_lossy(&bytes).chars().take(500).collect(),
+            });
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    async fn get<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        identity: Option<&StoredIdentity>,
+    ) -> Result<R, ClientError> {
+        self.request(reqwest::Method::GET, path, identity).await
+    }
+    async fn delete<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        identity: Option<&StoredIdentity>,
+    ) -> Result<R, ClientError> {
+        self.request(reqwest::Method::DELETE, path, identity).await
+    }
     pub async fn enroll(&self, body: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
         self.post("/agent/enroll", body, None).await
     }
@@ -240,6 +280,61 @@ impl ProtocolClient {
             format!("/agent/jobs/{}/fail", body.job_uuid)
         };
         self.post(&path, body, Some(identity)).await
+    }
+
+    pub async fn website_acme_create(
+        &self,
+        name: &str,
+        value: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let response: serde_json::Value = self
+            .post(
+                "/agent/website/acme-challenges",
+                &serde_json::json!({"name": name, "value": value}),
+                Some(identity),
+            )
+            .await?;
+        Ok(response.get("data").cloned().unwrap_or(response))
+    }
+
+    pub async fn website_acme_get(
+        &self,
+        uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let response: serde_json::Value = self
+            .get(
+                &format!("/agent/website/acme-challenges/{uuid}"),
+                Some(identity),
+            )
+            .await?;
+        Ok(response.get("data").cloned().unwrap_or(response))
+    }
+
+    pub async fn website_acme_release(
+        &self,
+        uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let response: serde_json::Value = self
+            .delete(
+                &format!("/agent/website/acme-challenges/{uuid}"),
+                Some(identity),
+            )
+            .await?;
+        Ok(response.get("data").cloned().unwrap_or(response))
+    }
+
+    pub async fn website_edge_certificate(
+        &self,
+        body: &serde_json::Value,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        let response: serde_json::Value = self
+            .post("/agent/website/edge-certificates", body, Some(identity))
+            .await?;
+        Ok(response.get("data").cloned().unwrap_or(response))
     }
 
     #[allow(clippy::too_many_arguments)]
