@@ -11,6 +11,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::{io, time::Duration};
 
 pub const JSON_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+pub const IMPLEMENTATION_HEADER: &str = "x-mnscloud-agent-implementation";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -24,11 +25,37 @@ pub enum ClientError {
     Decode(#[from] serde_json::Error),
 }
 
+impl ClientError {
+    pub fn is_implementation_fenced(&self) -> bool {
+        matches!(
+            self,
+            Self::Http { status, message }
+                if *status == StatusCode::CONFLICT
+                    && message.contains("AGENT_IMPLEMENTATION_FENCED")
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct ProtocolClient {
     client: Client,
     base: String,
     timeout: Duration,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationStatus {
+    pub agent_uuid: String,
+    pub implementation: String,
+    pub migration_state: String,
+    pub migration_uuid: Option<String>,
+    pub migration_source: Option<String>,
+    pub migration_target: Option<String>,
+    pub draining: bool,
+    pub implementation_fenced: bool,
+    pub last_heartbeat_at: Option<String>,
+    pub in_flight_count: u64,
 }
 
 impl ProtocolClient {
@@ -63,8 +90,14 @@ impl ProtocolClient {
             if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", identity.agent_token)) {
                 headers.insert(AUTHORIZATION, value);
             }
+            headers.insert(IMPLEMENTATION_HEADER, HeaderValue::from_static("rust"));
         }
         headers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headers_for_test(identity: Option<&StoredIdentity>) -> HeaderMap {
+        Self::headers(identity)
     }
     async fn post<T: Serialize, R: DeserializeOwned>(
         &self,
@@ -148,7 +181,96 @@ impl ProtocolClient {
         body: &HeartbeatRequest,
         identity: &StoredIdentity,
     ) -> Result<serde_json::Value, ClientError> {
-        self.post("/agent/heartbeat", body, Some(identity)).await
+        let mut body = body.clone();
+        body.implementation = Some("rust".to_owned());
+        self.post("/agent/heartbeat", &body, Some(identity)).await
+    }
+
+    async fn migration_post(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        let response: serde_json::Value = self.post(path, &body, Some(identity)).await?;
+        serde_json::from_value(
+            response
+                .get("data")
+                .cloned()
+                .unwrap_or(response),
+        )
+        .map_err(ClientError::Decode)
+    }
+
+    pub async fn migration_drain(
+        &self,
+        target_implementation: &str,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        self.migration_post(
+            "/agent/migration/drain",
+            serde_json::json!({"targetImplementation": target_implementation}),
+            identity,
+        )
+        .await
+    }
+
+    pub async fn migration_status(
+        &self,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        let response: serde_json::Value = self.get("/agent/migration/status", Some(identity)).await?;
+        serde_json::from_value(
+            response
+                .get("data")
+                .cloned()
+                .unwrap_or(response),
+        )
+        .map_err(ClientError::Decode)
+    }
+
+    pub async fn migration_activate(
+        &self,
+        migration_uuid: &str,
+        expected_implementation: &str,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        self.migration_post(
+            "/agent/migration/activate",
+            serde_json::json!({
+                "migrationUUID": migration_uuid,
+                "expectedImplementation": expected_implementation
+            }),
+            identity,
+        )
+        .await
+    }
+
+    pub async fn migration_revert(
+        &self,
+        migration_uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        self.migration_post(
+            "/agent/migration/revert",
+            serde_json::json!({"migrationUUID": migration_uuid}),
+            identity,
+        )
+        .await
+    }
+
+    pub async fn migration_finish(
+        &self,
+        migration_uuid: &str,
+        implementation: &str,
+        identity: &StoredIdentity,
+    ) -> Result<MigrationStatus, ClientError> {
+        self.migration_post(
+            "/agent/migration/finish",
+            serde_json::json!({"migrationUUID": migration_uuid, "implementation": implementation}),
+            identity,
+        )
+        .await
     }
     pub async fn inventory(
         &self,
@@ -558,5 +680,11 @@ mod tests {
                 .await,
             Err(ClientError::BodyTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn authenticated_headers_fence_rust_implementation() {
+        let headers = ProtocolClient::headers_for_test(Some(&identity()));
+        assert_eq!(headers.get(IMPLEMENTATION_HEADER).unwrap(), "rust");
     }
 }

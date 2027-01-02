@@ -43,6 +43,8 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+mod migration;
+
 const AGENT_VERSION: &str = env!("MNSCLOUD_AGENT_VERSION");
 const FILESYSTEM_ROOTS: [&str; 3] = [
     "/var/lib/mnscloud/files",
@@ -820,7 +822,8 @@ impl agent_rust_handlers_base::CapabilityHandler for WebsiteSiteHandler {
                     if api_origin.is_some() && api_origin == artifact_origin {
                         request = request
                             .bearer_auth(&identity.agent_token)
-                            .header("x-mnscloud-agent-uuid", &identity.agent_uuid);
+                            .header("x-mnscloud-agent-uuid", &identity.agent_uuid)
+                            .header("x-mnscloud-agent-implementation", "rust");
                     }
                     let response = request.send().await.map_err(|e| e.to_string())?;
                     if !response.status().is_success() {
@@ -1729,8 +1732,22 @@ enum Command {
         #[arg(long, default_value = "/etc/mnscloud/agent-rust/agent.conf")]
         config: String,
     },
-    Migrate,
-    RollbackToDeno,
+    Migrate {
+        #[arg(long, default_value = "/etc/mnscloud/agent-rust/agent.conf")]
+        config: String,
+        #[arg(long, default_value_t = 1800)]
+        drain_timeout_secs: u64,
+        #[arg(long, default_value_t = 180)]
+        health_timeout_secs: u64,
+    },
+    RollbackToDeno {
+        #[arg(long, default_value = "/etc/mnscloud/agent-rust/agent.conf")]
+        config: String,
+        #[arg(long, default_value_t = 1800)]
+        drain_timeout_secs: u64,
+        #[arg(long, default_value_t = 180)]
+        health_timeout_secs: u64,
+    },
     Version,
 }
 
@@ -1778,6 +1795,34 @@ fn main() {
                     eprintln!("self-update failed: {error}");
                     std::process::exit(2);
                 }
+            }
+        }
+        Command::Migrate {
+            config,
+            drain_timeout_secs,
+            health_timeout_secs,
+        } => {
+            let options = migration::Options {
+                drain_timeout: Duration::from_secs(drain_timeout_secs),
+                health_timeout: Duration::from_secs(health_timeout_secs),
+            };
+            if let Err(error) = migration::run_migrate(&config, options) {
+                eprintln!("migrate failed: {error}");
+                std::process::exit(2);
+            }
+        }
+        Command::RollbackToDeno {
+            config,
+            drain_timeout_secs,
+            health_timeout_secs,
+        } => {
+            let options = migration::Options {
+                drain_timeout: Duration::from_secs(drain_timeout_secs),
+                health_timeout: Duration::from_secs(health_timeout_secs),
+            };
+            if let Err(error) = migration::run_rollback_to_deno(&config, options) {
+                eprintln!("rollback-to-deno failed: {error}");
+                std::process::exit(2);
             }
         }
         _ => {
@@ -2484,6 +2529,9 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         let heartbeat_response = match client.heartbeat(&request, &identity).await {
             Ok(response) => response,
             Err(e) => {
+                if e.is_implementation_fenced() {
+                    eprintln!("agent implementation fenced by server during heartbeat; backing off until the fence clears");
+                }
                 if backoff_or_shutdown(&mut failures, "heartbeat", &e).await {
                     return Ok(());
                 }
@@ -2673,6 +2721,9 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         let lease = match lease {
             Ok(lease) => lease,
             Err(e) => {
+                if e.is_implementation_fenced() {
+                    eprintln!("agent implementation fenced by server during job lease; backing off until the fence clears");
+                }
                 if backoff_or_shutdown(&mut failures, "job lease", &e).await {
                     return Ok(());
                 }

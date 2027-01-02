@@ -110,6 +110,7 @@ impl ApiPackageSource {
         if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", self.identity.agent_token)) {
             headers.insert(AUTHORIZATION, value);
         }
+        headers.insert("x-mnscloud-agent-implementation", HeaderValue::from_static("rust"));
         headers
     }
 
