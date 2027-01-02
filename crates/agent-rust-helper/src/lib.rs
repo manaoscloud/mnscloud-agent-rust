@@ -1460,6 +1460,11 @@ fn nginx_edge_operation(
                 ),
             )
             .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+            // Deno activate creates the ThemeDomain and ACME directories when missing.
+            for dir in [&nginx_config.config_dir, &nginx_config.acme_root] {
+                ensure_nginx_directory(Path::new(dir))
+                    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            }
             apply_nginx_change(
                 config,
                 &nginx_config,
@@ -1732,6 +1737,10 @@ fn render_theme_changes(
 }
 
 fn collect_theme_domains(config: &NginxEdgeConfig) -> Result<Vec<String>, (ErrorCode, String)> {
+    // A missing directory means no vhost yet (Deno: NotFound -> []); never create it here.
+    if fs::symlink_metadata(&config.config_dir).is_err() {
+        return Ok(Vec::new());
+    }
     ensure_nginx_directory(Path::new(&config.config_dir))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     let mut domains = Vec::new();
@@ -1765,16 +1774,11 @@ fn apply_nginx_change(
     deadline: Instant,
     reload: bool,
 ) -> Result<(), (ErrorCode, String)> {
-    for path in [
-        &nginx_paths.config_dir,
-        &nginx_paths.website_dir,
-        &nginx_paths.acme_root,
-        &nginx_paths.ssl_live_dir,
-        &nginx_paths.ssl_archive_dir,
-        &nginx_paths.ssl_renewal_dir,
-    ] {
-        ensure_nginx_directory(Path::new(path))
-            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    // Nothing to write: Deno returns before testing nginx. Each target's parent is verified (and
+    // created 0755 when missing) by ensure_nginx_target; certificate directories are left to certbot.
+    let _ = nginx_paths;
+    if changes.is_empty() {
+        return Ok(());
     }
     let mut snapshots = Vec::with_capacity(changes.len());
     for (path, _) in &changes {
@@ -1936,6 +1940,10 @@ fn rerender_edge_vhosts(
 }
 
 fn collect_website_bases(config: &NginxEdgeConfig) -> Result<Vec<String>, (ErrorCode, String)> {
+    // A missing directory means no vhost yet (Deno: NotFound -> []); never create it here.
+    if fs::symlink_metadata(&config.website_dir).is_err() {
+        return Ok(Vec::new());
+    }
     ensure_nginx_directory(Path::new(&config.website_dir))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     let mut bases = Vec::new();
@@ -2067,6 +2075,13 @@ fn ensure_nginx_directory(path: &Path) -> io::Result<()> {
         match fs::symlink_metadata(current) {
             Ok(metadata) => {
                 check_nginx_directory_metadata(current, &metadata)?;
+                // Every existing ancestor up to `/` must be a root-owned real directory too.
+                let mut ancestor = current.parent();
+                while let Some(directory) = ancestor {
+                    let metadata = fs::symlink_metadata(directory)?;
+                    check_nginx_directory_metadata(directory, &metadata)?;
+                    ancestor = directory.parent();
+                }
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
