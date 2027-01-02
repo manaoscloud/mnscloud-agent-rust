@@ -688,6 +688,26 @@ struct WebsiteSiteHandler {
     identity: StoredIdentity,
 }
 
+fn website_site_failed(command: &str, message: impl Into<String>) -> HandlerError {
+    HandlerError::Coded {
+        code: if command == "remove" {
+            "WEBSITE_SITE_REMOVE_FAILED"
+        } else {
+            "WEBSITE_SITE_INSTALL_FAILED"
+        }
+        .into(),
+        message: message.into().chars().take(500).collect(),
+    }
+}
+
+struct WebsiteSiteStagingGuard(std::path::PathBuf);
+
+impl Drop for WebsiteSiteStagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl agent_rust_handlers_base::CapabilityHandler for WebsiteSiteHandler {
     fn id(&self) -> &'static str {
         agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_JOB_TYPE
@@ -712,121 +732,94 @@ impl agent_rust_handlers_base::CapabilityHandler for WebsiteSiteHandler {
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let site = agent_rust_handlers_runtime::website_edge::website_site_command(
-                &command,
-                &job.payload,
-                &config.api_base,
-            )
-            .map_err(|message| HandlerError::Coded {
-                code: if command == "remove" {
-                    "WEBSITE_SITE_REMOVE_FAILED"
+            let outcome: Result<Value, String> = async {
+                let site = agent_rust_handlers_runtime::website_edge::website_site_command(
+                    &command,
+                    &job.payload,
+                    &config.api_base,
+                )?;
+                let archive = if site.artifact_url.is_empty() {
+                    None
                 } else {
-                    "WEBSITE_SITE_INSTALL_FAILED"
-                }
-                .into(),
-                message,
-            })?;
-            let archive = if site.artifact_url.is_empty() {
-                None
-            } else {
-                let dir = config
-                    .state_dir
-                    .join(format!("website-site-{}", uuid::Uuid::new_v4()));
-                tokio::fs::create_dir_all(&dir)
-                    .await
-                    .map_err(|e| HandlerError::Message(e.to_string()))?;
-                let path = dir.join("site.tar.gz");
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(300))
-                    .build()
-                    .map_err(|e| HandlerError::Message(e.to_string()))?;
-                let mut request = client.get(&site.artifact_url);
-                let api_origin = reqwest::Url::parse(&config.api_base)
-                    .ok()
-                    .map(|u| u.origin().ascii_serialization());
-                let artifact_origin = reqwest::Url::parse(&site.artifact_url)
-                    .ok()
-                    .map(|u| u.origin().ascii_serialization());
-                if api_origin.is_some() && api_origin == artifact_origin {
-                    request = request
-                        .bearer_auth(&identity.agent_token)
-                        .header("x-mnscloud-agent-uuid", &identity.agent_uuid);
-                }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|e| HandlerError::Message(e.to_string()))?;
-                if !response.status().is_success() {
-                    return Err(HandlerError::Message(format!(
-                        "Website snapshot download returned HTTP {}",
-                        response.status()
-                    )));
-                }
-                let mut file = tokio::fs::File::create(&path)
-                    .await
-                    .map_err(|e| HandlerError::Message(e.to_string()))?;
-                let mut stream = response.bytes_stream();
-                let mut total = 0_u64;
-                let mut hasher = Sha256::new();
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(|e| HandlerError::Message(e.to_string()))?;
-                    total += chunk.len() as u64;
-                    if total
-                        > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
-                    {
-                        return Err(HandlerError::Message(
-                            "Website snapshot exceeds 100 MB".into(),
+                    let dir = config
+                        .state_dir
+                        .join(format!("website-site-{}", uuid::Uuid::new_v4()));
+                    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                    let _guard = WebsiteSiteStagingGuard(dir.clone());
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                    let path = dir.join("site.tar.gz");
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(300))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let mut request = client.get(&site.artifact_url);
+                    let api_origin = reqwest::Url::parse(&config.api_base)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    let artifact_origin = reqwest::Url::parse(&site.artifact_url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    if api_origin.is_some() && api_origin == artifact_origin {
+                        request = request
+                            .bearer_auth(&identity.agent_token)
+                            .header("x-mnscloud-agent-uuid", &identity.agent_uuid);
+                    }
+                    let response = request.send().await.map_err(|e| e.to_string())?;
+                    if !response.status().is_success() {
+                        return Err(format!(
+                            "Website snapshot download returned HTTP {}",
+                            response.status()
                         ));
                     }
-                    hasher.update(&chunk);
-                    file.write_all(&chunk)
+                    let mut file = tokio::fs::File::create(&path)
                         .await
-                        .map_err(|e| HandlerError::Message(e.to_string()))?;
-                }
-                file.flush()
+                        .map_err(|e| e.to_string())?;
+                    let mut stream = response.bytes_stream();
+                    let mut total = 0_u64;
+                    let mut hasher = Sha256::new();
+                    while let Some(chunk) = stream.next().await {
+                        let chunk = chunk.map_err(|e| e.to_string())?;
+                        total += chunk.len() as u64;
+                        if total
+                            > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
+                        {
+                            return Err("Website snapshot exceeds 100 MB".into());
+                        }
+                        hasher.update(&chunk);
+                        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                    }
+                    file.flush().await.map_err(|e| e.to_string())?;
+                    let actual = format!("{:x}", hasher.finalize());
+                    if actual != site.sha256 {
+                        return Err(format!("Website snapshot checksum mismatch: got {actual}"));
+                    }
+                    Some((path, _guard))
+                };
+                let response = helper
+                    .call_with_timeout(
+                        agent_rust_helper::Operation::WebsiteSite {
+                            command: command.clone(),
+                            site: site.site,
+                            version: site.version,
+                            sha256: site.sha256,
+                            hosts: site.hosts,
+                            archive: archive
+                                .as_ref()
+                                .map(|(path, _)| path.to_string_lossy().into_owned()),
+                        },
+                        Duration::from_secs(600),
+                    )
                     .await
-                    .map_err(|e| HandlerError::Message(e.to_string()))?;
-                if format!("{:x}", hasher.finalize()) != site.sha256 {
-                    return Err(HandlerError::Message(
-                        "Website snapshot checksum mismatch".into(),
-                    ));
+                    .map_err(|error| error.to_string())?;
+                match response.result {
+                    Some(agent_rust_helper::ResultValue::WebsiteSite(value)) => Ok(value),
+                    _ => Err("helper returned an unexpected website.site result".into()),
                 }
-                Some(path)
-            };
-            let response = helper
-                .call_with_timeout(
-                    agent_rust_helper::Operation::WebsiteSite {
-                        command: command.clone(),
-                        site: site.site,
-                        version: site.version,
-                        sha256: site.sha256,
-                        hosts: site.hosts,
-                        archive: archive.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    },
-                    Duration::from_secs(600),
-                )
-                .await
-                .map_err(|error| HandlerError::Coded {
-                    code: if command == "remove" {
-                        "WEBSITE_SITE_REMOVE_FAILED"
-                    } else {
-                        "WEBSITE_SITE_INSTALL_FAILED"
-                    }
-                    .into(),
-                    message: error.to_string().chars().take(500).collect(),
-                })?;
-            match response.result {
-                Some(agent_rust_helper::ResultValue::WebsiteSite(value)) => Ok(value),
-                _ => Err(HandlerError::Coded {
-                    code: if command == "remove" {
-                        "WEBSITE_SITE_REMOVE_FAILED"
-                    } else {
-                        "WEBSITE_SITE_INSTALL_FAILED"
-                    }
-                    .into(),
-                    message: "helper returned an unexpected website.site result".into(),
-                }),
             }
+            .await;
+            outcome.map_err(|message| website_site_failed(&command, message))
         })
     }
 }
@@ -3619,5 +3612,17 @@ mod tests {
         load_or_create_enrollment_uuid(dir.path()).unwrap();
         clear_enrollment_uuid(dir.path()).unwrap();
         assert!(!enrollment_uuid_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn website_site_staging_guard_removes_directory_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("website-site-test");
+        fs::create_dir(&staging).unwrap();
+        {
+            let _guard = WebsiteSiteStagingGuard(staging.clone());
+            fs::write(staging.join("partial.tar.gz"), b"partial").unwrap();
+        }
+        assert!(!staging.exists());
     }
 }

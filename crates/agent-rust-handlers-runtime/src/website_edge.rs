@@ -10,6 +10,12 @@ pub const WEBSITE_RENEW_BEFORE_SECS: i64 = 30 * 24 * 60 * 60;
 pub const WEBSITE_SITE_MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const WEBSITE_ACME_DIR: &str = "/var/lib/mnscloud-agent-rust/website-acme";
 
+/// Normalizes the configured API base to its origin/base, matching ProtocolClient.
+pub fn normalize_api_base(value: &str) -> &str {
+    let value = value.trim_end_matches('/');
+    value.strip_suffix("/api/v1").unwrap_or(value)
+}
+
 pub fn website_base(value: &str) -> Result<String, String> {
     crate::nginx_edge::validate_domain(value).map_err(|_| format!("Invalid website base: {value}"))
 }
@@ -144,16 +150,24 @@ pub fn website_site_command(
         return Err(format!("Unknown website site command: {command}"));
     }
     let version = text("version");
-    let sha256 = text("sha256").to_ascii_lowercase();
+    let sha256 = text("sha256");
     if version.is_empty()
         || version.len() > 64
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        || !version.bytes().enumerate().all(|(index, byte)| {
+            (index == 0 && byte.is_ascii_alphanumeric())
+                || (index > 0
+                    && (byte.is_ascii_alphanumeric()
+                        || byte == b'.'
+                        || byte == b'_'
+                        || byte == b'-'))
+        })
     {
         return Err("Website snapshot version is invalid".into());
     }
-    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if sha256.len() != 64
+        || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha256.bytes().any(|b| b.is_ascii_uppercase())
+    {
         return Err("Website snapshot SHA-256 is invalid".into());
     }
     let snapshot = text("snapshot");
@@ -166,8 +180,8 @@ pub fn website_site_command(
         text("artifactUrl")
     } else {
         format!(
-            "{}/agent/website/snapshots/{snapshot}",
-            api_base.trim_end_matches('/')
+            "{}/api/v1/agent/website/snapshots/{snapshot}",
+            normalize_api_base(api_base)
         )
     };
     let parsed =
@@ -280,5 +294,28 @@ mod tests {
         assert!(website_site_command("install", &payload, "https://api.example").is_ok());
         let bad = serde_json::json!({"site":"0123456789abcdef0123456789abcdef","version":"v1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifactUrl":"https://u:p@example.com/site","hosts":["shop.example.com"]});
         assert!(website_site_command("install", &bad, "https://api.example").is_err());
+    }
+
+    #[test]
+    fn site_snapshot_url_normalizes_api_base() {
+        let payload = serde_json::json!({
+            "site": "0123456789abcdef0123456789abcdef",
+            "version": "v1",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "snapshot": "fedcba9876543210fedcba9876543210",
+            "hosts": ["shop.example.com"]
+        });
+        for base in [
+            "https://x.example",
+            "https://x.example/",
+            "https://x.example/api/v1",
+        ] {
+            assert_eq!(
+                website_site_command("install", &payload, base)
+                    .unwrap()
+                    .artifact_url,
+                "https://x.example/api/v1/agent/website/snapshots/fedcba9876543210fedcba9876543210"
+            );
+        }
     }
 }

@@ -716,6 +716,7 @@ pub struct HelperConfig {
     pub request_deadline: Duration,
     pub version: String,
     pub watchdog_deadline_secs: u64,
+    pub website_wildcard_limit_secs: u64,
     pub systemctl_path: PathBuf,
     pub nginx_path: PathBuf,
     pub certbot_path: PathBuf,
@@ -747,6 +748,7 @@ impl Default for HelperConfig {
             request_deadline: Duration::from_secs(5),
             version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
+            website_wildcard_limit_secs: 30 * 60,
             systemctl_path: "/usr/bin/systemctl".into(),
             nginx_path: "/usr/sbin/nginx".into(),
             certbot_path: "/usr/bin/certbot".into(),
@@ -1910,6 +1912,10 @@ struct WildcardRun {
 
 static WILDCARD_RUN: OnceLock<Mutex<Option<WildcardRun>>> = OnceLock::new();
 
+/// Serializes the tests that use the process-wide wildcard run slot.
+#[cfg(test)]
+static WILDCARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn wildcard_run() -> &'static Mutex<Option<WildcardRun>> {
     WILDCARD_RUN.get_or_init(|| Mutex::new(None))
 }
@@ -1920,7 +1926,7 @@ fn bounded_id(value: &str) -> bool {
 
 fn prepare_website_acme_dir(config: &HelperConfig) -> Result<PathBuf, (ErrorCode, String)> {
     let dir = &config.website_acme_dir;
-    fs::create_dir_all(dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    ensure_nginx_directory(dir).map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     let metadata = fs::symlink_metadata(dir)
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     if !metadata.file_type().is_dir() || metadata.uid() != 0 {
@@ -1948,8 +1954,18 @@ fn prepare_website_acme_dir(config: &HelperConfig) -> Result<PathBuf, (ErrorCode
                 .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
         }
     }
-    let temporary = dir.join("hook.sh.tmp");
-    fs::write(&temporary, script)
+    let temporary = dir.join(format!(".hook.sh.tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new();
+    file.write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = file
+        .open(&temporary)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.write_all(script.as_bytes())
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.sync_all()
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o700))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
@@ -2043,11 +2059,26 @@ fn website_wildcard_start(
             "wildcard run lock poisoned".into(),
         )
     })?;
-    if active.is_some() {
-        return Err((
-            ErrorCode::OperationFailed,
-            "a wildcard certbot run is already in progress".into(),
-        ));
+    if let Some(run) = active.as_mut() {
+        let exited = run
+            .child
+            .try_wait()
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+            .is_some();
+        if exited
+            || run.started.elapsed() >= Duration::from_secs(config.website_wildcard_limit_secs)
+        {
+            if !exited {
+                let _ = killpg(Pid::from_raw(run.child.id() as i32), Signal::SIGKILL);
+                let _ = run.child.wait();
+            }
+            *active = None;
+        } else {
+            return Err((
+                ErrorCode::OperationFailed,
+                "a wildcard certbot run is already in progress".into(),
+            ));
+        }
     }
     let hook = prepare_website_acme_dir(config)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -2073,6 +2104,7 @@ fn website_wildcard_start(
         .stderr(stderr_file)
         .spawn()
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let child_pid = child.id();
     *active = Some(WildcardRun {
         id: id.clone(),
         base,
@@ -2082,12 +2114,38 @@ fn website_wildcard_start(
         child,
         started: Instant::now(),
     });
+    let run_id = id.clone();
+    let limit = Duration::from_secs(config.website_wildcard_limit_secs);
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let Ok(mut active) = wildcard_run().lock() else {
+            return;
+        };
+        let Some(run) = active.as_mut().filter(|run| run.id == run_id) else {
+            return;
+        };
+        if run.child.try_wait().ok().flatten().is_none() {
+            let _ = killpg(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
+            let _ = run.child.wait();
+        }
+    });
     Ok(serde_json::json!({"runId": id}))
 }
 
 fn atomic_answer(path: &Path, content: &str) -> Result<(), (ErrorCode, String)> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, content)
+    let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    file.sync_all()
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
@@ -2095,7 +2153,7 @@ fn atomic_answer(path: &Path, content: &str) -> Result<(), (ErrorCode, String)> 
 }
 
 fn website_wildcard_poll(
-    _config: &HelperConfig,
+    config: &HelperConfig,
     run_id: &str,
 ) -> Result<Value, (ErrorCode, String)> {
     let mut active = wildcard_run().lock().map_err(|_| {
@@ -2110,7 +2168,7 @@ fn website_wildcard_poll(
     if run.id != run_id {
         return Err((ErrorCode::NotFound, "wildcard run not found".into()));
     }
-    if run.started.elapsed() >= Duration::from_secs(30 * 60)
+    if run.started.elapsed() >= Duration::from_secs(config.website_wildcard_limit_secs)
         && run.child.try_wait().ok().flatten().is_none()
     {
         let _ = killpg(Pid::from_raw(run.child.id() as i32), Signal::SIGKILL);
@@ -2215,6 +2273,47 @@ struct WebsiteSiteInput<'a> {
     archive: Option<&'a Path>,
 }
 
+struct RemoveDirectoryOnDrop(PathBuf);
+
+impl Drop for RemoveDirectoryOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_website_archive(source: &Path, target: &Path) -> Result<(), (ErrorCode, String)> {
+    let src = open_verified_regular_file(source)?;
+    let stat = fstat(&src).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    if stat.st_size < 0
+        || stat.st_size as u64
+            > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
+    {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "Website snapshot exceeds 100 MB".into(),
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut dst = options
+        .open(target)
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let copied = io::copy(
+        &mut src
+            .take(agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES + 1),
+        &mut dst,
+    )
+    .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    if copied > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES {
+        return Err((
+            ErrorCode::VerificationFailed,
+            "Website snapshot exceeds 100 MB".into(),
+        ));
+    }
+    dst.sync_all()
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))
+}
+
 fn website_site(
     config: &HelperConfig,
     input: WebsiteSiteInput<'_>,
@@ -2236,6 +2335,45 @@ fn website_site(
             "Website site id must be 32 hex characters".into(),
         ));
     }
+    if input.command == "install" {
+        if input.version.is_empty()
+            || input.version.len() > 64
+            || !input.version.bytes().enumerate().all(|(index, byte)| {
+                (index == 0 && byte.is_ascii_alphanumeric())
+                    || (index > 0
+                        && (byte.is_ascii_alphanumeric()
+                            || byte == b'.'
+                            || byte == b'_'
+                            || byte == b'-'))
+            })
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot version is invalid".into(),
+            ));
+        }
+        if input.sha256.len() != 64
+            || !input.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || input.sha256.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot SHA-256 is invalid".into(),
+            ));
+        }
+        if input.hosts.is_empty()
+            || input.hosts.len() > 20
+            || input
+                .hosts
+                .iter()
+                .any(|host| agent_rust_handlers_runtime::nginx_edge::validate_domain(host).is_err())
+        {
+            return Err((
+                ErrorCode::InvalidRequest,
+                "Website snapshot hosts are invalid".into(),
+            ));
+        }
+    }
     let script = Path::new("/opt/mnscloud/mnscloud-webapps/scripts").join(script_name);
     trusted_command(&script).map_err(|_| {
         (
@@ -2247,6 +2385,9 @@ fn website_site(
         .root_state_dir
         .join(format!("website-site-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&work).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let _work_guard = RemoveDirectoryOnDrop(work.clone());
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
     let result = (|| {
         let mut args = vec![
             script.to_string_lossy().into_owned(),
@@ -2272,26 +2413,7 @@ fn website_site(
                 )
             })?;
             let target = work.join("site.tar.gz");
-            let mut src = open_verified_regular_file(source)?;
-            let stat = fstat(&src).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
-            if stat.st_size < 0
-                || stat.st_size as u64
-                    > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
-            {
-                return Err((
-                    ErrorCode::VerificationFailed,
-                    "Website snapshot exceeds 100 MB".into(),
-                ));
-            }
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600);
-            let mut dst = options
-                .open(&target)
-                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            io::copy(&mut src, &mut dst)
-                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
-            dst.sync_all()
-                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            copy_website_archive(source, &target)?;
             let actual = sha256_file(&target)?;
             if actual != input.sha256 {
                 return Err((
@@ -2319,7 +2441,6 @@ fn website_site(
             serde_json::json!({"command": input.command, "output": output_text(&output.stdout, 2_000)}),
         )
     })();
-    let _ = fs::remove_dir_all(&work);
     result
 }
 
@@ -10996,6 +11117,9 @@ mod framing_tests {
 
     #[test]
     fn website_hook_round_trip_uses_root_owned_state() {
+        let _serial = WILDCARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !nix::unistd::geteuid().is_root() {
             return;
         }
@@ -11054,5 +11178,106 @@ mod framing_tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn website_site_revalidates_version_and_hosts() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let config = HelperConfig::default();
+        let hosts = vec!["example.com".to_owned()];
+        let invalid_version = WebsiteSiteInput {
+            command: "install",
+            site: "0123456789abcdef0123456789abcdef",
+            version: "../bad",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hosts: &hosts,
+            archive: None,
+        };
+        assert!(website_site(&config, invalid_version, Instant::now()).is_err());
+        let invalid_hosts = vec!["bad host".to_owned()];
+        let invalid_host = WebsiteSiteInput {
+            command: "install",
+            site: "0123456789abcdef0123456789abcdef",
+            version: "v1",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hosts: &invalid_hosts,
+            archive: None,
+        };
+        assert!(website_site(&config, invalid_host, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn website_archive_copy_refuses_over_cap() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-archive-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let source = temp.path().join("source.tar.gz");
+        File::create(&source)
+            .unwrap()
+            .set_len(agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES + 1)
+            .unwrap();
+        let target = temp.path().join("copy.tar.gz");
+        assert!(copy_website_archive(&source, &target).is_err());
+    }
+
+    #[test]
+    fn wildcard_start_reaps_exited_and_watchdog_kills_runs() {
+        let _serial = WILDCARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-watchdog-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let certbot = temp.path().join("certbot");
+        fs::write(&certbot, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&certbot, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = HelperConfig {
+            certbot_path: certbot,
+            website_acme_dir: temp.path().join("acme"),
+            website_wildcard_limit_secs: 1,
+            ..Default::default()
+        };
+        let first = website_wildcard_start(&config, "example.com", "").unwrap();
+        assert!(website_wildcard_start(&config, "example.com", "").is_err());
+        std::thread::sleep(Duration::from_millis(1_200));
+        let second = website_wildcard_start(&config, "example.com", "").unwrap();
+        assert_ne!(first["runId"], second["runId"]);
+        std::thread::sleep(Duration::from_millis(1_200));
+        let third = website_wildcard_start(&config, "example.com", "").unwrap();
+        std::thread::sleep(Duration::from_millis(1_200));
+        let _ = website_wildcard_poll(&config, third["runId"].as_str().unwrap());
+    }
+
+    #[test]
+    fn website_acme_dir_rejects_symlinked_ancestor() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-website-ancestor-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let config = HelperConfig {
+            website_acme_dir: link.join("acme"),
+            ..Default::default()
+        };
+        assert!(prepare_website_acme_dir(&config).is_err());
     }
 }
