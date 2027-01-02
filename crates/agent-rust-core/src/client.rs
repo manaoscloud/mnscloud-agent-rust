@@ -245,6 +245,19 @@ impl ProtocolClient {
         )
         .await
     }
+    pub async fn authentication_lifecycle_report(
+        &self,
+        job_uuid: &str,
+        lease_uuid: &str,
+        identity: &StoredIdentity,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.post(
+            &format!("/authentication/runtime/installations/{job_uuid}/report"),
+            &serde_json::json!({"state": "failed", "leaseUUID": lease_uuid}),
+            Some(identity),
+        )
+        .await
+    }
     pub async fn progress(
         &self,
         body: &ProgressRequest,

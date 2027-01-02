@@ -50,6 +50,13 @@ const FILESYSTEM_ROOTS: [&str; 3] = [
     "/var/spool/asterisk/monitor",
 ];
 const DNS_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-dns/scripts/update-dns.sh";
+const AUTHENTICATION_LIFECYCLE_JOB_TYPE: &str = "authentication.server.lifecycle";
+const AUTHENTICATION_LIFECYCLE_CAPABILITY: &str = "mnscloud.authentication.lifecycle.v1";
+const ISP_EDGE_CAPABILITY: &str = "network.access.provision.v1";
+const ISP_EDGE_UPDATE_SCRIPT: &str = "/opt/mnscloud/mnscloud-isp-edge/scripts/update-isp-edge.sh";
+const ISP_EDGE_ENV_PATH: &str = "/etc/mnscloud/isp-edge.env";
+const OPENVAULT_TLS_GENERATE: &str = "openvault.tls.generate";
+const OPENVAULT_TLS_ROTATE: &str = "openvault.tls.rotate";
 
 fn dns_update_available() -> bool {
     let Ok(metadata) = fs::symlink_metadata(DNS_UPDATE_SCRIPT) else {
@@ -58,10 +65,59 @@ fn dns_update_available() -> bool {
     metadata.file_type().is_file()
 }
 
+fn isp_edge_available() -> bool {
+    isp_edge_available_at(
+        std::path::Path::new(ISP_EDGE_UPDATE_SCRIPT),
+        std::path::Path::new(ISP_EDGE_ENV_PATH),
+    )
+}
+
+fn isp_edge_available_at(script: &std::path::Path, env: &std::path::Path) -> bool {
+    verified_capability_file(script, true)
+        && fs::read_to_string(env).is_ok_and(|text| {
+            agent_rust_handlers_runtime::nginx_edge::parse_key_value_env(&text)
+                .get("ISP_EDGE_ENABLED")
+                .is_some_and(|value| value.trim() == "1")
+        })
+}
+
+fn adapter_api_base(value: &str) -> String {
+    value
+        .trim_end_matches('/')
+        .strip_suffix("/api/v1")
+        .unwrap_or(value)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn authentication_lifecycle_request(
+    job_uuid: &str,
+    payload: &Value,
+) -> Option<(String, String, String)> {
+    let action = payload.get("action").and_then(Value::as_str)?;
+    let server_uuid = payload.get("serverUUID").and_then(Value::as_str)?;
+    let lease_uuid = payload.get("leaseUUID").and_then(Value::as_str)?;
+    if !matches!(action, "rotate" | "uninstall")
+        || !database_principal::valid_uuid(job_uuid)
+        || !database_principal::valid_uuid(server_uuid)
+        || !database_principal::valid_uuid(lease_uuid)
+    {
+        return None;
+    }
+    Some((
+        action.to_owned(),
+        server_uuid.to_owned(),
+        lease_uuid.to_owned(),
+    ))
+}
+
 fn runtime_product_available(product: RuntimeProduct) -> bool {
     let Some(spec) = product_spec(product) else {
         return false;
     };
+    if product == RuntimeProduct::Openvault {
+        return verified_capability_file(std::path::Path::new(spec.update_script), true);
+    }
     fs::symlink_metadata(spec.update_script)
         .map(|metadata| metadata.file_type().is_file())
         .unwrap_or(false)
@@ -939,6 +995,173 @@ struct AuthenticationDatabaseHandler {
     helper: agent_rust_core::helper_client::HelperClient,
     client: ProtocolClient,
     identity: StoredIdentity,
+}
+
+struct AuthenticationLifecycleHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    client: ProtocolClient,
+    identity: StoredIdentity,
+    api_base: String,
+}
+
+struct OpenVaultTlsHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+    rotate: bool,
+}
+
+fn openvault_tls_result(
+    value: Value,
+    secret_server_uuid: &str,
+    rotate: bool,
+) -> Result<Value, HandlerError> {
+    let mut result = match value {
+        Value::Object(result) => result,
+        _ => {
+            return Err(HandlerError::Coded {
+                code: "CYBER_COMMAND_FAILED".into(),
+                message: "OpenVault TLS result was not an object".into(),
+            })
+        }
+    };
+    result.insert(
+        "secretServerUUID".into(),
+        Value::String(secret_server_uuid.into()),
+    );
+    result.insert(
+        "command".into(),
+        Value::String(
+            if rotate {
+                OPENVAULT_TLS_ROTATE
+            } else {
+                OPENVAULT_TLS_GENERATE
+            }
+            .into(),
+        ),
+    );
+    result.insert("status".into(), Value::String("success".into()));
+    Ok(Value::Object(result))
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for AuthenticationLifecycleHandler {
+    fn id(&self) -> &'static str {
+        AUTHENTICATION_LIFECYCLE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        AUTHENTICATION_LIFECYCLE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        _progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let client = self.client.clone();
+        let identity = self.identity.clone();
+        let api_base = self.api_base.clone();
+        Box::pin(async move {
+            let Some((action, server_uuid, lease_uuid)) =
+                authentication_lifecycle_request(&job.job_uuid, &job.payload)
+            else {
+                // Deno ignores an unknown action; a known action with invalid identifiers is
+                // reported as failed so the installation does not wait for its lease to expire.
+                let action = job.payload.get("action").and_then(Value::as_str);
+                let lease = job.payload.get("leaseUUID").and_then(Value::as_str);
+                if let (Some("rotate" | "uninstall"), Some(lease)) = (action, lease) {
+                    let _ = client
+                        .authentication_lifecycle_report(&job.job_uuid, lease, &identity)
+                        .await;
+                    eprintln!(
+                        "warn: Authentication lifecycle request was invalid. jobUUID={}",
+                        job.job_uuid
+                    );
+                }
+                return Ok(serde_json::json!({"__reported": true}));
+            };
+            let result = helper
+                .call_with_timeout(
+                    agent_rust_helper::Operation::AuthenticationLifecycle {
+                        action: action.to_owned(),
+                        server_uuid: server_uuid.to_owned(),
+                        installation_uuid: job.job_uuid.clone(),
+                        lease_uuid: lease_uuid.to_owned(),
+                        api_base,
+                    },
+                    Duration::from_secs(905),
+                )
+                .await;
+            match result {
+                Ok(response)
+                    if matches!(
+                        response.result,
+                        Some(agent_rust_helper::ResultValue::AuthenticationLifecycle)
+                    ) =>
+                {
+                    eprintln!(
+                        "info: Authentication lifecycle operation completed. jobUUID={}",
+                        job.job_uuid
+                    );
+                }
+                _ => {
+                    let _ = client
+                        .authentication_lifecycle_report(&job.job_uuid, &lease_uuid, &identity)
+                        .await;
+                    eprintln!(
+                        "warn: Authentication lifecycle operation failed. jobUUID={}",
+                        job.job_uuid
+                    );
+                }
+            }
+            Ok(serde_json::json!({"__reported": true}))
+        })
+    }
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for OpenVaultTlsHandler {
+    fn id(&self) -> &'static str {
+        if self.rotate {
+            OPENVAULT_TLS_ROTATE
+        } else {
+            OPENVAULT_TLS_GENERATE
+        }
+    }
+    fn capability(&self) -> &'static str {
+        "mnscloud.openvault.update"
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        _progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        let rotate = self.rotate;
+        Box::pin(async move {
+            let response = helper
+                .call_with_timeout(
+                    agent_rust_helper::Operation::OpenVaultTls { rotate },
+                    Duration::from_secs(600),
+                )
+                .await
+                .map_err(|error| HandlerError::Coded {
+                    code: "CYBER_COMMAND_FAILED".into(),
+                    message: error.to_string(),
+                })?;
+            let value = match response.result {
+                Some(agent_rust_helper::ResultValue::OpenVaultTls(value)) => value,
+                _ => {
+                    return Err(HandlerError::Coded {
+                        code: "CYBER_COMMAND_FAILED".into(),
+                        message: "helper returned an unexpected OpenVault TLS result".into(),
+                    })
+                }
+            };
+            let secret_server_uuid = job
+                .payload
+                .get("secretServerUUID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            openvault_tls_result(value, secret_server_uuid, rotate)
+        })
+    }
 }
 
 fn database_principal_capability(db_ready: bool, module_ready: bool) -> Option<&'static str> {
@@ -2040,6 +2263,46 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             registry.register(Arc::new(patch::CapabilityDeclaration {
                 id: spec.capability,
                 capability: spec.capability,
+            }));
+        }
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode && isp_edge_available() {
+        // ISP Edge consumes API callbacks itself; this declaration intentionally has no executor.
+        registry.register(Arc::new(patch::CapabilityDeclaration {
+            id: ISP_EDGE_CAPABILITY,
+            capability: ISP_EDGE_CAPABILITY,
+        }));
+    }
+    if cfg!(target_os = "linux") && !config.shadow_mode {
+        let helper = agent_rust_core::helper_client::HelperClient::new(
+            agent_rust_helper::DEFAULT_SOCKET,
+            Duration::from_secs(905),
+        );
+        if verified_capability_file(
+            std::path::Path::new(
+                "/opt/mnscloud/mnscloud-authentication/scripts/lifecycle-authentication.py",
+            ),
+            true,
+        ) && verified_capability_file(std::path::Path::new("/usr/bin/python3"), true)
+        {
+            registry.register(Arc::new(AuthenticationLifecycleHandler {
+                helper: helper.clone(),
+                client: client.clone(),
+                identity: identity.clone(),
+                api_base: adapter_api_base(&config.api_base),
+            }));
+        }
+        if verified_capability_file(
+            std::path::Path::new("/opt/mnscloud/mnscloud-openvault/scripts/update-openvault.sh"),
+            true,
+        ) {
+            registry.register(Arc::new(OpenVaultTlsHandler {
+                helper: helper.clone(),
+                rotate: false,
+            }));
+            registry.register(Arc::new(OpenVaultTlsHandler {
+                helper,
+                rotate: true,
             }));
         }
     }
@@ -3184,7 +3447,8 @@ async fn run_job(
     match outcome {
         Ok(value) => {
             if (job.job_type == DATABASE_PRINCIPAL_JOB_TYPE
-                || job.job_type == AUTHENTICATION_DATABASE_JOB_TYPE)
+                || job.job_type == AUTHENTICATION_DATABASE_JOB_TYPE
+                || job.job_type == AUTHENTICATION_LIFECYCLE_JOB_TYPE)
                 && value.get("__reported").and_then(Value::as_bool) == Some(true)
             {
                 return Ok(stopping);
@@ -3624,5 +3888,85 @@ mod tests {
             fs::write(staging.join("partial.tar.gz"), b"partial").unwrap();
         }
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn r56_isp_edge_capability_truth_table_uses_deno_env_parser() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-r56-isp-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let script = temp.path().join("update-isp-edge.sh");
+        let env = temp.path().join("isp-edge.env");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        for (contents, expected) in [
+            ("ISP_EDGE_ENABLED=0\n", false),
+            ("ISP_EDGE_ENABLED=1\n", true),
+            ("# ISP_EDGE_ENABLED=1\n", false),
+            ("export ISP_EDGE_ENABLED='0'\n", false),
+            ("export ISP_EDGE_ENABLED='1'\n", true),
+        ] {
+            fs::write(&env, contents).unwrap();
+            assert_eq!(isp_edge_available_at(&script, &env), expected);
+        }
+        fs::remove_file(&script).unwrap();
+        fs::write(&env, "ISP_EDGE_ENABLED=1\n").unwrap();
+        assert!(!isp_edge_available_at(&script, &env));
+    }
+
+    #[test]
+    fn r56_authentication_lifecycle_payload_validation_accepts_both_uuid_forms() {
+        let canonical = serde_json::json!({
+            "action": "rotate",
+            "serverUUID": "11111111-2222-3333-4444-555555555555",
+            "leaseUUID": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        });
+        assert!(
+            authentication_lifecycle_request("99999999888877776666555555555555", &canonical)
+                .is_some()
+        );
+        let compact = serde_json::json!({
+            "action": "uninstall",
+            "serverUUID": "11111111222233334444555555555555",
+            "leaseUUID": "aaaaaaaaBBBBccccDDDDeeeeeeeeeeee",
+        });
+        assert!(
+            authentication_lifecycle_request("99999999888877776666555555555555", &compact)
+                .is_some()
+        );
+        assert!(authentication_lifecycle_request(
+            "99999999888877776666555555555555",
+            &serde_json::json!({
+                "action": "delete",
+                "serverUUID": "not-a-uuid",
+                "leaseUUID": "not-a-uuid"
+            })
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn r56_openvault_result_merge_overrides_adapter_fields() {
+        let result = openvault_tls_result(
+            serde_json::json!({
+                "secretServerUUID": "adapter",
+                "command": "adapter",
+                "status": "adapter",
+                "certificatePEM": "PEM"
+            }),
+            "requested",
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["secretServerUUID"], "requested");
+        assert_eq!(result["command"], OPENVAULT_TLS_ROTATE);
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["certificatePEM"], "PEM");
+        assert!(openvault_tls_result(Value::String("bad".into()), "", false).is_err());
     }
 }
