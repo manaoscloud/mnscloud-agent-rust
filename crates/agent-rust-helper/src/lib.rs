@@ -1386,10 +1386,38 @@ async fn execute(
 /// Ordered nginx edge file changes: target path and new bytes (`None` removes the file).
 type NginxChanges = Vec<(PathBuf, Option<Vec<u8>>)>;
 
+#[derive(Debug, Clone)]
+struct NginxEdgeInputs {
+    agent_config_text: String,
+    nginx_env_text: String,
+    nginx_path: PathBuf,
+}
+
+fn real_nginx_edge_inputs(config: &HelperConfig) -> Result<NginxEdgeInputs, (ErrorCode, String)> {
+    Ok(NginxEdgeInputs {
+        agent_config_text: fs::read_to_string(
+            agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH,
+        )
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?,
+        nginx_env_text: fs::read_to_string("/etc/mnscloud/nginx.env").unwrap_or_default(),
+        nginx_path: config.nginx_path.clone(),
+    })
+}
+
 fn nginx_edge_operation(
     config: &HelperConfig,
     request: &NginxEdgeRequest,
     deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let inputs = real_nginx_edge_inputs(config)?;
+    nginx_edge_operation_with_inputs(config, request, deadline, &inputs)
+}
+
+fn nginx_edge_operation_with_inputs(
+    config: &HelperConfig,
+    request: &NginxEdgeRequest,
+    deadline: Instant,
+    inputs: &NginxEdgeInputs,
 ) -> Result<Value, (ErrorCode, String)> {
     use agent_rust_handlers_runtime::nginx_edge::{
         config_path, render_domain, site_domains_file, validate_domain,
@@ -1415,10 +1443,14 @@ fn nginx_edge_operation(
             ),
         ));
     }
-    let nginx_config = load_nginx_edge_config()?;
+    let nginx_config = load_nginx_edge_config_with_inputs(inputs)?;
     match request.command.as_str() {
-        "nginx.edge.config.test" => run_nginx_command(config, false, deadline, &request.command),
-        "nginx.edge.reload" => run_nginx_command(config, true, deadline, &request.command),
+        "nginx.edge.config.test" => {
+            run_nginx_command_with_inputs(config, false, deadline, &request.command, inputs)
+        }
+        "nginx.edge.reload" => {
+            run_nginx_command_with_inputs(config, true, deadline, &request.command, inputs)
+        }
         "nginx.edge.domain.inspect" => {
             let domain = validate_domain(request.domain.as_deref().unwrap_or_default())
                 .map_err(|message| (ErrorCode::InvalidRequest, message))?;
@@ -1465,12 +1497,13 @@ fn nginx_edge_operation(
                 ensure_nginx_directory(Path::new(dir))
                     .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             }
-            apply_nginx_change(
+            apply_nginx_change_with_inputs(
                 config,
                 &nginx_config,
                 vec![(PathBuf::from(&path), Some(content.into_bytes()))],
                 deadline,
                 true,
+                inputs,
             )?;
             Ok(serde_json::json!({"domain": domain, "path": path, "sslEnabled": ssl}))
         }
@@ -1480,12 +1513,13 @@ fn nginx_edge_operation(
             let path = config_path(&nginx_config, &domain);
             let previous = read_optional_nginx_file(Path::new(&path))
                 .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            apply_nginx_change(
+            apply_nginx_change_with_inputs(
                 config,
                 &nginx_config,
                 vec![(PathBuf::from(&path), None)],
                 deadline,
                 true,
+                inputs,
             )?;
             for path in [
                 Path::new(&nginx_config.ssl_live_dir).join(&domain),
@@ -1535,7 +1569,7 @@ fn nginx_edge_operation(
                 &root_domains,
                 Some((file.clone(), format!("{state}\n").into_bytes())),
             )?;
-            apply_nginx_change(config, &nginx_config, changes, deadline, true)?;
+            apply_nginx_change_with_inputs(config, &nginx_config, changes, deadline, true, inputs)?;
             let site_mode = domains
                 .iter()
                 .filter(|v| served.contains(*v))
@@ -1621,13 +1655,25 @@ fn verify_nginx_ancestors(path: &Path) -> Result<(), (ErrorCode, String)> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn run_nginx_command(
     config: &HelperConfig,
     reload: bool,
     deadline: Instant,
     command: &str,
 ) -> Result<Value, (ErrorCode, String)> {
-    let (program, argv) = configured_nginx_command(config, reload)?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    run_nginx_command_with_inputs(config, reload, deadline, command, &inputs)
+}
+
+fn run_nginx_command_with_inputs(
+    config: &HelperConfig,
+    reload: bool,
+    deadline: Instant,
+    command: &str,
+    inputs: &NginxEdgeInputs,
+) -> Result<Value, (ErrorCode, String)> {
+    let (program, argv) = configured_nginx_command_with_inputs(config, reload, inputs)?;
     let output = run_bounded_until(config, &program, &argv, deadline, false)?;
     let stdout = String::from_utf8_lossy(&output.stdout)
         .chars()
@@ -1655,11 +1701,24 @@ fn run_nginx_command(
     }))
 }
 
+#[allow(dead_code)]
 fn configured_nginx_command(
     config: &HelperConfig,
     reload: bool,
 ) -> Result<(PathBuf, Vec<String>), (ErrorCode, String)> {
-    let ini = read_nginx_edge_ini()?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    configured_nginx_command_with_inputs(config, reload, &inputs)
+}
+
+fn configured_nginx_command_with_inputs(
+    config: &HelperConfig,
+    reload: bool,
+    inputs: &NginxEdgeInputs,
+) -> Result<(PathBuf, Vec<String>), (ErrorCode, String)> {
+    let ini = agent_rust_handlers_runtime::nginx_edge::ini_section(
+        &inputs.agent_config_text,
+        "nginx.edge",
+    );
     let key = if reload {
         "reload_command"
     } else {
@@ -1689,7 +1748,7 @@ fn configured_nginx_command(
         ));
     }
     let (program, argv) = if !reload {
-        (config.nginx_path.clone(), vec!["-t".into()])
+        (inputs.nginx_path.clone(), vec!["-t".into()])
     } else if configured.contains("systemctl") {
         (
             config.systemctl_path.clone(),
@@ -1697,7 +1756,7 @@ fn configured_nginx_command(
         )
     } else {
         (
-            config.nginx_path.clone(),
+            inputs.nginx_path.clone(),
             vec!["-s".into(), "reload".into()],
         )
     };
@@ -1774,6 +1833,18 @@ fn apply_nginx_change(
     deadline: Instant,
     reload: bool,
 ) -> Result<(), (ErrorCode, String)> {
+    let inputs = real_nginx_edge_inputs(config)?;
+    apply_nginx_change_with_inputs(config, nginx_paths, changes, deadline, reload, &inputs)
+}
+
+fn apply_nginx_change_with_inputs(
+    config: &HelperConfig,
+    nginx_paths: &NginxEdgeConfig,
+    changes: NginxChanges,
+    deadline: Instant,
+    reload: bool,
+    inputs: &NginxEdgeInputs,
+) -> Result<(), (ErrorCode, String)> {
     // Nothing to write: Deno returns before testing nginx. Each target's parent is verified (and
     // created 0755 when missing) by ensure_nginx_target; certificate directories are left to certbot.
     let _ = nginx_paths;
@@ -1781,29 +1852,37 @@ fn apply_nginx_change(
         return Ok(());
     }
     let mut snapshots = Vec::with_capacity(changes.len());
-    for (path, _) in &changes {
-        ensure_nginx_target(path)
-            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-        snapshots.push((
-            path.clone(),
-            read_optional_nginx_file(path)
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?,
-        ));
+    for (path, bytes) in &changes {
+        if let Err(error) = ensure_nginx_target(path) {
+            rollback_nginx_changes(&snapshots);
+            return Err((ErrorCode::OperationFailed, error.to_string()));
+        }
+        let previous = match read_optional_nginx_file(path) {
+            Ok(previous) => previous,
+            Err(error) => {
+                rollback_nginx_changes(&snapshots);
+                return Err((ErrorCode::OperationFailed, error.to_string()));
+            }
+        };
+        snapshots.push((path.clone(), previous));
+        let result = match bytes {
+            Some(bytes) => write_nginx_bytes(path, bytes),
+            None => remove_file_nofollow(path),
+        };
+        if let Err(error) = result {
+            rollback_nginx_changes(&snapshots);
+            return Err((ErrorCode::OperationFailed, error.to_string()));
+        }
     }
-    let apply_result = changes.iter().try_for_each(|(path, bytes)| match bytes {
-        Some(bytes) => write_nginx_bytes(path, bytes),
-        None => remove_file_nofollow(path),
-    });
-    if let Err(error) = apply_result {
-        rollback_nginx_changes(&snapshots);
-        return Err((ErrorCode::OperationFailed, error.to_string()));
-    }
-    if let Err(error) = run_nginx_command(config, false, deadline, "nginx.edge.config.test") {
+    if let Err(error) =
+        run_nginx_command_with_inputs(config, false, deadline, "nginx.edge.config.test", inputs)
+    {
         rollback_nginx_changes(&snapshots);
         return Err(error);
     }
     if reload && !changes.is_empty() {
-        run_nginx_command(config, true, deadline, "nginx.edge.reload").map(|_| ())?;
+        run_nginx_command_with_inputs(config, true, deadline, "nginx.edge.reload", inputs)
+            .map(|_| ())?;
     }
     Ok(())
 }
@@ -1829,17 +1908,19 @@ fn rollback_nginx_changes(snapshots: &[(PathBuf, Option<Vec<u8>>)]) {
     }
 }
 
-fn read_nginx_edge_ini() -> Result<BTreeMap<String, String>, (ErrorCode, String)> {
-    let text = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH)
-        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-    Ok(agent_rust_handlers_runtime::nginx_edge::ini_section(
-        &text,
-        "nginx.edge",
-    ))
+fn load_nginx_edge_config() -> Result<NginxEdgeConfig, (ErrorCode, String)> {
+    let config = HelperConfig::default();
+    let inputs = real_nginx_edge_inputs(&config)?;
+    load_nginx_edge_config_with_inputs(&inputs)
 }
 
-fn load_nginx_edge_config() -> Result<NginxEdgeConfig, (ErrorCode, String)> {
-    let ini = read_nginx_edge_ini()?;
+fn load_nginx_edge_config_with_inputs(
+    inputs: &NginxEdgeInputs,
+) -> Result<NginxEdgeConfig, (ErrorCode, String)> {
+    let ini = agent_rust_handlers_runtime::nginx_edge::ini_section(
+        &inputs.agent_config_text,
+        "nginx.edge",
+    );
     let mut config = NginxEdgeConfig::default();
     for (key, target) in [
         ("config_dir", &mut config.config_dir),
@@ -1855,8 +1936,7 @@ fn load_nginx_edge_config() -> Result<NginxEdgeConfig, (ErrorCode, String)> {
             *target = value.clone();
         }
     }
-    let env_text = fs::read_to_string("/etc/mnscloud/nginx.env").unwrap_or_default();
-    let env = agent_rust_handlers_runtime::nginx_edge::parse_key_value_env(&env_text);
+    let env = agent_rust_handlers_runtime::nginx_edge::parse_key_value_env(&inputs.nginx_env_text);
     agent_rust_handlers_runtime::nginx_edge::merge_webapps(&mut config, &ini, &env);
     for path in [
         &config.config_dir,
@@ -1902,11 +1982,12 @@ fn rerender_theme_domains(
     Ok(serde_json::json!({"themeDomains": domains}))
 }
 
-fn rerender_edge_vhosts(
+fn rerender_edge_vhosts_with_inputs(
     config: &HelperConfig,
     deadline: Instant,
+    inputs: &NginxEdgeInputs,
 ) -> Result<Value, (ErrorCode, String)> {
-    let nginx_config = load_nginx_edge_config()?;
+    let nginx_config = load_nginx_edge_config_with_inputs(inputs)?;
     let state = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::site_domains_file(
         &nginx_config.website_dir,
     ))
@@ -1935,7 +2016,7 @@ fn rerender_edge_vhosts(
         .map_err(|message| (ErrorCode::OperationFailed, message))?;
         changes.push((PathBuf::from(path), Some(content.into_bytes())));
     }
-    apply_nginx_change(config, &nginx_config, changes, deadline, true)?;
+    apply_nginx_change_with_inputs(config, &nginx_config, changes, deadline, true, inputs)?;
     Ok(serde_json::json!({"themeDomains": domains, "websiteBases": website_bases}))
 }
 
@@ -1972,7 +2053,16 @@ fn nginx_edge_render_revision(
     config: &HelperConfig,
     deadline: Instant,
 ) -> Result<Value, (ErrorCode, String)> {
-    let nginx_config = load_nginx_edge_config()?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    nginx_edge_render_revision_with_inputs(config, deadline, &inputs)
+}
+
+fn nginx_edge_render_revision_with_inputs(
+    config: &HelperConfig,
+    deadline: Instant,
+    inputs: &NginxEdgeInputs,
+) -> Result<Value, (ErrorCode, String)> {
+    let nginx_config = load_nginx_edge_config_with_inputs(inputs)?;
     let marker = Path::new(&nginx_config.config_dir).join(".render-revision");
     if fs::read_to_string(&marker)
         .map(|value| {
@@ -1982,7 +2072,7 @@ fn nginx_edge_render_revision(
     {
         return Ok(serde_json::json!({"changed": false}));
     }
-    let rendered = rerender_edge_vhosts(config, deadline)?;
+    let rendered = rerender_edge_vhosts_with_inputs(config, deadline, inputs)?;
     ensure_nginx_directory(Path::new(&nginx_config.config_dir))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
     ensure_nginx_target(&marker)
@@ -9246,6 +9336,337 @@ mod tests {
                 .starts_with(".mnscloud-delete-")
         }));
     }
+
+    fn nginx_test_fixture() -> (tempfile::TempDir, HelperConfig, NginxEdgeInputs) {
+        let root = tempfile::Builder::new()
+            .prefix("mnscloud-agent-rust-test-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = [
+            "theme-domains",
+            "website",
+            "acme",
+            "live",
+            "archive",
+            "renewal",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let log = root.path().join("nginx.log");
+        let rc = root.path().join("rc");
+        fs::write(&rc, b"0\n").unwrap();
+        let executable = root.path().join("nginx");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit $(cat '{}')\n",
+                log.display(),
+                rc.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = |name: &str| root.path().join(name).display().to_string();
+        let agent_config_text = format!(
+            "[nginx.edge]\nconfig_dir={}\nwebsite_dir={}\nacme_root={}\nssl_live_dir={}\nssl_archive_dir={}\nssl_renewal_dir={}\ntest_command=nginx -t\nreload_command=nginx -s reload\n",
+            path("theme-domains"), path("website"), path("acme"), path("live"),
+            path("archive"), path("renewal")
+        );
+        let config = HelperConfig {
+            nginx_path: executable.clone(),
+            systemctl_path: executable.clone(),
+            ..Default::default()
+        };
+        (
+            root,
+            config,
+            NginxEdgeInputs {
+                agent_config_text,
+                nginx_env_text: String::new(),
+                nginx_path: executable,
+            },
+        )
+    }
+
+    fn nginx_request(command: &str, domain: Option<&str>) -> NginxEdgeRequest {
+        NginxEdgeRequest {
+            command: command.into(),
+            domain: domain.map(str::to_owned),
+            domains: None,
+            root_domains: None,
+        }
+    }
+
+    fn nginx_log(root: &Path) -> String {
+        fs::read_to_string(root.join("nginx.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn nginx_activate_writes_mode_0644_and_tests_then_reloads() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        nginx_edge_operation_with_inputs(
+            &config,
+            &nginx_request("nginx.edge.domain.activate", Some("shop.example")),
+            Instant::now() + Duration::from_secs(10),
+            &inputs,
+        )
+        .unwrap();
+        let path = root.path().join("theme-domains/shop.example.conf");
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(nginx_log(root.path()), "-t\n-s reload\n");
+    }
+
+    #[test]
+    fn nginx_failed_multi_file_change_rolls_back_files_and_state() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        let first = root.path().join("theme-domains/a.example.conf");
+        let second = root.path().join("theme-domains/b.example.conf");
+        fs::write(&first, b"old-a").unwrap();
+        fs::write(&second, b"old-b").unwrap();
+        let state = root.path().join("website/site-domains.json");
+        fs::write(&state, b"previous-state\n").unwrap();
+        fs::write(root.path().join("rc"), b"7\n").unwrap();
+        let request = NginxEdgeRequest {
+            command: "website.edge.domains".into(),
+            domain: None,
+            domains: Some(serde_json::json!(["a.example", "b.example"])),
+            root_domains: Some(serde_json::json!([])),
+        };
+        assert!(nginx_edge_operation_with_inputs(
+            &config,
+            &request,
+            Instant::now() + Duration::from_secs(10),
+            &inputs,
+        )
+        .is_err());
+        assert_eq!(fs::read(first).unwrap(), b"old-a");
+        assert_eq!(fs::read(second).unwrap(), b"old-b");
+        assert_eq!(fs::read(state).unwrap(), b"previous-state\n");
+        let missing = root.path().join("theme-domains/missing.example.conf");
+        let nginx_config = load_nginx_edge_config_with_inputs(&inputs).unwrap();
+        assert!(apply_nginx_change_with_inputs(
+            &config,
+            &nginx_config,
+            vec![(missing.clone(), Some(b"transient".to_vec()))],
+            Instant::now() + Duration::from_secs(10),
+            false,
+            &inputs,
+        )
+        .is_err());
+        assert!(!missing.exists());
+        assert!(!nginx_log(root.path()).contains("-s reload"));
+    }
+
+    #[test]
+    fn nginx_write_failure_midway_restores_the_first_file() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        let first = root.path().join("theme-domains/first.example.conf");
+        let second = root.path().join("theme-domains/second.example.conf");
+        fs::write(&first, b"before").unwrap();
+        fs::create_dir(&second).unwrap();
+        let nginx_config = load_nginx_edge_config_with_inputs(&inputs).unwrap();
+        assert!(apply_nginx_change_with_inputs(
+            &config,
+            &nginx_config,
+            vec![
+                (first.clone(), Some(b"after".to_vec())),
+                (second, Some(b"nope".to_vec()))
+            ],
+            Instant::now() + Duration::from_secs(10),
+            true,
+            &inputs,
+        )
+        .is_err());
+        assert_eq!(fs::read(first).unwrap(), b"before");
+        assert!(nginx_log(root.path()).is_empty());
+    }
+
+    #[test]
+    fn nginx_render_revision_is_written_only_after_success_and_is_idempotent() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        fs::write(root.path().join("theme-domains/a.example.conf"), b"old").unwrap();
+        fs::write(root.path().join("rc"), b"9\n").unwrap();
+        assert!(nginx_edge_render_revision_with_inputs(
+            &config,
+            Instant::now() + Duration::from_secs(10),
+            &inputs
+        )
+        .is_err());
+        let marker = root.path().join("theme-domains/.render-revision");
+        assert!(!marker.exists());
+        fs::write(root.path().join("rc"), b"0\n").unwrap();
+        nginx_edge_render_revision_with_inputs(
+            &config,
+            Instant::now() + Duration::from_secs(10),
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            format!(
+                "{}\n",
+                agent_rust_handlers_runtime::nginx_edge::NGINX_EDGE_RENDER_REVISION
+            )
+        );
+        let lines = nginx_log(root.path()).lines().count();
+        assert_eq!(
+            nginx_edge_render_revision_with_inputs(
+                &config,
+                Instant::now() + Duration::from_secs(10),
+                &inputs
+            )
+            .unwrap()["changed"],
+            false
+        );
+        assert_eq!(nginx_log(root.path()).lines().count(), lines);
+    }
+
+    #[test]
+    fn nginx_certificate_symlinks_are_detected() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, _, _) = nginx_test_fixture();
+        let archive = root.path().join("archive/shop.example");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("fullchain1.pem"), b"chain").unwrap();
+        fs::write(archive.join("privkey1.pem"), b"key").unwrap();
+        let live = root.path().join("live/shop.example");
+        std::os::unix::fs::symlink(&archive, &live).unwrap();
+        std::os::unix::fs::symlink(archive.join("fullchain1.pem"), live.join("fullchain.pem"))
+            .unwrap();
+        std::os::unix::fs::symlink(archive.join("privkey1.pem"), live.join("privkey.pem")).unwrap();
+        assert!(agent_rust_handlers_runtime::nginx_edge::has_certificate(
+            root.path().join("live").to_string_lossy().as_ref(),
+            "shop.example"
+        ));
+    }
+
+    #[test]
+    fn nginx_remove_deletes_certificate_symlink_but_not_target() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("fullchain.pem"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, root.path().join("live/shop.example")).unwrap();
+        fs::write(
+            root.path().join("theme-domains/shop.example.conf"),
+            b"vhost",
+        )
+        .unwrap();
+        nginx_edge_operation_with_inputs(
+            &config,
+            &nginx_request("nginx.edge.domain.remove", Some("shop.example")),
+            Instant::now() + Duration::from_secs(10),
+            &inputs,
+        )
+        .unwrap();
+        assert!(!root.path().join("live/shop.example").exists());
+        assert_eq!(fs::read(outside.join("fullchain.pem")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn nginx_config_dir_with_symlink_ancestor_is_refused() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, mut inputs) = nginx_test_fixture();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = root.path().join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        inputs.agent_config_text = inputs.agent_config_text.replace(
+            root.path().join("theme-domains").to_string_lossy().as_ref(),
+            &format!("{}/theme-domains", link.display()),
+        );
+        assert!(nginx_edge_operation_with_inputs(
+            &config,
+            &nginx_request("nginx.edge.domain.activate", Some("bad.example")),
+            Instant::now() + Duration::from_secs(10),
+            &inputs
+        )
+        .is_err());
+        assert!(!outside.join("theme-domains/bad.example.conf").exists());
+    }
+
+    #[test]
+    fn nginx_unchanged_website_domains_run_no_command() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (root, config, inputs) = nginx_test_fixture();
+        fs::write(
+            root.path().join("website/site-domains.json"),
+            b"{\n  \"domains\": [\"same.example\"],\n  \"rootDomains\": []\n}\n",
+        )
+        .unwrap();
+        let request = NginxEdgeRequest {
+            command: "website.edge.domains".into(),
+            domain: None,
+            domains: Some(serde_json::json!(["same.example"])),
+            root_domains: Some(serde_json::json!([])),
+        };
+        assert_eq!(
+            nginx_edge_operation_with_inputs(
+                &config,
+                &request,
+                Instant::now() + Duration::from_secs(10),
+                &inputs
+            )
+            .unwrap()["changed"],
+            false
+        );
+        assert!(!root.path().join("nginx.log").exists());
+    }
+
+    #[test]
+    fn nginx_command_parser_acceptance_table() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let (_root, config, mut inputs) = nginx_test_fixture();
+        for command in ["nginx -t", "/usr/sbin/nginx -t"] {
+            inputs.agent_config_text = format!("[nginx.edge]\ntest_command={command}\n");
+            assert!(configured_nginx_command_with_inputs(&config, false, &inputs).is_ok());
+        }
+        for command in [
+            "systemctl reload nginx",
+            "/usr/bin/systemctl reload nginx",
+            "/bin/systemctl reload nginx",
+            "nginx -s reload",
+            "/usr/sbin/nginx -s reload",
+        ] {
+            inputs.agent_config_text = format!("[nginx.edge]\nreload_command={command}\n");
+            assert!(configured_nginx_command_with_inputs(&config, true, &inputs).is_ok());
+        }
+        for command in [
+            "/bin/sh -t",
+            "/usr/bin/python3 -t",
+            "nginx -t; rm -rf /",
+            "sudo nginx -t",
+            "",
+        ] {
+            inputs.agent_config_text = format!("[nginx.edge]\ntest_command={command}\n");
+            assert!(configured_nginx_command_with_inputs(&config, false, &inputs).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9458,8 +9879,13 @@ mod framing_tests {
             CyberSecurityAntivirusAction::FullScan,
             CyberSecurityAntivirusAction::Install,
         ] {
-            let error = cyber_security_antivirus(&config, action, "unknown", Instant::now())
-                .expect_err("unknown backend must be rejected");
+            let error = cyber_security_antivirus(
+                &config,
+                action,
+                "unknown",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .expect_err("unknown backend must be rejected");
             assert_eq!(error.0, ErrorCode::InvalidRequest);
         }
     }
