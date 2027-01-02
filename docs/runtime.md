@@ -213,3 +213,11 @@ Every authenticated Rust Agent request carries `X-MNSCloud-Agent-Implementation:
 heartbeat body also carries `implementation: "rust"`. The migration endpoints remain available
 while an implementation is fenced. A fenced heartbeat or lease (HTTP 409,
 `AGENT_IMPLEMENTATION_FENCED`) is logged clearly and retried with the normal bounded backoff.
+
+R5.7 limits and compatibility: the API fences a request only after the Agent's first migration
+activation (`implementationFenced`), so Rust Agents already installed that do not send
+`X-MNSCloud-Agent-Implementation` keep working until they are migrated by this release or a later one.
+A lease committed by a request authenticated just before the drain began can land after activation;
+the migration has already stopped the old executor, so that lease only expires and is leased again.
+When a drain response is lost, rollback recovers the migration UUID from the migration status. The
+shadow Agent record of a former shadow installation stays in the platform and is removed there.

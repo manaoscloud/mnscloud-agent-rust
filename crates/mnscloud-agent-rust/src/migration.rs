@@ -456,6 +456,7 @@ fn rollback_after_failure<S: Steps>(
     options: Options,
 ) -> Result<(), String> {
     let mut journal = journal.clone();
+    recover_migration_uuid(steps, &mut journal, "rust");
     let was_activated = journal.step == JournalStep::Activated.as_str()
         || journal.step == JournalStep::TargetStarted.as_str()
         || journal.step == JournalStep::TargetVerified.as_str();
@@ -534,6 +535,7 @@ fn rollback_to_rust_after_failure<S: Steps>(
     journal_path: &Path,
     options: Options,
 ) -> Result<(), String> {
+    recover_migration_uuid(steps, journal, "deno");
     let mut errors = Vec::new();
     if journal.step == JournalStep::Activated.as_str()
         || journal.step == JournalStep::TargetStarted.as_str()
@@ -585,6 +587,21 @@ fn rollback_to_rust_after_failure<S: Steps>(
         Ok(())
     } else {
         Err(format!("rollback did not complete: {}", errors.join("; ")))
+    }
+}
+
+/// A drain whose response was lost leaves the journal without the migration UUID; the server
+/// still knows it, so rollback recovers it from the status of a migration toward `target`.
+fn recover_migration_uuid<S: Steps>(steps: &mut S, journal: &mut Journal, target: &str) {
+    if !journal.migration_uuid.is_empty() {
+        return;
+    }
+    if let Ok(status) = steps.status() {
+        if status.migration_target.as_deref() == Some(target) {
+            if let Some(uuid) = status.migration_uuid {
+                journal.migration_uuid = uuid;
+            }
+        }
     }
 }
 
