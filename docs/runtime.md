@@ -182,3 +182,42 @@ for this capability.
 discrete arguments, bounded output, a timeout of at least 180 seconds, and merges the last JSON object
 line (or `{}` when there is none, like Deno) with `secretServerUUID`, `command`, and `status` using Deno's precedence. `docker.manage` is not
 implemented by the Deno Agent and is intentionally not implemented here.
+
+# R5.7 migration and implementation fencing
+
+The root-only `mnscloud-agent-rust migrate` command moves an enrolled Deno Agent to Rust. It
+requires `shadow_mode=false`, validates the Deno identity files at
+`/var/lib/mnscloud/agent/agent.uuid` and `agent.token`, drains in-flight work, imports the identity
+into the Rust identity path, stops and disables `mnscloud-agent.service`, activates the migration,
+and enables/restarts `mnscloud-agent-rust.service`. `--drain-timeout-secs` defaults to 1800 and
+`--health-timeout-secs` defaults to 180. Immediately before starting the target unit, the command
+records the server's raw `lastHeartbeatAt` value in the journal; the health gate then requires the
+target implementation, a present heartbeat different from that baseline, and a successful
+`systemctl is-active --quiet` check. It never compares server timestamps with the local clock.
+Progress is written to stderr and the final summary JSON is written to stdout.
+
+`mnscloud-agent-rust rollback-to-deno` performs the reverse drain, activation, service, heartbeat
+health gate, and finish sequence. An unfinished `to-rust` journal automatically takes the rollback
+path. Failures after activation attempt server revert, disable Rust, restore a pre-migration Rust
+identity when one existed (or remove the imported identity when it did not), restart the Deno unit,
+wait for the baseline-relative Deno heartbeat gate, and finish the migration as Deno. The
+rollback-to-deno operation itself is journaled with the same resumable steps as migrate; after
+activation failure it reverts, disables Deno, starts Rust, waits for Rust health, and finishes as
+Rust.
+
+Both commands use `/var/lib/mnscloud/agent-rust/migration.json` (or the configured Rust state
+directory) as a root-owned 0600 atomic journal. It records the direction, migration UUID, current
+step, and whether a pre-migration Rust identity was backed up, so rerunning resumes idempotently.
+
+Every authenticated Rust Agent request carries `X-MNSCloud-Agent-Implementation: rust`; the
+heartbeat body also carries `implementation: "rust"`. The migration endpoints remain available
+while an implementation is fenced. A fenced heartbeat or lease (HTTP 409,
+`AGENT_IMPLEMENTATION_FENCED`) is logged clearly and retried with the normal bounded backoff.
+
+R5.7 limits and compatibility: the API fences a request only after the Agent's first migration
+activation (`implementationFenced`), so Rust Agents already installed that do not send
+`X-MNSCloud-Agent-Implementation` keep working until they are migrated by this release or a later one.
+A lease committed by a request authenticated just before the drain began can land after activation;
+the migration has already stopped the old executor, so that lease only expires and is leased again.
+When a drain response is lost, rollback recovers the migration UUID from the migration status. The
+shadow Agent record of a former shadow installation stays in the platform and is removed there.

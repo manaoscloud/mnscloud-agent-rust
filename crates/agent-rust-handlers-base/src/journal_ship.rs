@@ -644,6 +644,7 @@ pub async fn fetch_journal_config(
         .get(format!("{base}/api/v1{JOURNAL_CONFIG_PATH}"))
         .bearer_auth(token)
         .header("x-mnscloud-agent-uuid", agent_uuid)
+        .header("x-mnscloud-agent-implementation", "rust")
         .send()
         .await
         .map_err(|e| e.to_string())?;
