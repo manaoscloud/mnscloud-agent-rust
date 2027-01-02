@@ -1825,10 +1825,6 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        _ => {
-            eprintln!("not implemented");
-            std::process::exit(2);
-        }
     }
 }
 

@@ -61,8 +61,16 @@ pub struct Journal {
     pub step: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
-    #[serde(rename = "previousRustIdentity", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "previousRustIdentity",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub previous_rust_identity: Option<bool>,
+    #[serde(
+        rename = "baselineHeartbeatAt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub baseline_heartbeat_at: Option<String>,
 }
 
 pub trait Steps {
@@ -119,11 +127,16 @@ pub fn run_migrate(config_path: &str, options: Options) -> Result<(), String> {
     require_root()?;
     let config = AgentConfig::from_file(config_path).map_err(|e| e.to_string())?;
     if config.shadow_mode {
-        return Err("migration refused: set shadow_mode=false in the Rust agent configuration first".into());
+        return Err(
+            "migration refused: set shadow_mode=false in the Rust agent configuration first".into(),
+        );
     }
     let deno = read_deno_identity()?;
     let client = ProtocolClient::new(&config).map_err(|e| e.to_string())?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut steps = ProductionSteps {
         client,
         identity: deno.clone(),
@@ -135,11 +148,26 @@ pub fn run_migrate(config_path: &str, options: Options) -> Result<(), String> {
 pub fn run_rollback_to_deno(config_path: &str, options: Options) -> Result<(), String> {
     require_root()?;
     let config = AgentConfig::from_file(config_path).map_err(|e| e.to_string())?;
-    let rust_identity = identity::load(&config.identity_path)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Rust identity is missing".to_owned())?;
+    // An interrupted Deno -> Rust migration may have stopped before the identity import, so it is
+    // rolled back with the Deno identity; otherwise the Rust identity is the migrated Agent.
+    let unfinished_to_rust =
+        load_journal(&config.state_dir.join("migration.json"))?.is_some_and(|journal| {
+            journal.direction == "to-rust"
+                && journal.step != JournalStep::Finished.as_str()
+                && journal.step != JournalStep::RolledBack.as_str()
+        });
+    let rust_identity = if unfinished_to_rust {
+        read_deno_identity()?
+    } else {
+        identity::load(&config.identity_path)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Rust identity is missing".to_owned())?
+    };
     let client = ProtocolClient::new(&config).map_err(|e| e.to_string())?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut steps = ProductionSteps {
         client,
         identity: rust_identity,
@@ -155,6 +183,19 @@ pub fn migrate<S: Steps>(
     options: Options,
 ) -> Result<(), String> {
     let journal_path = config.state_dir.join("migration.json");
+    let existing = load_journal(&journal_path)?;
+    if let Some(existing) = existing.as_ref() {
+        if existing.direction != "to-rust"
+            || existing.agent_uuid != deno.agent_uuid
+            || [
+                JournalStep::Finished.as_str(),
+                JournalStep::RolledBack.as_str(),
+            ]
+            .contains(&existing.step.as_str())
+        {
+            archive_journal(&journal_path)?;
+        }
+    }
     let mut journal = load_journal(&journal_path)?.unwrap_or_else(|| Journal {
         version: 1,
         direction: "to-rust".into(),
@@ -163,16 +204,20 @@ pub fn migrate<S: Steps>(
         step: JournalStep::Started.as_str().into(),
         updated_at: steps.now(),
         previous_rust_identity: None,
+        baseline_heartbeat_at: None,
     });
     save_journal(&journal_path, &journal)?;
-    let previous = backup_rust_identity(config, &deno)?;
-    if previous {
-        journal.previous_rust_identity = Some(true);
+    if matches!(journal.step.as_str(), "started" | "draining")
+        && journal.previous_rust_identity.is_none()
+    {
+        let previous = backup_rust_identity(config, &deno)?;
+        journal.previous_rust_identity = Some(previous);
         save_journal(&journal_path, &journal)?;
     }
     let result = migrate_steps(steps, config, &deno, &mut journal, &journal_path, options);
     if let Err(error) = result {
         let can_rollback = [
+            JournalStep::Draining.as_str(),
             JournalStep::Drained.as_str(),
             JournalStep::IdentityImported.as_str(),
             JournalStep::SourceStopped.as_str(),
@@ -183,11 +228,18 @@ pub fn migrate<S: Steps>(
         .contains(&journal.step.as_str());
         if can_rollback {
             eprintln!("migration failed: {error}; attempting rollback");
-            let _ = rollback_after_failure(steps, config, &journal, &journal_path, options);
+            if let Err(rollback_error) =
+                rollback_after_failure(steps, config, &journal, &journal_path, options)
+            {
+                return Err(format!("{error}; {rollback_error}"));
+            }
         }
         return Err(error);
     }
-    println!("{}", serde_json::json!({"status":"success", "direction":"to-rust", "agentUUID": deno.agent_uuid, "migrationUUID": journal.migration_uuid}));
+    println!(
+        "{}",
+        serde_json::json!({"status":"success", "direction":"to-rust", "agentUUID": deno.agent_uuid, "migrationUUID": journal.migration_uuid})
+    );
     Ok(())
 }
 
@@ -204,12 +256,21 @@ fn migrate_steps<S: Steps>(
         save_journal(journal_path, journal)?;
         let started = SystemTime::now();
         let mut response = steps.drain("rust")?;
+        validate_drain_response(&response, "rust")?;
         journal.migration_uuid = response.migration_uuid.clone().unwrap_or_default();
+        save_journal(journal_path, journal)?;
         while response.in_flight_count != 0 {
-            if SystemTime::now().duration_since(started).unwrap_or_default() >= options.drain_timeout {
+            if SystemTime::now()
+                .duration_since(started)
+                .unwrap_or_default()
+                >= options.drain_timeout
+            {
                 return Err("drain timeout expired".into());
             }
-            steps.progress(&format!("draining: {} in-flight jobs", response.in_flight_count));
+            steps.progress(&format!(
+                "draining: {} in-flight jobs",
+                response.in_flight_count
+            ));
             steps.sleep(Duration::from_secs(5));
             response = steps.status()?;
             if response.in_flight_count == 0 {
@@ -239,19 +300,27 @@ fn migrate_steps<S: Steps>(
             return Err("migration UUID is missing from journal".into());
         }
         steps.activate(&journal.migration_uuid, "deno")?;
-        let activated_at = SystemTime::now();
         journal.step = JournalStep::Activated.as_str().into();
         journal.updated_at = steps.now();
         save_journal(journal_path, journal)?;
     }
     if before(journal, JournalStep::TargetStarted) {
+        let baseline = steps.status()?.last_heartbeat_at;
+        journal.baseline_heartbeat_at = baseline;
+        save_journal(journal_path, journal)?;
         steps.systemctl(SystemctlVerb::Enable, RUST_UNIT)?;
         steps.systemctl(SystemctlVerb::Restart, RUST_UNIT)?;
         journal.step = JournalStep::TargetStarted.as_str().into();
         save_journal(journal_path, journal)?;
     }
     if before(journal, JournalStep::TargetVerified) {
-        wait_healthy(steps, "rust", RUST_UNIT, options.health_timeout, activated_at)?;
+        wait_healthy(
+            steps,
+            "rust",
+            RUST_UNIT,
+            options.health_timeout,
+            journal.baseline_heartbeat_at.as_deref(),
+        )?;
         journal.step = JournalStep::TargetVerified.as_str().into();
         save_journal(journal_path, journal)?;
     }
@@ -270,14 +339,24 @@ pub fn rollback_to_deno<S: Steps>(
 ) -> Result<(), String> {
     let journal_path = config.state_dir.join("migration.json");
     if let Some(journal) = load_journal(&journal_path)? {
-        if journal.direction == "to-rust" && journal.step != JournalStep::Finished.as_str()
+        if journal.direction == "to-rust"
+            && journal.step != JournalStep::Finished.as_str()
             && journal.step != JournalStep::RolledBack.as_str()
         {
             rollback_after_failure(steps, config, &journal, &journal_path, options)?;
             return Ok(());
         }
+        if journal.direction != "to-deno"
+            || [
+                JournalStep::Finished.as_str(),
+                JournalStep::RolledBack.as_str(),
+            ]
+            .contains(&journal.step.as_str())
+        {
+            archive_journal(&journal_path)?;
+        }
     }
-    let mut journal = Journal {
+    let mut journal = load_journal(&journal_path)?.unwrap_or(Journal {
         version: 1,
         direction: "to-deno".into(),
         agent_uuid: String::new(),
@@ -285,44 +364,87 @@ pub fn rollback_to_deno<S: Steps>(
         step: JournalStep::Started.as_str().into(),
         updated_at: steps.now(),
         previous_rust_identity: None,
-    };
-    let response = steps.drain("deno")?;
-    journal.agent_uuid = response.agent_uuid.clone();
-    journal.migration_uuid = response.migration_uuid.clone().unwrap_or_default();
-    journal.step = JournalStep::Draining.as_str().into();
-    save_journal(&journal_path, &journal)?;
-    wait_drained(steps, &mut journal, &journal_path, options.drain_timeout)?;
-    steps.systemctl(SystemctlVerb::Stop, RUST_UNIT)?;
-    steps.systemctl(SystemctlVerb::Disable, RUST_UNIT)?;
-    journal.step = JournalStep::SourceStopped.as_str().into();
-    save_journal(&journal_path, &journal)?;
-    steps.activate(&journal.migration_uuid, "rust")?;
-    journal.step = JournalStep::Activated.as_str().into();
-    save_journal(&journal_path, &journal)?;
-    if let Err(error) = finish_rollback_to_deno(steps, &journal, options) {
-        eprintln!("rollback-to-deno failed after activation: {error}; restoring Rust");
-        let _ = steps.revert(&journal.migration_uuid);
-        let _ = steps.systemctl(SystemctlVerb::Stop, DENO_UNIT);
-        let _ = steps.systemctl(SystemctlVerb::Enable, RUST_UNIT);
-        let _ = steps.systemctl(SystemctlVerb::Start, RUST_UNIT);
-        let _ = steps.finish(&journal.migration_uuid, "rust");
+        baseline_heartbeat_at: None,
+    });
+    let result = rollback_to_deno_steps(steps, &mut journal, &journal_path, options);
+    if let Err(error) = result {
+        let can_rollback = [
+            JournalStep::Draining.as_str(),
+            JournalStep::Drained.as_str(),
+            JournalStep::SourceStopped.as_str(),
+            JournalStep::Activated.as_str(),
+            JournalStep::TargetStarted.as_str(),
+            JournalStep::TargetVerified.as_str(),
+        ]
+        .contains(&journal.step.as_str());
+        if can_rollback {
+            eprintln!("rollback-to-deno failed: {error}; restoring Rust");
+            if let Err(rollback_error) =
+                rollback_to_rust_after_failure(steps, &mut journal, &journal_path, options)
+            {
+                return Err(format!("{error}; {rollback_error}"));
+            }
+        }
         return Err(error);
     }
-    journal.step = JournalStep::Finished.as_str().into();
-    save_journal(&journal_path, &journal)?;
-    println!("{}", serde_json::json!({"status":"success", "direction":"to-deno", "agentUUID": journal.agent_uuid, "migrationUUID": journal.migration_uuid}));
+    println!(
+        "{}",
+        serde_json::json!({"status":"success", "direction":"to-deno", "agentUUID": journal.agent_uuid, "migrationUUID": journal.migration_uuid})
+    );
     Ok(())
 }
 
-fn finish_rollback_to_deno<S: Steps>(
+fn rollback_to_deno_steps<S: Steps>(
     steps: &mut S,
-    journal: &Journal,
+    journal: &mut Journal,
+    journal_path: &Path,
     options: Options,
 ) -> Result<(), String> {
-    steps.systemctl(SystemctlVerb::Enable, DENO_UNIT)?;
-    steps.systemctl(SystemctlVerb::Start, DENO_UNIT)?;
-    wait_healthy(steps, "deno", DENO_UNIT, options.health_timeout, SystemTime::now())?;
-    steps.finish(&journal.migration_uuid, "deno")?;
+    if before(journal, JournalStep::Drained) {
+        journal.step = JournalStep::Draining.as_str().into();
+        save_journal(journal_path, journal)?;
+        let response = steps.drain("deno")?;
+        validate_drain_response(&response, "deno")?;
+        journal.agent_uuid = response.agent_uuid;
+        journal.migration_uuid = response.migration_uuid.unwrap_or_default();
+        save_journal(journal_path, journal)?;
+        wait_drained(steps, journal, journal_path, options.drain_timeout)?;
+    }
+    if before(journal, JournalStep::SourceStopped) {
+        steps.systemctl(SystemctlVerb::Stop, RUST_UNIT)?;
+        steps.systemctl(SystemctlVerb::Disable, RUST_UNIT)?;
+        journal.step = JournalStep::SourceStopped.as_str().into();
+        save_journal(journal_path, journal)?;
+    }
+    if before(journal, JournalStep::Activated) {
+        steps.activate(&journal.migration_uuid, "rust")?;
+        journal.step = JournalStep::Activated.as_str().into();
+        save_journal(journal_path, journal)?;
+    }
+    if before(journal, JournalStep::TargetStarted) {
+        journal.baseline_heartbeat_at = steps.status()?.last_heartbeat_at;
+        save_journal(journal_path, journal)?;
+        steps.systemctl(SystemctlVerb::Enable, DENO_UNIT)?;
+        steps.systemctl(SystemctlVerb::Start, DENO_UNIT)?;
+        journal.step = JournalStep::TargetStarted.as_str().into();
+        save_journal(journal_path, journal)?;
+    }
+    if before(journal, JournalStep::TargetVerified) {
+        wait_healthy(
+            steps,
+            "deno",
+            DENO_UNIT,
+            options.health_timeout,
+            journal.baseline_heartbeat_at.as_deref(),
+        )?;
+        journal.step = JournalStep::TargetVerified.as_str().into();
+        save_journal(journal_path, journal)?;
+    }
+    if journal.step != JournalStep::Finished.as_str() {
+        steps.finish(&journal.migration_uuid, "deno")?;
+        journal.step = JournalStep::Finished.as_str().into();
+        save_journal(journal_path, journal)?;
+    }
     Ok(())
 }
 
@@ -339,25 +461,139 @@ fn rollback_after_failure<S: Steps>(
         || journal.step == JournalStep::TargetVerified.as_str();
     journal.step = JournalStep::RollingBack.as_str().into();
     save_journal(journal_path, &journal)?;
+    let mut errors = Vec::new();
     if was_activated {
-        let _ = steps.revert(&journal.migration_uuid);
-    }
-    let _ = steps.systemctl(SystemctlVerb::Stop, RUST_UNIT);
-    if journal.previous_rust_identity == Some(true) {
-        let backup = config.identity_path.with_file_name("identity.json.pre-migration");
-        if backup.is_file() {
-            fs::rename(backup, &config.identity_path).map_err(|e| e.to_string())?;
+        if let Err(error) = steps.revert(&journal.migration_uuid) {
+            errors.push(format!("revert: {error}"));
         }
     }
-    let _ = steps.systemctl(SystemctlVerb::Enable, DENO_UNIT);
-    let _ = steps.systemctl(SystemctlVerb::Start, DENO_UNIT);
-    let _ = wait_healthy(steps, "deno", DENO_UNIT, options.health_timeout, SystemTime::now());
-    let _ = steps.finish(&journal.migration_uuid, "deno");
+    if let Err(error) = steps.systemctl(SystemctlVerb::Stop, RUST_UNIT) {
+        errors.push(format!("stop Rust: {error}"));
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Disable, RUST_UNIT) {
+        errors.push(format!("disable Rust: {error}"));
+    }
+    if journal.previous_rust_identity == Some(true) {
+        let backup = config
+            .identity_path
+            .with_file_name("identity.json.pre-migration");
+        if backup.is_file() {
+            if let Err(error) = fs::rename(backup, &config.identity_path) {
+                errors.push(format!("restore Rust identity: {error}"));
+            }
+        }
+    } else if journal.previous_rust_identity == Some(false) {
+        match fs::remove_file(&config.identity_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => errors.push(format!("remove imported Rust identity: {error}")),
+        }
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Enable, DENO_UNIT) {
+        errors.push(format!("enable Deno: {error}"));
+    }
+    journal.baseline_heartbeat_at = match steps.status() {
+        Ok(status) => status.last_heartbeat_at,
+        Err(error) => {
+            errors.push(format!("read Deno baseline: {error}"));
+            None
+        }
+    };
+    if let Err(error) = save_journal(journal_path, &journal) {
+        errors.push(format!("save rollback baseline: {error}"));
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Start, DENO_UNIT) {
+        errors.push(format!("start Deno: {error}"));
+    }
+    if let Err(error) = wait_healthy(
+        steps,
+        "deno",
+        DENO_UNIT,
+        options.health_timeout,
+        journal.baseline_heartbeat_at.as_deref(),
+    ) {
+        errors.push(format!("Deno health gate: {error}"));
+    }
+    if let Err(error) = steps.finish(&journal.migration_uuid, "deno") {
+        errors.push(format!("finish Deno: {error}"));
+    }
     journal.step = JournalStep::RolledBack.as_str().into();
-    save_journal(journal_path, &journal)
+    if let Err(error) = save_journal(journal_path, &journal) {
+        errors.push(format!("save rolled-back journal: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("rollback did not complete: {}", errors.join("; ")))
+    }
 }
 
-fn wait_drained<S: Steps>(steps: &mut S, journal: &mut Journal, path: &Path, timeout: Duration) -> Result<(), String> {
+fn rollback_to_rust_after_failure<S: Steps>(
+    steps: &mut S,
+    journal: &mut Journal,
+    journal_path: &Path,
+    options: Options,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if journal.step == JournalStep::Activated.as_str()
+        || journal.step == JournalStep::TargetStarted.as_str()
+        || journal.step == JournalStep::TargetVerified.as_str()
+    {
+        if let Err(error) = steps.revert(&journal.migration_uuid) {
+            errors.push(format!("revert: {error}"));
+        }
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Stop, DENO_UNIT) {
+        errors.push(format!("stop Deno: {error}"));
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Disable, DENO_UNIT) {
+        errors.push(format!("disable Deno: {error}"));
+    }
+    journal.baseline_heartbeat_at = match steps.status() {
+        Ok(status) => status.last_heartbeat_at,
+        Err(error) => {
+            errors.push(format!("read Rust baseline: {error}"));
+            None
+        }
+    };
+    if let Err(error) = save_journal(journal_path, journal) {
+        errors.push(format!("save rollback baseline: {error}"));
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Enable, RUST_UNIT) {
+        errors.push(format!("enable Rust: {error}"));
+    }
+    if let Err(error) = steps.systemctl(SystemctlVerb::Start, RUST_UNIT) {
+        errors.push(format!("start Rust: {error}"));
+    }
+    if let Err(error) = wait_healthy(
+        steps,
+        "rust",
+        RUST_UNIT,
+        options.health_timeout,
+        journal.baseline_heartbeat_at.as_deref(),
+    ) {
+        errors.push(format!("Rust health gate: {error}"));
+    }
+    if let Err(error) = steps.finish(&journal.migration_uuid, "rust") {
+        errors.push(format!("finish Rust: {error}"));
+    }
+    journal.step = JournalStep::RolledBack.as_str().into();
+    if let Err(error) = save_journal(journal_path, journal) {
+        errors.push(format!("save rolled-back journal: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("rollback did not complete: {}", errors.join("; ")))
+    }
+}
+
+fn wait_drained<S: Steps>(
+    steps: &mut S,
+    journal: &mut Journal,
+    path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
     let started = SystemTime::now();
     loop {
         let status = steps.status()?;
@@ -366,28 +602,42 @@ fn wait_drained<S: Steps>(steps: &mut S, journal: &mut Journal, path: &Path, tim
             save_journal(path, journal)?;
             return Ok(());
         }
-        if SystemTime::now().duration_since(started).unwrap_or_default() >= timeout {
+        if SystemTime::now()
+            .duration_since(started)
+            .unwrap_or_default()
+            >= timeout
+        {
             return Err("drain timeout expired".into());
         }
-        steps.progress(&format!("draining: {} in-flight jobs", status.in_flight_count));
+        steps.progress(&format!(
+            "draining: {} in-flight jobs",
+            status.in_flight_count
+        ));
         steps.sleep(Duration::from_secs(5));
     }
 }
 
-fn wait_healthy<S: Steps>(steps: &mut S, implementation: &str, unit: &str, timeout: Duration, since: SystemTime) -> Result<(), String> {
+fn wait_healthy<S: Steps>(
+    steps: &mut S,
+    implementation: &str,
+    unit: &str,
+    timeout: Duration,
+    baseline: Option<&str>,
+) -> Result<(), String> {
     let started = SystemTime::now();
     loop {
         let status = steps.status()?;
         let heartbeat_ok = status.implementation == implementation
-            && status
-                .last_heartbeat_at
-                .as_deref()
-                .and_then(parse_timestamp)
-                .is_some_and(|heartbeat| heartbeat > since);
+            && status.last_heartbeat_at.is_some()
+            && status.last_heartbeat_at.as_deref() != baseline;
         if heartbeat_ok && steps.systemctl(SystemctlVerb::IsActive, unit).is_ok() {
             return Ok(());
         }
-        if SystemTime::now().duration_since(started).unwrap_or_default() >= timeout {
+        if SystemTime::now()
+            .duration_since(started)
+            .unwrap_or_default()
+            >= timeout
+        {
             return Err(format!("{implementation} health gate timeout"));
         }
         steps.sleep(Duration::from_secs(5));
@@ -395,49 +645,65 @@ fn wait_healthy<S: Steps>(steps: &mut S, implementation: &str, unit: &str, timeo
 }
 
 fn before(journal: &Journal, step: JournalStep) -> bool {
-    let order = ["started", "draining", "drained", "identity_imported", "source_stopped", "activated", "target_started", "target_verified", "finished"];
-    order.iter().position(|v| *v == journal.step.as_str()).unwrap_or(0)
-        < order.iter().position(|v| *v == step.as_str()).unwrap_or(order.len())
-}
-
-fn parse_timestamp(value: &str) -> Option<SystemTime> {
-    let parsed = if let Ok(value) = time::OffsetDateTime::parse(
-        value,
-        &time::format_description::well_known::Rfc3339,
-    ) {
-        value
-    } else {
-        let fractional = time::format_description::parse(
-            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]",
-        )
-        .ok()?;
-        if let Ok(value) = time::PrimitiveDateTime::parse(value, &fractional) {
-            value.assume_utc()
-        } else {
-            let format = time::format_description::parse(
-            "[year]-[month]-[day] [hour]:[minute]:[second]",
-            )
-            .ok()?;
-            time::PrimitiveDateTime::parse(value, &format).ok()?.assume_utc()
-        }
-    };
-    let seconds = parsed.unix_timestamp();
-    if seconds < 0 {
-        return UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()));
-    }
-    UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
+    let order = [
+        "started",
+        "draining",
+        "drained",
+        "identity_imported",
+        "source_stopped",
+        "activated",
+        "target_started",
+        "target_verified",
+        "finished",
+    ];
+    order
+        .iter()
+        .position(|v| *v == journal.step.as_str())
+        .unwrap_or(0)
+        < order
+            .iter()
+            .position(|v| *v == step.as_str())
+            .unwrap_or(order.len())
 }
 
 fn load_journal(path: &Path) -> Result<Option<Journal>, String> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string()),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| e.to_string()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
+fn archive_journal(path: &Path) -> Result<(), String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let archive = path.with_file_name(format!("migration.json.{timestamp}.done"));
+    fs::rename(path, archive).map_err(|e| e.to_string())
+}
+
+fn validate_drain_response(
+    response: &MigrationStatus,
+    expected_target: &str,
+) -> Result<(), String> {
+    if response.migration_uuid.is_none() {
+        return Err("drain response is missing migration_uuid".into());
+    }
+    if response.migration_target.as_deref() != Some(expected_target) {
+        return Err(format!(
+            "drain response migration_target is not {expected_target}"
+        ));
+    }
+    Ok(())
+}
+
 fn save_journal(path: &Path, journal: &Journal) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "journal has no parent".to_owned())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "journal has no parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(".migration.json.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(journal).map_err(|e| e.to_string())?;
@@ -448,17 +714,24 @@ fn save_journal(path: &Path, journal: &Journal) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     use std::io::Write;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    fs::File::open(parent).and_then(|file| file.sync_all()).map_err(|e| e.to_string())
+    fs::File::open(parent)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 fn require_root() -> Result<(), String> {
-    if nix::unistd::geteuid().is_root() { Ok(()) } else { Err("migration must run as root (euid 0 required)".into()) }
+    if nix::unistd::geteuid().is_root() {
+        Ok(())
+    } else {
+        Err("migration must run as root (euid 0 required)".into())
+    }
 }
 
 fn read_deno_identity() -> Result<StoredIdentity, String> {
@@ -466,23 +739,41 @@ fn read_deno_identity() -> Result<StoredIdentity, String> {
     validate_secure_file(Path::new(DENO_TOKEN), 4096)?;
     let uuid = secure_line(Path::new(DENO_UUID))?;
     let token = secure_line(Path::new(DENO_TOKEN))?;
-    if uuid::Uuid::parse_str(&uuid).is_err() { return Err("Deno identity UUID is invalid".into()); }
-    if token.is_empty() { return Err("Deno identity token is empty".into()); }
-    Ok(StoredIdentity { agent_uuid: uuid, agent_token: token })
+    if uuid::Uuid::parse_str(&uuid).is_err() {
+        return Err("Deno identity UUID is invalid".into());
+    }
+    if token.is_empty() {
+        return Err("Deno identity token is empty".into());
+    }
+    Ok(StoredIdentity {
+        agent_uuid: uuid,
+        agent_token: token,
+    })
 }
 
 fn secure_line(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() > 4096 { return Err(format!("{} is empty or too large", path.display())); }
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Err(format!("{} is empty or too large", path.display()));
+    }
     let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", path.display()))?;
     let line = text.trim_end_matches('\n').trim_end_matches('\r');
-    if line.is_empty() || line.contains('\n') || line.contains('\r') { return Err(format!("{} must contain one non-empty line", path.display())); }
+    if line.is_empty() || line.contains('\n') || line.contains('\r') {
+        return Err(format!(
+            "{} must contain one non-empty line",
+            path.display()
+        ));
+    }
     Ok(line.to_owned())
 }
 
 fn validate_secure_file(path: &Path, max: usize) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.len() as usize > max {
+    if !metadata.file_type().is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() as usize > max
+    {
         return Err(format!("insecure identity file: {}", path.display()));
     }
     let mut current = PathBuf::from("/");
@@ -490,20 +781,48 @@ fn validate_secure_file(path: &Path, max: usize) -> Result<(), String> {
         if let std::path::Component::Normal(name) = component {
             current.push(name);
             let item = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
-            if item.uid() != 0 || item.mode() & 0o022 != 0 || (!current.as_path().eq(path) && !item.file_type().is_dir()) {
+            let invalid_type = if current.as_path() == path {
+                !item.file_type().is_file()
+            } else {
+                !item.file_type().is_dir()
+            };
+            if item.uid() != 0 || item.mode() & 0o022 != 0 || invalid_type {
                 return Err(format!("insecure identity parent: {}", current.display()));
             }
         }
     }
-    let _ = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|e| e.to_string())?;
+    let _ = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn backup_rust_identity(config: &AgentConfig, deno: &StoredIdentity) -> Result<bool, String> {
-    let Some(existing) = identity::load(&config.identity_path).map_err(|e| e.to_string())? else { return Ok(false); };
-    if existing.agent_uuid == deno.agent_uuid { return Ok(false); }
-    let backup = config.identity_path.with_file_name("identity.json.pre-migration");
-    fs::copy(&config.identity_path, &backup).map_err(|e| e.to_string())?;
+    let Some(existing) = identity::load(&config.identity_path).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if existing.agent_uuid == deno.agent_uuid {
+        return Ok(false);
+    }
+    let backup = config
+        .identity_path
+        .with_file_name("identity.json.pre-migration");
+    let mut destination = fs::OpenOptions::new();
+    destination
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600);
+    let mut destination = destination.open(&backup).map_err(|e| e.to_string())?;
+    let mut source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&config.identity_path)
+        .map_err(|e| e.to_string())?;
+    io::copy(&mut source, &mut destination).map_err(|e| e.to_string())?;
+    destination.sync_all().map_err(|e| e.to_string())?;
     fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -515,83 +834,171 @@ struct ProductionSteps {
 }
 
 impl Steps for ProductionSteps {
-    fn now(&self) -> String { time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default() }
-    fn drain(&mut self, target: &str) -> Result<MigrationStatus, String> { self.runtime.block_on(self.client.migration_drain(target, &self.identity)).map_err(|e| e.to_string()) }
-    fn status(&mut self) -> Result<MigrationStatus, String> { self.runtime.block_on(self.client.migration_status(&self.identity)).map_err(|e| e.to_string()) }
-    fn activate(&mut self, uuid: &str, expected: &str) -> Result<MigrationStatus, String> { self.runtime.block_on(self.client.migration_activate(uuid, expected, &self.identity)).map_err(|e| e.to_string()) }
-    fn revert(&mut self, uuid: &str) -> Result<MigrationStatus, String> { self.runtime.block_on(self.client.migration_revert(uuid, &self.identity)).map_err(|e| e.to_string()) }
-    fn finish(&mut self, uuid: &str, implementation: &str) -> Result<MigrationStatus, String> { self.runtime.block_on(self.client.migration_finish(uuid, implementation, &self.identity)).map_err(|e| e.to_string()) }
+    fn now(&self) -> String {
+        time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default()
+    }
+    fn drain(&mut self, target: &str) -> Result<MigrationStatus, String> {
+        self.runtime
+            .block_on(self.client.migration_drain(target, &self.identity))
+            .map_err(|e| e.to_string())
+    }
+    fn status(&mut self) -> Result<MigrationStatus, String> {
+        self.runtime
+            .block_on(self.client.migration_status(&self.identity))
+            .map_err(|e| e.to_string())
+    }
+    fn activate(&mut self, uuid: &str, expected: &str) -> Result<MigrationStatus, String> {
+        self.runtime
+            .block_on(
+                self.client
+                    .migration_activate(uuid, expected, &self.identity),
+            )
+            .map_err(|e| e.to_string())
+    }
+    fn revert(&mut self, uuid: &str) -> Result<MigrationStatus, String> {
+        self.runtime
+            .block_on(self.client.migration_revert(uuid, &self.identity))
+            .map_err(|e| e.to_string())
+    }
+    fn finish(&mut self, uuid: &str, implementation: &str) -> Result<MigrationStatus, String> {
+        self.runtime
+            .block_on(
+                self.client
+                    .migration_finish(uuid, implementation, &self.identity),
+            )
+            .map_err(|e| e.to_string())
+    }
     fn systemctl(&mut self, verb: SystemctlVerb, unit: &str) -> Result<(), String> {
         let allowed = [DENO_UNIT, RUST_UNIT];
-        if !allowed.contains(&unit) { return Err("systemctl unit is not allowlisted".into()); }
-        let executable = if Path::new("/usr/bin/systemctl").is_file() { "/usr/bin/systemctl" } else { "/bin/systemctl" };
+        if !allowed.contains(&unit) {
+            return Err("systemctl unit is not allowlisted".into());
+        }
+        let executable = if Path::new("/usr/bin/systemctl").is_file() {
+            "/usr/bin/systemctl"
+        } else {
+            "/bin/systemctl"
+        };
         let mut command = Command::new(executable);
         command.arg(verb.as_str());
         if verb == SystemctlVerb::IsActive {
             command.arg("--quiet");
         }
         let status = command.arg(unit).status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err(format!("systemctl {} {} failed", verb.as_str(), unit)) }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("systemctl {} {} failed", verb.as_str(), unit))
+        }
     }
-    fn sleep(&mut self, duration: Duration) { std::thread::sleep(duration); }
-    fn progress(&self, message: &str) { eprintln!("{message}"); }
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+    fn progress(&self, message: &str) {
+        eprintln!("{message}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, VecDeque};
 
     struct FakeSteps {
         calls: Vec<String>,
-        drain_statuses: Vec<u64>,
+        statuses: VecDeque<MigrationStatus>,
+        drain_in_flight: VecDeque<u64>,
+        failures: HashMap<String, String>,
     }
 
     impl FakeSteps {
-        fn status_value(&mut self) -> u64 {
-            self.drain_statuses.pop().unwrap_or(0)
-        }
-
-        fn status_for(&mut self, implementation: &str) -> MigrationStatus {
+        fn status_value(
+            implementation: &str,
+            heartbeat: &str,
+            in_flight_count: u64,
+        ) -> MigrationStatus {
             MigrationStatus {
                 agent_uuid: "11111111-1111-4111-8111-111111111111".into(),
                 implementation: implementation.into(),
                 migration_state: "switching".into(),
                 migration_uuid: Some("migration-1".into()),
                 migration_source: Some("deno".into()),
-                migration_target: Some("rust".into()),
+                migration_target: Some(
+                    if implementation == "rust" {
+                        "rust"
+                    } else {
+                        "deno"
+                    }
+                    .into(),
+                ),
                 draining: false,
                 implementation_fenced: false,
-                last_heartbeat_at: Some("2099-01-01T00:00:00Z".into()),
-                in_flight_count: self.status_value(),
+                last_heartbeat_at: Some(heartbeat.into()),
+                in_flight_count,
             }
+        }
+
+        fn with_statuses(statuses: Vec<MigrationStatus>) -> Self {
+            Self {
+                calls: Vec::new(),
+                statuses: statuses.into(),
+                drain_in_flight: VecDeque::new(),
+                failures: HashMap::new(),
+            }
+        }
+
+        fn maybe_fail(&self, name: &str) -> Result<(), String> {
+            self.failures.get(name).cloned().map_or(Ok(()), Err)
         }
     }
 
     impl Steps for FakeSteps {
-        fn now(&self) -> String { "2027-01-02T00:00:00Z".into() }
+        fn now(&self) -> String {
+            "2027-01-02T00:00:00Z".into()
+        }
         fn drain(&mut self, target: &str) -> Result<MigrationStatus, String> {
             self.calls.push(format!("drain:{target}"));
-            Ok(self.status_for("deno"))
+            self.maybe_fail(&format!("drain:{target}"))?;
+            Ok(MigrationStatus {
+                agent_uuid: "11111111-1111-4111-8111-111111111111".into(),
+                implementation: if target == "rust" { "deno" } else { "rust" }.into(),
+                migration_state: "switching".into(),
+                migration_uuid: Some("migration-1".into()),
+                migration_source: Some(if target == "rust" { "deno" } else { "rust" }.into()),
+                migration_target: Some(target.into()),
+                draining: true,
+                implementation_fenced: false,
+                last_heartbeat_at: Some("baseline".into()),
+                in_flight_count: self.drain_in_flight.pop_front().unwrap_or(0),
+            })
         }
         fn status(&mut self) -> Result<MigrationStatus, String> {
             self.calls.push("status".into());
-            Ok(self.status_for("rust"))
+            self.maybe_fail("status")?;
+            Ok(self
+                .statuses
+                .pop_front()
+                .unwrap_or_else(|| Self::status_value("rust", "changed", 0)))
         }
         fn activate(&mut self, uuid: &str, expected: &str) -> Result<MigrationStatus, String> {
             self.calls.push(format!("activate:{uuid}:{expected}"));
-            Ok(self.status_for("deno"))
+            self.maybe_fail(&format!("activate:{uuid}:{expected}"))?;
+            Ok(Self::status_value(expected, "activated", 0))
         }
         fn revert(&mut self, uuid: &str) -> Result<MigrationStatus, String> {
             self.calls.push(format!("revert:{uuid}"));
-            Ok(self.status_for("deno"))
+            self.maybe_fail(&format!("revert:{uuid}"))?;
+            Ok(Self::status_value("deno", "reverted", 0))
         }
         fn finish(&mut self, uuid: &str, implementation: &str) -> Result<MigrationStatus, String> {
             self.calls.push(format!("finish:{uuid}:{implementation}"));
-            Ok(self.status_for(implementation))
+            self.maybe_fail(&format!("finish:{uuid}:{implementation}"))?;
+            Ok(Self::status_value(implementation, "finished", 0))
         }
         fn systemctl(&mut self, verb: SystemctlVerb, unit: &str) -> Result<(), String> {
             self.calls.push(format!("{}:{unit}", verb.as_str()));
-            Ok(())
+            self.maybe_fail(&format!("{}:{unit}", verb.as_str()))
         }
         fn sleep(&mut self, _: Duration) {}
         fn progress(&self, _: &str) {}
@@ -601,17 +1008,22 @@ mod tests {
     fn journal_round_trip_is_private_and_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("migration.json");
-        let journal = Journal { version: 1, direction: "to-rust".into(), agent_uuid: "u".into(), migration_uuid: "m".into(), step: "started".into(), updated_at: "now".into(), previous_rust_identity: Some(false) };
+        let journal = Journal {
+            version: 1,
+            direction: "to-rust".into(),
+            agent_uuid: "u".into(),
+            migration_uuid: "m".into(),
+            step: "started".into(),
+            updated_at: "now".into(),
+            previous_rust_identity: Some(false),
+            baseline_heartbeat_at: None,
+        };
         save_journal(&path, &journal).unwrap();
         assert_eq!(load_journal(&path).unwrap(), Some(journal));
-        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    fn timestamp_parser_accepts_both_server_formats() {
-        assert!(parse_timestamp("2027-01-02T12:00:00Z").is_some());
-        assert!(parse_timestamp("2027-01-02 12:00:00.123456").is_some());
-        assert!(parse_timestamp("2027-01-02 12:00:00").is_some());
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -622,19 +1034,109 @@ mod tests {
             state_dir: dir.path().join("state"),
             ..AgentConfig::default()
         };
-        let mut steps = FakeSteps { calls: Vec::new(), drain_statuses: vec![0, 1] };
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "changed", 0),
+        ]);
         let deno = StoredIdentity {
             agent_uuid: "11111111-1111-4111-8111-111111111111".into(),
             agent_token: "token".into(),
         };
-        migrate(&mut steps, &config, deno, Options { drain_timeout: Duration::from_secs(1), health_timeout: Duration::from_secs(1) }).unwrap();
-        assert!(steps.calls.iter().position(|v| v.starts_with("drain:")).unwrap() < steps.calls.iter().position(|v| v == "stop:mnscloud-agent.service").unwrap());
+        migrate(
+            &mut steps,
+            &config,
+            deno,
+            Options {
+                drain_timeout: Duration::from_secs(1),
+                health_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+        assert!(
+            steps
+                .calls
+                .iter()
+                .position(|v| v.starts_with("drain:"))
+                .unwrap()
+                < steps
+                    .calls
+                    .iter()
+                    .position(|v| v == "stop:mnscloud-agent.service")
+                    .unwrap()
+        );
         assert!(steps.calls.iter().any(|v| v == "finish:migration-1:rust"));
     }
 
     #[test]
+    fn drain_requires_uuid_and_expected_target() {
+        let response = MigrationStatus {
+            agent_uuid: "u".into(),
+            implementation: "deno".into(),
+            migration_state: "switching".into(),
+            migration_uuid: None,
+            migration_source: Some("deno".into()),
+            migration_target: Some("rust".into()),
+            draining: true,
+            implementation_fenced: false,
+            last_heartbeat_at: None,
+            in_flight_count: 0,
+        };
+        assert!(validate_drain_response(&response, "rust").is_err());
+    }
+
+    #[test]
+    fn finished_journal_is_archived_before_new_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            identity_path: dir.path().join("identity.json"),
+            state_dir: dir.path().join("state"),
+            ..AgentConfig::default()
+        };
+        let path = config.state_dir.join("migration.json");
+        save_journal(
+            &path,
+            &Journal {
+                version: 1,
+                direction: "to-rust".into(),
+                agent_uuid: "u".into(),
+                migration_uuid: "old".into(),
+                step: "finished".into(),
+                updated_at: "now".into(),
+                previous_rust_identity: Some(false),
+                baseline_heartbeat_at: None,
+            },
+        )
+        .unwrap();
+        let deno = StoredIdentity {
+            agent_uuid: "11111111-1111-4111-8111-111111111111".into(),
+            agent_token: "token".into(),
+        };
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "changed", 0),
+        ]);
+        migrate(
+            &mut steps,
+            &config,
+            deno,
+            Options {
+                drain_timeout: Duration::from_secs(1),
+                health_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+        assert!(fs::read_dir(config.state_dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".done")));
+    }
+
+    #[test]
     fn identity_validation_rejects_symlink_and_group_writable_file() {
-        if !nix::unistd::geteuid().is_root() { return; }
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         fs::write(&target, "value\n").unwrap();

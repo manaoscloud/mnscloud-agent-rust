@@ -193,13 +193,8 @@ impl ProtocolClient {
         identity: &StoredIdentity,
     ) -> Result<MigrationStatus, ClientError> {
         let response: serde_json::Value = self.post(path, &body, Some(identity)).await?;
-        serde_json::from_value(
-            response
-                .get("data")
-                .cloned()
-                .unwrap_or(response),
-        )
-        .map_err(ClientError::Decode)
+        serde_json::from_value(response.get("data").cloned().unwrap_or(response))
+            .map_err(ClientError::Decode)
     }
 
     pub async fn migration_drain(
@@ -219,14 +214,10 @@ impl ProtocolClient {
         &self,
         identity: &StoredIdentity,
     ) -> Result<MigrationStatus, ClientError> {
-        let response: serde_json::Value = self.get("/agent/migration/status", Some(identity)).await?;
-        serde_json::from_value(
-            response
-                .get("data")
-                .cloned()
-                .unwrap_or(response),
-        )
-        .map_err(ClientError::Decode)
+        let response: serde_json::Value =
+            self.get("/agent/migration/status", Some(identity)).await?;
+        serde_json::from_value(response.get("data").cloned().unwrap_or(response))
+            .map_err(ClientError::Decode)
     }
 
     pub async fn migration_activate(

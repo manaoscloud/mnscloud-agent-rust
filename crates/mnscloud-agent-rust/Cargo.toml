@@ -9,6 +9,7 @@ build = "build.rs"
 tempfile = "3"
 clap = { version = "4.5", features = ["derive"] }
 serde_json.workspace = true
+serde.workspace = true
 agent-rust-core = { path = "../agent-rust-core" }
 agent-rust-helper = { path = "../agent-rust-helper" }
 agent-rust-host = { path = "../agent-rust-host" }
