@@ -36,7 +36,9 @@
     },
     "domain": {
       "type": "string",
-      "pattern": "^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+      "minLength": 1,
+      "maxLength": 254,
+      "description": "Normalized by the agent (trim, lower case, one trailing dot removed) and then validated as a host name, as in the Deno Agent."
     },
     "domains": {
       "type": "array",

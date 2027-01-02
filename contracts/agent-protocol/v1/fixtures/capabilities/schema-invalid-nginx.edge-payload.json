@@ -1,1 +1,1 @@
-{"command":"nginx.edge.domain.activate","domain":"../etc/passwd"}
+{"command":"nginx.edge.domain.delete","domain":"www.example.com"}

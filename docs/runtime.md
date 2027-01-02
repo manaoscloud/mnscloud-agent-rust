@@ -92,24 +92,36 @@ The `nginx-edge.manage` capability handles `nginx.edge` jobs for ThemeDomain vho
 accepts only the Deno command set (`website.edge.domains`, domain activate/remove/inspect, config
 test, and reload), validates FQDNs and location paths before sending a typed helper request, and
 the root helper revalidates the request, renders from fixed validated values, writes atomically,
-tests with `/usr/sbin/nginx -t`, and reloads with `/usr/sbin/nginx -s reload`. Failed activation or
-removal restores the previous file. Runtime reconcile apply for `mnscloud-nginx` is accepted;
+tests nginx and reloads it with the allowlisted commands below. Runtime reconcile apply for `mnscloud-nginx` is accepted;
 ThemeDomain re-rendering is part of the same helper boundary and reports `themeDomains` in the
 completion result.
-The Rust Agent infers `nginx-edge.manage` from host state: nginx must be a trusted executable and
-`/etc/nginx/mnscloud` must be a real root-owned, non-group/world-writable directory. The
-`mnscloud.nginx.update` API zone is inferred from the regular product update script at
-`/opt/mnscloud/mnscloud-nginx/scripts/update-nginx.sh`, never from free text in `agent.conf`.
-Nginx edge test and reload commands are intentionally narrower than the Deno Agent. Rust parses the
-configured command and accepts only an absolute, root-owned, non-group/world-writable nginx binary
-with `-t` or `-s reload`, or exactly `systemctl reload nginx`. It never invokes `sh -lc`; all edge
-configuration writes remain atomic and are tested before reload.
+The Rust Agent has no `[capabilities]` flags: it infers `nginx-edge.manage` from host state (nginx
+is a trusted executable and `/etc/nginx/mnscloud` is a real root-owned, non-group/world-writable
+directory). The agent registers the handler with that rule and the helper re-checks it at every
+entry point; when it is off, job operations are refused and the internal re-render and render
+revision do nothing, as in the Deno Agent. The `mnscloud_api` rate-limit zone (`limit_req`) is
+rendered when `mnscloud.nginx.update` holds, inferred by the same rule the agent uses to announce
+that capability: the regular product update script at
+`/opt/mnscloud/mnscloud-nginx/scripts/update-nginx.sh` exists (the mnscloud-nginx runtime declares
+the zone). Values come from the `[nginx.edge]` section of `/etc/mnscloud/agent-rust/agent.conf`
+(Deno key names and defaults) and the `/etc/mnscloud/nginx.env` webapps overrides, re-read at every
+operation.
+
+Nginx edge test and reload commands are intentionally narrower than the Deno Agent, which runs the
+configured strings with `sh -lc`. Rust never uses a shell and accepts only: test `nginx -t` or
+`/usr/sbin/nginx -t`; reload `systemctl reload nginx` (absolute `/usr/bin/systemctl` or
+`/bin/systemctl` accepted), `nginx -s reload` or `/usr/sbin/nginx -s reload`. Any other configured
+string is refused. Executables must be root-owned, not group/world-writable, with every ancestor
+verified. Configured directories must be absolute without `.`/`..`, and every ancestor must be a
+root-owned real directory. The job payload domain is normalized (trim, lower case, one trailing dot
+removed) before validation, as in Deno.
 
 The helper applies an edge change as one transaction: every rendered file (and, for
 `website.edge.domains`, the state file) is rendered before any write, all files are tested together,
 and a failed write or nginx test restores every snapshot. A reload failure follows Deno parity: the
 tested files remain installed and the reload error is returned. Certificate cleanup after a
-successful domain removal unlinks live/archive entries without following symlinks. The two internal
+successful domain removal unlinks live/archive entries without following symlinks and removes the
+renewal `<domain>.conf` only when it is a regular file or a symlink (never a directory). The two internal
 helper operations, `NginxEdgeRerender` and `NginxEdgeRenderRevision`, are reachable only by the
 agent over the root-owned helper socket and have the same trust boundary as every other helper
 operation.

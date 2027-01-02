@@ -1393,7 +1393,23 @@ struct NginxEdgeInputs {
     nginx_path: PathBuf,
 }
 
+/// `nginx-edge.manage` is inferred from host state (the Rust Agent has no `[capabilities]` flags):
+/// the same rule as the agent's handler registration, re-checked by the helper at every entry.
+fn nginx_edge_enabled() -> bool {
+    fs::symlink_metadata("/etc/nginx/mnscloud")
+        .map(|metadata| {
+            metadata.file_type().is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        })
+        .unwrap_or(false)
+}
+
 fn real_nginx_edge_inputs(config: &HelperConfig) -> Result<NginxEdgeInputs, (ErrorCode, String)> {
+    if !nginx_edge_enabled() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Agent capability is disabled: nginx-edge.manage.".into(),
+        ));
+    }
     Ok(NginxEdgeInputs {
         agent_config_text: fs::read_to_string(
             agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH,
@@ -1524,11 +1540,16 @@ fn nginx_edge_operation_with_inputs(
             for path in [
                 Path::new(&nginx_config.ssl_live_dir).join(&domain),
                 Path::new(&nginx_config.ssl_archive_dir).join(&domain),
-                Path::new(&nginx_config.ssl_renewal_dir).join(format!("{domain}.conf")),
-            ] {
+]
+            {
                 remove_path_nofollow(&path)
                     .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             }
+            // Deno removes the renewal file non-recursively: never delete a directory here.
+            remove_file_nofollow(
+                &Path::new(&nginx_config.ssl_renewal_dir).join(format!("{domain}.conf")),
+            )
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             Ok(serde_json::json!({"domain": domain, "path": path, "removed": previous.is_some()}))
         }
         "website.edge.domains" => {
@@ -1961,6 +1982,10 @@ fn nginx_edge_rerender(
     config: &HelperConfig,
     deadline: Instant,
 ) -> Result<Value, (ErrorCode, String)> {
+    // Deno rerenderNginxEdgeDomains returns [] when nginx-edge.manage is off.
+    if !nginx_edge_enabled() {
+        return Ok(serde_json::json!({"themeDomains": []}));
+    }
     rerender_theme_domains(config, deadline)
 }
 
@@ -2053,6 +2078,10 @@ fn nginx_edge_render_revision(
     config: &HelperConfig,
     deadline: Instant,
 ) -> Result<Value, (ErrorCode, String)> {
+    // Deno ensureNginxEdgeRenderRevision does nothing when nginx-edge.manage is off.
+    if !nginx_edge_enabled() {
+        return Ok(serde_json::json!({"changed": false}));
+    }
     let inputs = real_nginx_edge_inputs(config)?;
     nginx_edge_render_revision_with_inputs(config, deadline, &inputs)
 }
