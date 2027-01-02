@@ -7,6 +7,7 @@ use time::format_description::well_known::Rfc3339;
 
 pub mod database_principal;
 pub mod nginx_edge;
+pub mod website_edge;
 pub use database_principal::{
     AUTHENTICATION_DATABASE_CAPABILITY, AUTHENTICATION_DATABASE_JOB_TYPE,
     DATABASE_PRINCIPAL_CAPABILITY, DATABASE_PRINCIPAL_JOB_TYPE,

@@ -177,6 +177,22 @@ pub enum Operation {
     },
     NginxEdgeRerender,
     NginxEdgeRenderRevision,
+    CertbotIssue {
+        domain: String,
+        email: String,
+    },
+    CertbotRenew,
+    CertbotInspect {
+        domain: String,
+    },
+    WebsiteSite {
+        command: String,
+        site: String,
+        version: String,
+        sha256: String,
+        hosts: Vec<String>,
+        archive: Option<String>,
+    },
     SchemaReleasePrepare {
         request: SchemaReconcileRequest,
     },
@@ -442,6 +458,8 @@ pub enum ResultValue {
     Housekeeping(Option<agent_rust_handlers_runtime::HousekeepingReport>),
     RuntimeReconcile(serde_json::Value),
     NginxEdge(serde_json::Value),
+    Certbot(serde_json::Value),
+    WebsiteSite(serde_json::Value),
     DatabasePrincipal(serde_json::Value),
     AuthenticationDatabasePrincipal(serde_json::Value),
     LogsRefresh(bool),
@@ -628,7 +646,10 @@ fn bounded_response(response: &Response) -> Response {
                     }
                 }
             }
-            ResultValue::RuntimeReconcile(_) | ResultValue::NginxEdge(_) => {}
+            ResultValue::RuntimeReconcile(_)
+            | ResultValue::NginxEdge(_)
+            | ResultValue::Certbot(_)
+            | ResultValue::WebsiteSite(_) => {}
             ResultValue::DatabasePrincipal(_) | ResultValue::AuthenticationDatabasePrincipal(_) => {
             }
             ResultValue::LogsRefresh(_) => {}
@@ -1162,6 +1183,42 @@ async fn execute(
                     Err((code, message)) => Response::error(code, message),
                 }
             }
+            Operation::CertbotIssue { domain, email } => {
+                match certbot_issue(&config, &domain, &email, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::CertbotRenew => match certbot_renew(&config, operation_deadline) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::CertbotInspect { domain } => match certbot_inspect(&config, &domain) {
+                Ok(value) => Response::ok(ResultValue::Certbot(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::WebsiteSite {
+                command,
+                site,
+                version,
+                sha256,
+                hosts,
+                archive,
+            } => match website_site(
+                &config,
+                WebsiteSiteInput {
+                    command: &command,
+                    site: &site,
+                    version: &version,
+                    sha256: &sha256,
+                    hosts: &hosts,
+                    archive: archive.as_deref().map(Path::new),
+                },
+                operation_deadline,
+            ) {
+                Ok(value) => Response::ok(ResultValue::WebsiteSite(value)),
+                Err((code, message)) => Response::error(code, message),
+            },
             Operation::SchemaReleasePrepare { request }
             | Operation::SchemaReconcile { request } => {
                 match schema_reconcile(&config, &request, operation_deadline) {
@@ -1629,6 +1686,287 @@ fn trusted_command(path: &Path) -> Result<(), (ErrorCode, String)> {
         ));
     }
     Ok(())
+}
+
+fn certbot_path() -> Result<PathBuf, (ErrorCode, String)> {
+    let text = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH)
+        .unwrap_or_default();
+    let configured = agent_rust_handlers_runtime::nginx_edge::ini_section(&text, "certbot")
+        .remove("command")
+        .unwrap_or_else(|| "certbot".into());
+    let path = match configured.as_str() {
+        "certbot" => ["/usr/bin/certbot", "/snap/bin/certbot"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
+        "/usr/bin/certbot" | "/snap/bin/certbot" => Some(configured.into()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "certbot executable is not allowlisted".into(),
+        )
+    })?;
+    trusted_command(&path)?;
+    Ok(path)
+}
+
+fn certbot_run(
+    config: &HelperConfig,
+    args: &[String],
+    deadline: Instant,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    let path = certbot_path()?;
+    run_bounded_until(config, &path, args, deadline, false)
+}
+
+fn output_text(bytes: &[u8], limit: usize) -> String {
+    String::from_utf8_lossy(bytes).chars().take(limit).collect()
+}
+
+fn certbot_issue(
+    config: &HelperConfig,
+    domain: &str,
+    email: &str,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let domain = agent_rust_handlers_runtime::nginx_edge::validate_domain(domain)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    if email.trim().is_empty() {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Certificate email is required.".into(),
+        ));
+    }
+    let request = NginxEdgeRequest {
+        command: "nginx.edge.domain.activate".into(),
+        domain: Some(domain.clone()),
+        domains: None,
+        root_domains: None,
+    };
+    nginx_edge_operation(config, &request, deadline)?;
+    let nginx = load_nginx_edge_config()?;
+    let args = vec![
+        "certonly".into(),
+        "--webroot".into(),
+        "-w".into(),
+        nginx.acme_root,
+        "-d".into(),
+        domain.clone(),
+        "--email".into(),
+        email.trim().into(),
+        "--agree-tos".into(),
+        "--non-interactive".into(),
+        "--keep-until-expiring".into(),
+    ];
+    let output = certbot_run(config, &args, deadline)?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            output_text(
+                if output.stderr.is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                },
+                2_000,
+            ),
+        ));
+    }
+    nginx_edge_operation(config, &request, deadline)?;
+    let path =
+        agent_rust_handlers_runtime::nginx_edge::config_path(&load_nginx_edge_config()?, &domain);
+    Ok(
+        serde_json::json!({"domain": domain, "path": path, "sslEnabled": true, "email": email.trim(), "stdout": output_text(&output.stdout, MAX_OUTPUT_BYTES)}),
+    )
+}
+
+fn certbot_renew(config: &HelperConfig, deadline: Instant) -> Result<Value, (ErrorCode, String)> {
+    let nginx = load_nginx_edge_config()?;
+    let inputs = real_nginx_edge_inputs(config)?;
+    let (_, test_args) = configured_nginx_command_with_inputs(config, false, &inputs)?;
+    let (_, reload_args) = configured_nginx_command_with_inputs(config, true, &inputs)?;
+    let fixed = format!(
+        "{} && {}",
+        test_args
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
+        reload_args
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let args = vec![
+        "renew".into(),
+        "--webroot".into(),
+        "-w".into(),
+        nginx.acme_root,
+        "--deploy-hook".into(),
+        fixed,
+    ];
+    let output = certbot_run(config, &args, deadline)?;
+    if !output.status.success() {
+        return Err((
+            ErrorCode::OperationFailed,
+            output_text(
+                if output.stderr.is_empty() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                },
+                2_000,
+            ),
+        ));
+    }
+    Ok(
+        serde_json::json!({"stdout": output_text(&output.stdout, MAX_OUTPUT_BYTES), "stderr": output_text(&output.stderr, MAX_OUTPUT_BYTES)}),
+    )
+}
+
+fn certbot_inspect(_config: &HelperConfig, domain: &str) -> Result<Value, (ErrorCode, String)> {
+    let domain = agent_rust_handlers_runtime::nginx_edge::validate_domain(domain)
+        .map_err(|message| (ErrorCode::InvalidRequest, message))?;
+    let nginx = load_nginx_edge_config()?;
+    Ok(
+        serde_json::json!({"domain": domain, "sslEnabled": agent_rust_handlers_runtime::nginx_edge::has_certificate(&nginx.ssl_live_dir, &domain), "livePath": format!("{}/{domain}", nginx.ssl_live_dir.trim_end_matches('/')), "renewalPath": format!("{}/{domain}.conf", nginx.ssl_renewal_dir.trim_end_matches('/'))}),
+    )
+}
+
+struct WebsiteSiteInput<'a> {
+    command: &'a str,
+    site: &'a str,
+    version: &'a str,
+    sha256: &'a str,
+    hosts: &'a [String],
+    archive: Option<&'a Path>,
+}
+
+fn website_site(
+    config: &HelperConfig,
+    input: WebsiteSiteInput<'_>,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let script_name = if input.command == "install" {
+        "site-install.sh"
+    } else if input.command == "remove" {
+        "site-remove.sh"
+    } else {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!("Unknown website site command: {}", input.command),
+        ));
+    };
+    if input.site.len() != 32 || !input.site.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "Website site id must be 32 hex characters".into(),
+        ));
+    }
+    let script = Path::new("/opt/mnscloud/mnscloud-webapps/scripts").join(script_name);
+    trusted_command(&script).map_err(|_| {
+        (
+            ErrorCode::NotFound,
+            format!("{script_name} is missing; update mnscloud-webapps first"),
+        )
+    })?;
+    let work = config
+        .root_state_dir
+        .join(format!("website-site-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&work).map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+    let result = (|| {
+        let mut args = vec![
+            script.to_string_lossy().into_owned(),
+            "--env".into(),
+            "/etc/mnscloud/webapps/webapps.env".into(),
+            "--site".into(),
+            input.site.into(),
+        ];
+        if input.command == "install" {
+            args.extend([
+                "--version".into(),
+                input.version.into(),
+                "--sha256".into(),
+                input.sha256.into(),
+            ]);
+            for host in input.hosts {
+                args.extend(["--host".into(), host.clone()]);
+            }
+            let source = input.archive.ok_or_else(|| {
+                (
+                    ErrorCode::InvalidRequest,
+                    "Website snapshot archive is required".into(),
+                )
+            })?;
+            let target = work.join("site.tar.gz");
+            let mut src = open_verified_regular_file(source)?;
+            let stat = fstat(&src).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+            if stat.st_size < 0
+                || stat.st_size as u64
+                    > agent_rust_handlers_runtime::website_edge::WEBSITE_SITE_MAX_ARCHIVE_BYTES
+            {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    "Website snapshot exceeds 100 MB".into(),
+                ));
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut dst = options
+                .open(&target)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            io::copy(&mut src, &mut dst)
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            dst.sync_all()
+                .map_err(|e| (ErrorCode::OperationFailed, e.to_string()))?;
+            let actual = sha256_file(&target)?;
+            if actual != input.sha256 {
+                return Err((
+                    ErrorCode::VerificationFailed,
+                    format!("Website snapshot checksum mismatch: got {actual}"),
+                ));
+            }
+            args.extend(["--archive".into(), target.to_string_lossy().into_owned()]);
+        }
+        let output = run_bounded_until(config, Path::new("/bin/bash"), &args, deadline, false)?;
+        if !output.status.success() {
+            return Err((
+                ErrorCode::OperationFailed,
+                output_text(
+                    if output.stderr.is_empty() {
+                        &output.stdout
+                    } else {
+                        &output.stderr
+                    },
+                    2_000,
+                ),
+            ));
+        }
+        Ok(
+            serde_json::json!({"command": input.command, "output": output_text(&output.stdout, 2_000)}),
+        )
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn sha256_file(path: &Path) -> Result<String, (ErrorCode, String)> {
+    let mut file = File::open(path).map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let size = file
+            .read(&mut buf)
+            .map_err(|e| (ErrorCode::VerificationFailed, e.to_string()))?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buf[..size]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn verify_nginx_ancestors(path: &Path) -> Result<(), (ErrorCode, String)> {
@@ -2127,6 +2465,10 @@ fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
             | Operation::NginxEdge { .. }
             | Operation::NginxEdgeRerender
             | Operation::NginxEdgeRenderRevision
+            | Operation::CertbotIssue { .. }
+            | Operation::CertbotRenew
+            | Operation::CertbotInspect { .. }
+            | Operation::WebsiteSite { .. }
             | Operation::SchemaReleasePrepare { .. }
             | Operation::SchemaReconcile { .. }
             | Operation::DatabasePrincipal { .. }

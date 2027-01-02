@@ -1,0 +1,1 @@
+{"command":"certbot.certificate.issue","domain":"www.example.com","email":"ops@example.com","requestedAt":"2027-01-01T00:00:00Z"}

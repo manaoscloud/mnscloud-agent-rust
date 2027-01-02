@@ -128,3 +128,23 @@ operation.
 
 Certificate detection is only an existence check: it follows the live PEM symlinks with normal
 metadata calls and requires both `fullchain.pem` and `privkey.pem` to resolve to regular files.
+# R5.5b certbot and website site
+
+R5.5b adds `certbot.manage` (`certbot` jobs) and `mnscloud.webapps.site.v1` (`website.site` jobs).
+The unprivileged Agent retains the API bearer and performs snapshot downloads and ACME API calls;
+the root helper receives only typed operations. Certbot is accepted only as `certbot`, `/usr/bin/certbot`,
+or `/snap/bin/certbot`, with root-owned, non-writable ancestors. Certbot issue, renew, and inspect use
+the existing R5.5a nginx transaction and fixed argv construction. Renew's deploy hook is a fixed rendered
+string of the allowlisted nginx test/reload argv; it is passed to certbot, never evaluated by a shell.
+
+Website snapshots are streamed into the Agent's private staging area with a 100 MiB cap, bearer headers
+only for the API origin, and SHA-256 verification. The helper copies and re-hashes the archive before
+running the verified webapps script with the fixed env file. The hook exchange for wildcard certificates
+uses a root-owned 0700 directory and typed helper operations rather than a shared directory owned by the
+Agent. Capability availability is inferred from verified executable/script/config files; there are no
+`[capabilities]` flags in the Rust Agent.
+
+Failures use `CERTBOT_COMMAND_NOT_IMPLEMENTED`, `CERTBOT_COMMAND_FAILED`, `WEBSITE_SITE_INSTALL_FAILED`,
+and `WEBSITE_SITE_REMOVE_FAILED` (the latter two messages are bounded to 500 characters). This Rust
+implementation deliberately uses no shell for privileged command execution; that and the fixed deploy
+hook are the R5.5b deviations from the Deno implementation.
