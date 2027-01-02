@@ -1,7 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "type": "object",
-  "required": ["command"],
-  "properties": {"command": {"type": "string"}, "domain": {"type": "string"}, "configPath": {"type": "string"}, "path": {"type": "string"}, "configExists": {"type": "boolean"}, "sslEnabled": {"type": "boolean"}, "removed": {"type": "boolean"}, "exitCode": {"type": "integer"}, "stdout": {"type": "string"}, "domains": {"type": "integer"}, "rootDomains": {"type": "integer"}, "changed": {"type": "boolean"}, "siteMode": {"type": "array", "items": {"type": "string"}}, "websiteMode": {"type": "array", "items": {"type": "string"}}, "pending": {"type": "array", "items": {"type": "string"}}},
-  "additionalProperties": true
+  "oneOf": [
+    {"type":"object","required":["domain","path","sslEnabled"],"properties":{"domain":{"type":"string"},"path":{"type":"string"},"sslEnabled":{"type":"boolean"}},"additionalProperties":false},
+    {"type":"object","required":["domain","path","removed"],"properties":{"domain":{"type":"string"},"path":{"type":"string"},"removed":{"type":"boolean"}},"additionalProperties":false},
+    {"type":"object","required":["domain","configPath","configExists","sslEnabled"],"properties":{"domain":{"type":"string"},"configPath":{"type":"string"},"configExists":{"type":"boolean"},"sslEnabled":{"type":"boolean"}},"additionalProperties":false},
+    {"type":"object","required":["command","exitCode","stdout"],"properties":{"command":{"enum":["nginx.edge.config.test","nginx.edge.reload"]},"exitCode":{"type":"integer"},"stdout":{"type":"string"}},"additionalProperties":false},
+    {"type":"object","required":["command","domains","rootDomains","changed"],"properties":{"command":{"const":"website.edge.domains"},"domains":{"type":"integer","minimum":0},"rootDomains":{"type":"integer","minimum":0},"changed":{"const":false}},"additionalProperties":false},
+    {"type":"object","required":["command","domains","rootDomains","changed","siteMode","websiteMode","pending"],"properties":{"command":{"const":"website.edge.domains"},"domains":{"type":"integer","minimum":0},"rootDomains":{"type":"integer","minimum":0},"changed":{"const":true},"siteMode":{"type":"array","items":{"type":"string"}},"websiteMode":{"type":"array","items":{"type":"string"}},"pending":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}
+  ]
 }

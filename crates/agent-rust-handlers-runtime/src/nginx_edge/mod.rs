@@ -226,21 +226,40 @@ pub fn parse_website_root_domains(
 }
 
 pub fn parse_website_domains_state(text: Option<&str>) -> (Vec<String>, Vec<String>) {
+    (
+        parse_website_site_domains_state(text),
+        parse_website_root_domains_state(text),
+    )
+}
+
+pub fn parse_website_site_domains_state(text: Option<&str>) -> Vec<String> {
     let value = match text {
         Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
             Ok(value) => value,
-            Err(_) => return (Vec::new(), Vec::new()),
+            Err(_) => return Vec::new(),
         },
-        None => return (Vec::new(), Vec::new()),
+        None => return Vec::new(),
     };
-    if let Some(domains) = value.as_array() {
-        let parsed = parse_website_domains(Some(&serde_json::Value::Array(domains.clone())))
-            .unwrap_or_default();
-        return (parsed, Vec::new());
+    let values = if value.is_array() {
+        Some(&value)
+    } else {
+        value.get("domains")
+    };
+    parse_website_domains(values).unwrap_or_default()
+}
+
+pub fn parse_website_root_domains_state(text: Option<&str>) -> Vec<String> {
+    let value = match text {
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(value) => value,
+            Err(_) => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+    if value.is_array() {
+        return Vec::new();
     }
-    let domains = parse_website_domains(value.get("domains")).unwrap_or_default();
-    let roots = parse_website_root_domains(value.get("rootDomains")).unwrap_or_default();
-    (domains, roots)
+    parse_website_root_domains(value.get("rootDomains")).unwrap_or_default()
 }
 
 pub fn parse_key_value_env(input: &str) -> BTreeMap<String, String> {
@@ -272,11 +291,11 @@ pub fn parse_key_value_env(input: &str) -> BTreeMap<String, String> {
 
 pub fn has_certificate(live_dir: &str, name: &str) -> bool {
     let dir = std::path::Path::new(live_dir).join(name);
-    std::fs::symlink_metadata(dir.join("fullchain.pem"))
-        .map(|m| m.file_type().is_file())
+    std::fs::metadata(dir.join("fullchain.pem"))
+        .map(|m| m.is_file())
         .unwrap_or(false)
-        && std::fs::symlink_metadata(dir.join("privkey.pem"))
-            .map(|m| m.file_type().is_file())
+        && std::fs::metadata(dir.join("privkey.pem"))
+            .map(|m| m.is_file())
             .unwrap_or(false)
 }
 
@@ -429,35 +448,6 @@ pub fn site_domains_file(dir: &str) -> String {
     format!("{}/site-domains.json", dir.trim_end_matches('/'))
 }
 
-pub fn parse_site_state(text: Option<&str>) -> (Vec<String>, Vec<String>) {
-    let value = text.and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
-    let domains = value
-        .as_ref()
-        .and_then(|value| value.get("domains"))
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|value| validate_domain(value).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let roots = value
-        .as_ref()
-        .and_then(|value| value.get("rootDomains"))
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|value| validate_domain(value).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    (domains, roots)
-}
-
 /// The Rust Agent configuration file; its `[nginx.edge]` section carries the Deno keys.
 pub const AGENT_CONFIG_PATH: &str = "/etc/mnscloud/agent-rust/agent.conf";
 
@@ -529,6 +519,41 @@ mod tests {
             parse_website_domains_state(Some("{")),
             (Vec::new(), Vec::new())
         );
+    }
+
+    #[test]
+    fn website_state_discards_a_whole_invalid_list() {
+        assert_eq!(
+            parse_website_site_domains_state(Some(
+                r#"{"domains":["good.example.com","not a domain"]}"#,
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_website_root_domains_state(Some(
+                r#"{"domains":["good.example.com"],"rootDomains":"wrong"}"#,
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn certificate_check_follows_live_pem_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("live/example.com");
+        let archive = temp.path().join("archive");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("fullchain.pem"), b"chain").unwrap();
+        std::fs::write(archive.join("privkey.pem"), b"key").unwrap();
+        std::os::unix::fs::symlink(archive.join("fullchain.pem"), live.join("fullchain.pem"))
+            .unwrap();
+        std::os::unix::fs::symlink(archive.join("privkey.pem"), live.join("privkey.pem")).unwrap();
+        assert!(has_certificate(
+            &temp.path().join("live").to_string_lossy(),
+            "example.com"
+        ));
     }
 
     #[test]

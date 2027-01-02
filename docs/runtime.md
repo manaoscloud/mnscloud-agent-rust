@@ -104,3 +104,15 @@ Nginx edge test and reload commands are intentionally narrower than the Deno Age
 configured command and accepts only an absolute, root-owned, non-group/world-writable nginx binary
 with `-t` or `-s reload`, or exactly `systemctl reload nginx`. It never invokes `sh -lc`; all edge
 configuration writes remain atomic and are tested before reload.
+
+The helper applies an edge change as one transaction: every rendered file (and, for
+`website.edge.domains`, the state file) is rendered before any write, all files are tested together,
+and a failed write or nginx test restores every snapshot. A reload failure follows Deno parity: the
+tested files remain installed and the reload error is returned. Certificate cleanup after a
+successful domain removal unlinks live/archive entries without following symlinks. The two internal
+helper operations, `NginxEdgeRerender` and `NginxEdgeRenderRevision`, are reachable only by the
+agent over the root-owned helper socket and have the same trust boundary as every other helper
+operation.
+
+Certificate detection is only an existence check: it follows the live PEM symlinks with normal
+metadata calls and requires both `fullchain.pem` and `privkey.pem` to resolve to regular files.

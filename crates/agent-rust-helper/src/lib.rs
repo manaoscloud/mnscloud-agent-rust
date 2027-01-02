@@ -3,7 +3,6 @@
 use agent_rust_handlers_runtime::database_principal::{
     AuthenticationHelperRequest, PrincipalHelperRequest,
 };
-use agent_rust_handlers_runtime::nginx_edge::NGINX_PATH;
 use agent_rust_handlers_runtime::{
     alias_webapp, product_spec, validate_artifact_url, validate_target_ref, validate_webapp,
     ProductUpdate as RuntimeProductUpdate, RuntimeProduct,
@@ -676,6 +675,7 @@ pub struct HelperConfig {
     pub version: String,
     pub watchdog_deadline_secs: u64,
     pub systemctl_path: PathBuf,
+    pub nginx_path: PathBuf,
     pub os_release_path: PathBuf,
     pub apt_get_path: PathBuf,
     pub dpkg_query_path: PathBuf,
@@ -703,6 +703,7 @@ impl Default for HelperConfig {
             version: env!("MNSCLOUD_AGENT_VERSION").into(),
             watchdog_deadline_secs: 180,
             systemctl_path: "/usr/bin/systemctl".into(),
+            nginx_path: "/usr/sbin/nginx".into(),
             os_release_path: "/etc/os-release".into(),
             apt_get_path: "/usr/bin/apt-get".into(),
             dpkg_query_path: "/usr/bin/dpkg-query".into(),
@@ -1144,7 +1145,7 @@ async fn execute(
                 }
             }
             Operation::NginxEdge { request } => {
-                match nginx_edge_operation(&config, &request, operation_deadline, false) {
+                match nginx_edge_operation(&config, &request, operation_deadline) {
                     Ok(value) => Response::ok(ResultValue::NginxEdge(value)),
                     Err((code, message)) => Response::error(code, message),
                 }
@@ -1382,14 +1383,16 @@ async fn execute(
     response
 }
 
+/// Ordered nginx edge file changes: target path and new bytes (`None` removes the file).
+type NginxChanges = Vec<(PathBuf, Option<Vec<u8>>)>;
+
 fn nginx_edge_operation(
     config: &HelperConfig,
     request: &NginxEdgeRequest,
     deadline: Instant,
-    internal: bool,
 ) -> Result<Value, (ErrorCode, String)> {
     use agent_rust_handlers_runtime::nginx_edge::{
-        config_path, parse_site_state, render_domain, site_domains_file, validate_domain,
+        config_path, render_domain, site_domains_file, validate_domain,
     };
     let allowed = [
         "website.edge.domains",
@@ -1399,7 +1402,7 @@ fn nginx_edge_operation(
         "nginx.edge.config.test",
         "nginx.edge.reload",
     ];
-    if !internal && !allowed.contains(&request.command.as_str()) {
+    if !allowed.contains(&request.command.as_str()) {
         return Err((
             ErrorCode::InvalidRequest,
             format!(
@@ -1412,92 +1415,10 @@ fn nginx_edge_operation(
             ),
         ));
     }
-    let run = |args: &[&str]| -> Result<serde_json::Value, (ErrorCode, String)> {
-        let (program, allowed_args) = configured_nginx_command(&request.command, args)?;
-        let output = run_bounded_until(config, &program, &allowed_args, deadline, false)?;
-        let stdout = String::from_utf8_lossy(&output.stdout)
-            .chars()
-            .take(256 * 1024)
-            .collect::<String>();
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout_error = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let message = if !stderr.is_empty() {
-                stderr
-            } else if !stdout_error.is_empty() {
-                stdout_error
-            } else {
-                format!("Command failed: {}", program.display())
-            };
-            return Err((
-                ErrorCode::OperationFailed,
-                message.chars().take(2_000).collect(),
-            ));
-        }
-        Ok(
-            serde_json::json!({"command": request.command, "exitCode": output.status.code().unwrap_or(0), "stdout": stdout}),
-        )
-    };
     let nginx_config = load_nginx_edge_config()?;
     match request.command.as_str() {
-        "runtime.themeDomains" => {
-            ensure_nginx_directory(Path::new(&nginx_config.config_dir))
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            let mut previous = BTreeMap::new();
-            let state = fs::read_to_string(site_domains_file(&nginx_config.website_dir)).ok();
-            let (site_domains, root_domains) =
-                agent_rust_handlers_runtime::nginx_edge::parse_website_domains_state(
-                    state.as_deref(),
-                );
-            let site_domains = site_domains.into_iter().collect::<BTreeSet<_>>();
-            let root_domains = root_domains.into_iter().collect::<BTreeSet<_>>();
-            if let Ok(entries) = fs::read_dir(&nginx_config.config_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if let Some(domain) = name
-                        .strip_suffix(".conf")
-                        .and_then(|v| validate_domain(v).ok())
-                    {
-                        if let Ok(bytes) = fs::read(entry.path()) {
-                            previous.insert(domain, bytes);
-                        }
-                    }
-                }
-            }
-            let mut rendered = Vec::new();
-            for domain in previous.keys() {
-                let path = config_path(&nginx_config, domain);
-                let content = render_domain(
-                    &nginx_config,
-                    domain,
-                    agent_rust_handlers_runtime::nginx_edge::has_certificate(
-                        &nginx_config.ssl_live_dir,
-                        domain,
-                    ),
-                    agent_rust_handlers_runtime::nginx_edge::root_mode(
-                        domain,
-                        &site_domains,
-                        &root_domains,
-                    ),
-                )
-                .map_err(|message| (ErrorCode::OperationFailed, message))?;
-                atomic_bytes(Path::new(&path), content.as_bytes())
-                    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-                rendered.push(domain.clone());
-            }
-            if let Err(error) = run(&["-t"]) {
-                for (domain, bytes) in &previous {
-                    let _ = atomic_bytes(Path::new(&config_path(&nginx_config, domain)), bytes);
-                }
-                return Err((ErrorCode::OperationFailed, error.1));
-            }
-            if !rendered.is_empty() {
-                run(&["-s", "reload"])?;
-            }
-            Ok(serde_json::json!({"themeDomains": rendered}))
-        }
-        "nginx.edge.config.test" => run(&["-t"]),
-        "nginx.edge.reload" => run(&["-s", "reload"]),
+        "nginx.edge.config.test" => run_nginx_command(config, false, deadline, &request.command),
+        "nginx.edge.reload" => run_nginx_command(config, true, deadline, &request.command),
         "nginx.edge.domain.inspect" => {
             let domain = validate_domain(request.domain.as_deref().unwrap_or_default())
                 .map_err(|message| (ErrorCode::InvalidRequest, message))?;
@@ -1512,20 +1433,20 @@ fn nginx_edge_operation(
         "nginx.edge.domain.activate" => {
             let domain = validate_domain(request.domain.as_deref().unwrap_or_default())
                 .map_err(|message| (ErrorCode::InvalidRequest, message))?;
-            ensure_nginx_directory(Path::new(&nginx_config.config_dir))
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            ensure_nginx_directory(Path::new(&nginx_config.acme_root))
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             let path = config_path(&nginx_config, &domain);
-            ensure_nginx_target(Path::new(&path))
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            let previous = fs::read(&path).ok();
             let ssl = agent_rust_handlers_runtime::nginx_edge::has_certificate(
                 &nginx_config.ssl_live_dir,
                 &domain,
             );
             let state = fs::read_to_string(site_domains_file(&nginx_config.website_dir)).ok();
-            let (site_domains, root_domains) = parse_site_state(state.as_deref());
+            let site_domains =
+                agent_rust_handlers_runtime::nginx_edge::parse_website_site_domains_state(
+                    state.as_deref(),
+                );
+            let root_domains =
+                agent_rust_handlers_runtime::nginx_edge::parse_website_root_domains_state(
+                    state.as_deref(),
+                );
             let site_domains = site_domains.into_iter().collect::<BTreeSet<_>>();
             let root_domains = root_domains.into_iter().collect::<BTreeSet<_>>();
             let content = render_domain(
@@ -1539,40 +1460,28 @@ fn nginx_edge_operation(
                 ),
             )
             .map_err(|message| (ErrorCode::InvalidRequest, message))?;
-            atomic_bytes(Path::new(&path), content.as_bytes())
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            if let Err(error) = run(&["-t"]) {
-                match previous {
-                    Some(bytes) => {
-                        let _ = atomic_bytes(Path::new(&path), &bytes);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-                return Err(error);
-            }
-            run(&["-s", "reload"])?;
+            apply_nginx_change(
+                config,
+                &nginx_config,
+                vec![(PathBuf::from(&path), Some(content.into_bytes()))],
+                deadline,
+                true,
+            )?;
             Ok(serde_json::json!({"domain": domain, "path": path, "sslEnabled": ssl}))
         }
         "nginx.edge.domain.remove" => {
             let domain = validate_domain(request.domain.as_deref().unwrap_or_default())
                 .map_err(|message| (ErrorCode::InvalidRequest, message))?;
             let path = config_path(&nginx_config, &domain);
-            ensure_nginx_target(Path::new(&path))
+            let previous = read_optional_nginx_file(Path::new(&path))
                 .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            let previous = fs::read(&path).ok();
-            if previous.is_some() {
-                fs::remove_file(&path)
-                    .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            }
-            if let Err(error) = run(&["-t"]) {
-                if let Some(bytes) = previous.as_deref() {
-                    let _ = atomic_bytes(Path::new(&path), bytes);
-                }
-                return Err(error);
-            }
-            run(&["-s", "reload"])?;
+            apply_nginx_change(
+                config,
+                &nginx_config,
+                vec![(PathBuf::from(&path), None)],
+                deadline,
+                true,
+            )?;
             for path in [
                 Path::new(&nginx_config.ssl_live_dir).join(&domain),
                 Path::new(&nginx_config.ssl_archive_dir).join(&domain),
@@ -1593,55 +1502,35 @@ fn nginx_edge_operation(
             )
             .map_err(|message| (ErrorCode::InvalidRequest, message))?;
             let file = Path::new(&nginx_config.website_dir).join("site-domains.json");
-            let previous = fs::read(&file).ok();
-            let (old_domains, old_roots) =
-                agent_rust_handlers_runtime::nginx_edge::parse_website_domains_state(
-                    previous
-                        .as_deref()
-                        .and_then(|bytes| std::str::from_utf8(bytes).ok()),
+            let previous = read_optional_nginx_file(&file)
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+            let state_text = previous
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let old_domains =
+                agent_rust_handlers_runtime::nginx_edge::parse_website_site_domains_state(
+                    state_text,
+                );
+            let old_roots =
+                agent_rust_handlers_runtime::nginx_edge::parse_website_root_domains_state(
+                    state_text,
                 );
             if old_domains == domains && old_roots == root_domains {
                 return Ok(
                     serde_json::json!({"command": request.command, "domains": domains.len(), "rootDomains": root_domains.len(), "changed": false}),
                 );
             }
-            ensure_nginx_directory(Path::new(&nginx_config.website_dir))
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
             let state = serde_json::to_string_pretty(
                 &serde_json::json!({"domains": &domains, "rootDomains": &root_domains}),
             )
             .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            atomic_bytes(&file, format!("{state}\n").as_bytes())
-                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-            let rerender = nginx_edge_operation(
-                config,
-                &NginxEdgeRequest {
-                    command: "runtime.themeDomains".into(),
-                    domain: None,
-                    domains: None,
-                    root_domains: None,
-                },
-                deadline,
-                true,
-            );
-            let served = match rerender {
-                Ok(value) => value
-                    .get("themeDomains")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect::<BTreeSet<_>>(),
-                Err(error) => {
-                    if let Some(bytes) = previous {
-                        let _ = atomic_bytes(&file, &bytes);
-                    } else {
-                        let _ = fs::remove_file(&file);
-                    }
-                    return Err(error);
-                }
-            };
+            let (changes, served) = render_theme_changes(
+                &nginx_config,
+                &domains,
+                &root_domains,
+                Some((file.clone(), format!("{state}\n").into_bytes())),
+            )?;
+            apply_nginx_change(config, &nginx_config, changes, deadline, true)?;
             let site_mode = domains
                 .iter()
                 .filter(|v| served.contains(*v))
@@ -1667,6 +1556,7 @@ fn nginx_edge_operation(
 }
 
 fn trusted_command(path: &Path) -> Result<(), (ErrorCode, String)> {
+    verify_nginx_ancestors(path)?;
     let metadata =
         fs::symlink_metadata(path).map_err(|error| (ErrorCode::NotFound, error.to_string()))?;
     if !metadata.file_type().is_file()
@@ -1682,6 +1572,259 @@ fn trusted_command(path: &Path) -> Result<(), (ErrorCode, String)> {
     Ok(())
 }
 
+fn verify_nginx_ancestors(path: &Path) -> Result<(), (ErrorCode, String)> {
+    let file =
+        fs::symlink_metadata(path).map_err(|error| (ErrorCode::NotFound, error.to_string()))?;
+    if !file.file_type().is_file() || file.file_type().is_symlink() {
+        return Err((
+            ErrorCode::VerificationFailed,
+            format!(
+                "configured executable is not a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut current = path.parent().ok_or_else(|| {
+        (
+            ErrorCode::VerificationFailed,
+            "configured executable has no parent".into(),
+        )
+    })?;
+    loop {
+        let metadata = fs::symlink_metadata(current)
+            .map_err(|error| (ErrorCode::NotFound, error.to_string()))?;
+        if !metadata.file_type().is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err((
+                ErrorCode::VerificationFailed,
+                format!("unsafe nginx ancestor: {}", current.display()),
+            ));
+        }
+        if current == Path::new("/") {
+            break;
+        }
+        current = current.parent().ok_or_else(|| {
+            (
+                ErrorCode::VerificationFailed,
+                "nginx path is not absolute".into(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn run_nginx_command(
+    config: &HelperConfig,
+    reload: bool,
+    deadline: Instant,
+    command: &str,
+) -> Result<Value, (ErrorCode, String)> {
+    let (program, argv) = configured_nginx_command(config, reload)?;
+    let output = run_bounded_until(config, &program, &argv, deadline, false)?;
+    let stdout = String::from_utf8_lossy(&output.stdout)
+        .chars()
+        .take(MAX_OUTPUT_BYTES)
+        .collect::<String>();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout_error = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let message = if !stderr.is_empty() {
+            stderr
+        } else if !stdout_error.is_empty() {
+            stdout_error
+        } else {
+            format!("Command failed: {}", program.display())
+        };
+        return Err((
+            ErrorCode::OperationFailed,
+            message.chars().take(2_000).collect(),
+        ));
+    }
+    Ok(serde_json::json!({
+        "command": command,
+        "exitCode": output.status.code().unwrap_or(0),
+        "stdout": stdout
+    }))
+}
+
+fn configured_nginx_command(
+    config: &HelperConfig,
+    reload: bool,
+) -> Result<(PathBuf, Vec<String>), (ErrorCode, String)> {
+    let ini = read_nginx_edge_ini()?;
+    let key = if reload {
+        "reload_command"
+    } else {
+        "test_command"
+    };
+    let configured = ini.get(key).map(String::as_str).unwrap_or(if reload {
+        "systemctl reload nginx"
+    } else {
+        "nginx -t"
+    });
+    let accepted = if !reload {
+        matches!(configured, "nginx -t" | "/usr/sbin/nginx -t")
+    } else {
+        matches!(
+            configured,
+            "systemctl reload nginx"
+                | "/usr/bin/systemctl reload nginx"
+                | "/bin/systemctl reload nginx"
+                | "nginx -s reload"
+                | "/usr/sbin/nginx -s reload"
+        )
+    };
+    if !accepted {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!("unsupported nginx {key}: {configured}"),
+        ));
+    }
+    let (program, argv) = if !reload {
+        (config.nginx_path.clone(), vec!["-t".into()])
+    } else if configured.contains("systemctl") {
+        (
+            config.systemctl_path.clone(),
+            vec!["reload".into(), "nginx".into()],
+        )
+    } else {
+        (
+            config.nginx_path.clone(),
+            vec!["-s".into(), "reload".into()],
+        )
+    };
+    trusted_command(&program)?;
+    Ok((program, argv))
+}
+
+fn render_theme_changes(
+    config: &NginxEdgeConfig,
+    site_domains: &[String],
+    root_domains: &[String],
+    state: Option<(PathBuf, Vec<u8>)>,
+) -> Result<(NginxChanges, BTreeSet<String>), (ErrorCode, String)> {
+    let domains = collect_theme_domains(config)?;
+    let site = site_domains.iter().cloned().collect::<BTreeSet<_>>();
+    let roots = root_domains.iter().cloned().collect::<BTreeSet<_>>();
+    let mut changes = Vec::new();
+    if let Some(state) = state {
+        changes.push((state.0, Some(state.1)));
+    }
+    for domain in &domains {
+        let content = agent_rust_handlers_runtime::nginx_edge::render_domain(
+            config,
+            domain,
+            agent_rust_handlers_runtime::nginx_edge::has_certificate(&config.ssl_live_dir, domain),
+            agent_rust_handlers_runtime::nginx_edge::root_mode(domain, &site, &roots),
+        )
+        .map_err(|message| (ErrorCode::OperationFailed, message))?;
+        changes.push((
+            PathBuf::from(agent_rust_handlers_runtime::nginx_edge::config_path(
+                config, domain,
+            )),
+            Some(content.into_bytes()),
+        ));
+    }
+    Ok((changes, domains.into_iter().collect()))
+}
+
+fn collect_theme_domains(config: &NginxEdgeConfig) -> Result<Vec<String>, (ErrorCode, String)> {
+    ensure_nginx_directory(Path::new(&config.config_dir))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let mut domains = Vec::new();
+    for entry in fs::read_dir(&config.config_dir)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(domain) = name
+            .strip_suffix(".conf")
+            .and_then(|value| agent_rust_handlers_runtime::nginx_edge::validate_domain(value).ok())
+        {
+            domains.push(domain);
+        }
+    }
+    domains.sort();
+    Ok(domains)
+}
+
+fn apply_nginx_change(
+    config: &HelperConfig,
+    nginx_paths: &NginxEdgeConfig,
+    changes: NginxChanges,
+    deadline: Instant,
+    reload: bool,
+) -> Result<(), (ErrorCode, String)> {
+    for path in [
+        &nginx_paths.config_dir,
+        &nginx_paths.website_dir,
+        &nginx_paths.acme_root,
+        &nginx_paths.ssl_live_dir,
+        &nginx_paths.ssl_archive_dir,
+        &nginx_paths.ssl_renewal_dir,
+    ] {
+        ensure_nginx_directory(Path::new(path))
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    }
+    let mut snapshots = Vec::with_capacity(changes.len());
+    for (path, _) in &changes {
+        ensure_nginx_target(path)
+            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        snapshots.push((
+            path.clone(),
+            read_optional_nginx_file(path)
+                .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?,
+        ));
+    }
+    let apply_result = changes.iter().try_for_each(|(path, bytes)| match bytes {
+        Some(bytes) => write_nginx_bytes(path, bytes),
+        None => remove_file_nofollow(path),
+    });
+    if let Err(error) = apply_result {
+        rollback_nginx_changes(&snapshots);
+        return Err((ErrorCode::OperationFailed, error.to_string()));
+    }
+    if let Err(error) = run_nginx_command(config, false, deadline, "nginx.edge.config.test") {
+        rollback_nginx_changes(&snapshots);
+        return Err(error);
+    }
+    if reload && !changes.is_empty() {
+        run_nginx_command(config, true, deadline, "nginx.edge.reload").map(|_| ())?;
+    }
+    Ok(())
+}
+
+fn read_optional_nginx_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn rollback_nginx_changes(snapshots: &[(PathBuf, Option<Vec<u8>>)]) {
+    for (path, previous) in snapshots {
+        match previous {
+            Some(bytes) => {
+                let _ = write_nginx_bytes(path, bytes);
+            }
+            None => {
+                let _ = remove_file_nofollow(path);
+            }
+        }
+    }
+}
+
 fn read_nginx_edge_ini() -> Result<BTreeMap<String, String>, (ErrorCode, String)> {
     let text = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::AGENT_CONFIG_PATH)
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
@@ -1689,69 +1832,6 @@ fn read_nginx_edge_ini() -> Result<BTreeMap<String, String>, (ErrorCode, String)
         &text,
         "nginx.edge",
     ))
-}
-
-fn configured_nginx_command(
-    _command: &str,
-    args: &[&str],
-) -> Result<(PathBuf, Vec<String>), (ErrorCode, String)> {
-    let nginx_edge_ini = read_nginx_edge_ini()?;
-    let key = if args == ["-t"] {
-        "test_command"
-    } else {
-        "reload_command"
-    };
-    let configured = nginx_edge_ini.get(key).cloned().unwrap_or_else(|| {
-        if key == "test_command" {
-            "nginx -t".to_owned()
-        } else {
-            "systemctl reload nginx".into()
-        }
-    });
-    let tokens: Vec<String> = configured.split_whitespace().map(str::to_owned).collect();
-    let (program, expected) = if tokens.len() == 2
-        && (tokens[0] == "nginx" || tokens[0].starts_with('/'))
-        && tokens[1] == "-t"
-    {
-        (
-            if tokens[0] == "nginx" {
-                PathBuf::from(NGINX_PATH)
-            } else {
-                PathBuf::from(&tokens[0])
-            },
-            vec!["-t".into()],
-        )
-    } else if tokens.len() == 3
-        && (tokens[0] == "nginx" || tokens[0].starts_with('/'))
-        && tokens[1] == "-s"
-        && tokens[2] == "reload"
-    {
-        (
-            if tokens[0] == "nginx" {
-                PathBuf::from(NGINX_PATH)
-            } else {
-                PathBuf::from(&tokens[0])
-            },
-            vec!["-s".into(), "reload".into()],
-        )
-    } else if tokens == ["systemctl", "reload", "nginx"] {
-        (
-            PathBuf::from(SYSTEMCTL_PATH),
-            vec!["reload".into(), "nginx".into()],
-        )
-    } else {
-        return Err((ErrorCode::InvalidRequest, format!("unsupported nginx {key}; only '<absolute-nginx> -t', '<absolute-nginx> -s reload', or 'systemctl reload nginx' are allowed")));
-    };
-    trusted_command(&program)?;
-    let test_shape = expected.len() == 1 && expected[0] == "-t";
-    let reload_shape = expected.len() == 2 && expected[0] == "-s" && expected[1] == "reload";
-    if (args == ["-t"] && !test_shape) || (args == ["-s", "reload"] && !reload_shape) {
-        return Err((
-            ErrorCode::InvalidRequest,
-            "configured nginx command does not match requested operation".into(),
-        ));
-    }
-    Ok((program, expected))
 }
 
 fn load_nginx_edge_config() -> Result<NginxEdgeConfig, (ErrorCode, String)> {
@@ -1774,6 +1854,16 @@ fn load_nginx_edge_config() -> Result<NginxEdgeConfig, (ErrorCode, String)> {
     let env_text = fs::read_to_string("/etc/mnscloud/nginx.env").unwrap_or_default();
     let env = agent_rust_handlers_runtime::nginx_edge::parse_key_value_env(&env_text);
     agent_rust_handlers_runtime::nginx_edge::merge_webapps(&mut config, &ini, &env);
+    for path in [
+        &config.config_dir,
+        &config.website_dir,
+        &config.acme_root,
+        &config.ssl_live_dir,
+        &config.ssl_archive_dir,
+        &config.ssl_renewal_dir,
+    ] {
+        validate_nginx_configured_dir(Path::new(path))?;
+    }
     config.capabilities.insert(
         "mnscloud.nginx.update".into(),
         fs::symlink_metadata("/opt/mnscloud/mnscloud-nginx/scripts/update-nginx.sh")
@@ -1794,39 +1884,35 @@ fn rerender_theme_domains(
     config: &HelperConfig,
     deadline: Instant,
 ) -> Result<Value, (ErrorCode, String)> {
-    let request = NginxEdgeRequest {
-        command: "runtime.themeDomains".into(),
-        domain: None,
-        domains: None,
-        root_domains: None,
-    };
-    nginx_edge_operation(config, &request, deadline, true)
+    let nginx_config = load_nginx_edge_config()?;
+    let state = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::site_domains_file(
+        &nginx_config.website_dir,
+    ))
+    .ok();
+    let sites =
+        agent_rust_handlers_runtime::nginx_edge::parse_website_site_domains_state(state.as_deref());
+    let roots =
+        agent_rust_handlers_runtime::nginx_edge::parse_website_root_domains_state(state.as_deref());
+    let (changes, domains) = render_theme_changes(&nginx_config, &sites, &roots, None)?;
+    apply_nginx_change(config, &nginx_config, changes, deadline, true)?;
+    Ok(serde_json::json!({"themeDomains": domains}))
 }
 
 fn rerender_edge_vhosts(
     config: &HelperConfig,
     deadline: Instant,
 ) -> Result<Value, (ErrorCode, String)> {
-    let result = rerender_theme_domains(config, deadline)?;
     let nginx_config = load_nginx_edge_config()?;
-    let mut website_bases = Vec::new();
-    if let Ok(entries) = fs::read_dir(&nginx_config.website_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
-                if let Some(base) = name.strip_suffix(".conf") {
-                    if let Ok(base) = agent_rust_handlers_runtime::nginx_edge::website_base(base) {
-                        website_bases.push(base);
-                    }
-                }
-            }
-        }
-    }
-    website_bases.sort();
+    let state = fs::read_to_string(agent_rust_handlers_runtime::nginx_edge::site_domains_file(
+        &nginx_config.website_dir,
+    ))
+    .ok();
+    let sites =
+        agent_rust_handlers_runtime::nginx_edge::parse_website_site_domains_state(state.as_deref());
+    let roots =
+        agent_rust_handlers_runtime::nginx_edge::parse_website_root_domains_state(state.as_deref());
+    let (mut changes, domains) = render_theme_changes(&nginx_config, &sites, &roots, None)?;
+    let website_bases = collect_website_bases(&nginx_config)?;
     for base in &website_bases {
         let path = agent_rust_handlers_runtime::nginx_edge::website_config_file(
             &nginx_config.website_dir,
@@ -1843,15 +1929,35 @@ fn rerender_edge_vhosts(
             ),
         )
         .map_err(|message| (ErrorCode::OperationFailed, message))?;
-        ensure_nginx_target(Path::new(&path))
-            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-        atomic_bytes(Path::new(&path), content.as_bytes())
-            .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        changes.push((PathBuf::from(path), Some(content.into_bytes())));
     }
-    if !website_bases.is_empty() {
-        let _ = result;
+    apply_nginx_change(config, &nginx_config, changes, deadline, true)?;
+    Ok(serde_json::json!({"themeDomains": domains, "websiteBases": website_bases}))
+}
+
+fn collect_website_bases(config: &NginxEdgeConfig) -> Result<Vec<String>, (ErrorCode, String)> {
+    ensure_nginx_directory(Path::new(&config.website_dir))
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    let mut bases = Vec::new();
+    for entry in fs::read_dir(&config.website_dir)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(base) = entry.file_name().to_string_lossy().strip_suffix(".conf") {
+            if let Ok(base) = agent_rust_handlers_runtime::nginx_edge::website_base(base) {
+                bases.push(base);
+            }
+        }
     }
-    Ok(result)
+    bases.sort();
+    Ok(bases)
 }
 
 fn nginx_edge_render_revision(
@@ -1871,7 +1977,9 @@ fn nginx_edge_render_revision(
     let rendered = rerender_edge_vhosts(config, deadline)?;
     ensure_nginx_directory(Path::new(&nginx_config.config_dir))
         .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
-    atomic_bytes(
+    ensure_nginx_target(&marker)
+        .map_err(|error| (ErrorCode::OperationFailed, error.to_string()))?;
+    write_nginx_bytes(
         &marker,
         format!(
             "{}\n",
@@ -1952,11 +2060,61 @@ fn atomic_json(path: &Path, value: impl Serialize) -> io::Result<()> {
 }
 
 fn ensure_nginx_directory(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path).is_err() {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    validate_nginx_path(path)?;
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(metadata) => {
+                check_nginx_directory_metadata(current, &metadata)?;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current);
+                current = current.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "directory path has no parent")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let metadata = fs::symlink_metadata(path)?;
+    for directory in missing.iter().rev() {
+        fs::DirBuilder::new().mode(0o755).create(directory)?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+        let metadata = fs::symlink_metadata(directory)?;
+        check_nginx_directory_metadata(directory, &metadata)?;
+    }
+    Ok(())
+}
+
+fn validate_nginx_configured_dir(path: &Path) -> Result<(), (ErrorCode, String)> {
+    validate_nginx_path(path).map_err(|error| (ErrorCode::InvalidRequest, error.to_string()))
+}
+
+fn validate_nginx_path(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nginx paths must be absolute and contain no . or .. components",
+        ));
+    }
+    let mut current = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => check_nginx_directory_metadata(&current, &metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn check_nginx_directory_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     if !metadata.file_type().is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != 0
@@ -1964,7 +2122,7 @@ fn ensure_nginx_directory(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "nginx directory is unsafe",
+            format!("unsafe nginx directory: {}", path.display()),
         ));
     }
     Ok(())
@@ -2003,6 +2161,43 @@ fn remove_path_nofollow(path: &Path) -> io::Result<()> {
             "unsupported nginx path",
         ))
     }
+}
+
+fn remove_file_nofollow(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+            fs::remove_file(path)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nginx target is not a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_nginx_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nginx target has no parent"))?;
+    ensure_nginx_directory(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&tmp, path)?;
+    File::open(parent)?.sync_all()
 }
 
 fn atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
