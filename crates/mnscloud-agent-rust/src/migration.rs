@@ -910,6 +910,9 @@ mod tests {
         statuses: VecDeque<MigrationStatus>,
         drain_in_flight: VecDeque<u64>,
         failures: HashMap<String, String>,
+        heartbeat_change_after: Option<SystemctlVerb>,
+        heartbeat_changed: bool,
+        default_implementation: String,
     }
 
     impl FakeSteps {
@@ -945,7 +948,30 @@ mod tests {
                 statuses: statuses.into(),
                 drain_in_flight: VecDeque::new(),
                 failures: HashMap::new(),
+                heartbeat_change_after: None,
+                heartbeat_changed: false,
+                default_implementation: "rust".into(),
             }
+        }
+
+        fn with_drain_in_flight(mut self, values: Vec<u64>) -> Self {
+            self.drain_in_flight = values.into();
+            self
+        }
+
+        fn heartbeat_changes_after(mut self, verb: SystemctlVerb) -> Self {
+            self.heartbeat_change_after = Some(verb);
+            self
+        }
+
+        fn default_implementation(mut self, implementation: &str) -> Self {
+            self.default_implementation = implementation.into();
+            self
+        }
+
+        fn failing(mut self, call: &str) -> Self {
+            self.failures.insert(call.into(), "injected failure".into());
+            self
         }
 
         fn maybe_fail(&self, name: &str) -> Result<(), String> {
@@ -976,10 +1002,20 @@ mod tests {
         fn status(&mut self) -> Result<MigrationStatus, String> {
             self.calls.push("status".into());
             self.maybe_fail("status")?;
-            Ok(self
-                .statuses
-                .pop_front()
-                .unwrap_or_else(|| Self::status_value("rust", "changed", 0)))
+            let heartbeat = if self.heartbeat_changed {
+                "changed"
+            } else {
+                "baseline"
+            };
+            if let Some(status) = self.statuses.pop_front() {
+                Ok(status)
+            } else {
+                Ok(Self::status_value(
+                    &self.default_implementation,
+                    heartbeat,
+                    0,
+                ))
+            }
         }
         fn activate(&mut self, uuid: &str, expected: &str) -> Result<MigrationStatus, String> {
             self.calls.push(format!("activate:{uuid}:{expected}"));
@@ -998,7 +1034,11 @@ mod tests {
         }
         fn systemctl(&mut self, verb: SystemctlVerb, unit: &str) -> Result<(), String> {
             self.calls.push(format!("{}:{unit}", verb.as_str()));
-            self.maybe_fail(&format!("{}:{unit}", verb.as_str()))
+            let result = self.maybe_fail(&format!("{}:{unit}", verb.as_str()));
+            if result.is_ok() && self.heartbeat_change_after == Some(verb) {
+                self.heartbeat_changed = true;
+            }
+            result
         }
         fn sleep(&mut self, _: Duration) {}
         fn progress(&self, _: &str) {}
@@ -1156,5 +1196,340 @@ mod tests {
         let path = dir.path().join("token");
         fs::write(&path, "\n").unwrap();
         assert!(secure_line(&path).is_err());
+    }
+
+    fn test_config(dir: &tempfile::TempDir) -> AgentConfig {
+        AgentConfig {
+            identity_path: dir.path().join("identity.json"),
+            state_dir: dir.path().join("state"),
+            ..AgentConfig::default()
+        }
+    }
+
+    fn deno_identity() -> StoredIdentity {
+        StoredIdentity {
+            agent_uuid: "11111111-1111-4111-8111-111111111111".into(),
+            agent_token: "deno-token".into(),
+        }
+    }
+
+    fn fast_options() -> Options {
+        Options {
+            drain_timeout: Duration::from_secs(1),
+            health_timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn save_test_journal(config: &AgentConfig, journal: Journal) {
+        save_journal(&config.state_dir.join("migration.json"), &journal).unwrap();
+    }
+
+    fn test_journal(step: JournalStep, migration_uuid: &str, previous: Option<bool>) -> Journal {
+        Journal {
+            version: 1,
+            direction: "to-rust".into(),
+            agent_uuid: deno_identity().agent_uuid,
+            migration_uuid: migration_uuid.into(),
+            step: step.as_str().into(),
+            updated_at: "now".into(),
+            previous_rust_identity: previous,
+            baseline_heartbeat_at: None,
+        }
+    }
+
+    #[test]
+    fn migrate_happy_path_records_order_and_imports_deno_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "draining", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+        ])
+        .with_drain_in_flight(vec![1])
+        .heartbeat_changes_after(SystemctlVerb::Restart);
+
+        migrate(&mut steps, &config, deno_identity(), fast_options()).unwrap();
+
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drain:rust",
+                "status",
+                "stop:mnscloud-agent.service",
+                "disable:mnscloud-agent.service",
+                "activate:migration-1:deno",
+                "status",
+                "enable:mnscloud-agent-rust.service",
+                "restart:mnscloud-agent-rust.service",
+                "status",
+                "is-active:mnscloud-agent-rust.service",
+                "finish:migration-1:rust",
+            ]
+        );
+        assert_eq!(
+            identity::load(&config.identity_path).unwrap(),
+            Some(deno_identity())
+        );
+        assert_eq!(
+            load_journal(&config.state_dir.join("migration.json"))
+                .unwrap()
+                .unwrap()
+                .step,
+            JournalStep::Finished.as_str()
+        );
+    }
+
+    #[test]
+    fn migrate_health_gate_failure_rolls_back_and_removes_imported_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "baseline", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+        ]);
+        let result = migrate(
+            &mut steps,
+            &config,
+            deno_identity(),
+            Options {
+                drain_timeout: Duration::from_secs(1),
+                health_timeout: Duration::ZERO,
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(steps.calls.iter().any(|call| call == "revert:migration-1"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "stop:mnscloud-agent-rust.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "enable:mnscloud-agent.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "start:mnscloud-agent.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "finish:migration-1:deno"));
+        assert!(!config.identity_path.exists());
+        assert_eq!(
+            load_journal(&config.state_dir.join("migration.json"))
+                .unwrap()
+                .unwrap()
+                .step,
+            JournalStep::RolledBack.as_str()
+        );
+    }
+
+    #[test]
+    fn migrate_resumes_from_source_stopped_without_redraining_or_stopping_deno() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        save_test_journal(
+            &config,
+            test_journal(JournalStep::SourceStopped, "migration-1", Some(false)),
+        );
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "changed", 0),
+        ]);
+
+        migrate(&mut steps, &config, deno_identity(), fast_options()).unwrap();
+
+        assert!(!steps.calls.iter().any(|call| call.starts_with("drain:")));
+        assert!(!steps
+            .calls
+            .iter()
+            .any(|call| call == "stop:mnscloud-agent.service"));
+        assert_eq!(
+            steps
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("activate:"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn migrate_resumes_from_activated_without_redraining_or_reactivating() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        save_test_journal(
+            &config,
+            test_journal(JournalStep::Activated, "migration-1", Some(false)),
+        );
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "changed", 0),
+        ]);
+
+        migrate(&mut steps, &config, deno_identity(), fast_options()).unwrap();
+
+        assert!(!steps.calls.iter().any(|call| call.starts_with("drain:")));
+        assert!(!steps.calls.iter().any(|call| call.starts_with("activate:")));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "enable:mnscloud-agent-rust.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "restart:mnscloud-agent-rust.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "finish:migration-1:rust"));
+    }
+
+    #[test]
+    fn migrate_backs_up_existing_rust_identity_and_restores_it_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        let old = StoredIdentity {
+            agent_uuid: "22222222-2222-4222-8222-222222222222".into(),
+            agent_token: "rust-token".into(),
+        };
+        identity::store(&config.identity_path, &old).unwrap();
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "baseline", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+        ]);
+        let result = migrate(
+            &mut steps,
+            &config,
+            deno_identity(),
+            Options {
+                drain_timeout: Duration::from_secs(1),
+                health_timeout: Duration::ZERO,
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(identity::load(&config.identity_path).unwrap(), Some(old));
+        assert!(!config
+            .identity_path
+            .with_file_name("identity.json.pre-migration")
+            .exists());
+    }
+
+    #[test]
+    fn rollback_to_deno_happy_path_records_full_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        let mut steps =
+            FakeSteps::with_statuses(vec![FakeSteps::status_value("rust", "baseline", 0)])
+                .heartbeat_changes_after(SystemctlVerb::Start)
+                .default_implementation("deno");
+
+        rollback_to_deno(&mut steps, &config, fast_options()).unwrap();
+
+        assert_eq!(
+            steps.calls,
+            vec![
+                "drain:deno",
+                "status",
+                "stop:mnscloud-agent-rust.service",
+                "disable:mnscloud-agent-rust.service",
+                "activate:migration-1:rust",
+                "status",
+                "enable:mnscloud-agent.service",
+                "start:mnscloud-agent.service",
+                "status",
+                "is-active:mnscloud-agent.service",
+                "finish:migration-1:deno",
+            ]
+        );
+    }
+
+    #[test]
+    fn rollback_to_deno_health_failure_restores_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        save_test_journal(
+            &config,
+            Journal {
+                direction: "to-deno".into(),
+                step: JournalStep::Activated.as_str().into(),
+                migration_uuid: "migration-1".into(),
+                ..test_journal(JournalStep::Started, "migration-1", None)
+            },
+        );
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("rust", "baseline", 0),
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("rust", "baseline", 0),
+        ]);
+        let result = rollback_to_deno(
+            &mut steps,
+            &config,
+            Options {
+                drain_timeout: Duration::from_secs(1),
+                health_timeout: Duration::ZERO,
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(steps.calls.iter().any(|call| call == "revert:migration-1"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "stop:mnscloud-agent.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "disable:mnscloud-agent.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "enable:mnscloud-agent-rust.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "start:mnscloud-agent-rust.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "finish:migration-1:rust"));
+    }
+
+    #[test]
+    fn migrate_drain_timeout_rolls_back_without_stopping_deno() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(&dir);
+        let mut steps = FakeSteps::with_statuses(vec![
+            FakeSteps::status_value("deno", "baseline", 1),
+            FakeSteps::status_value("deno", "baseline", 0),
+            FakeSteps::status_value("deno", "changed", 0),
+        ])
+        .with_drain_in_flight(vec![1])
+        .failing("status");
+        let result = migrate(
+            &mut steps,
+            &config,
+            deno_identity(),
+            Options {
+                drain_timeout: Duration::ZERO,
+                health_timeout: Duration::ZERO,
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(!steps
+            .calls
+            .iter()
+            .any(|call| call == "stop:mnscloud-agent.service"));
+        assert!(steps
+            .calls
+            .iter()
+            .any(|call| call == "finish:migration-1:deno"));
     }
 }
