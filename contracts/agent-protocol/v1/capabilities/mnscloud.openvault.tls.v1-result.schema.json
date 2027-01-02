@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["secretServerUUID","command","status"],"properties":{"secretServerUUID":{"type":"string"},"command":{"enum":["openvault.tls.generate","openvault.tls.rotate"]},"status":{"const":"success"}},"additionalProperties":true}

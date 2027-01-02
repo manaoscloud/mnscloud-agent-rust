@@ -229,6 +229,16 @@ pub enum Operation {
     AuthenticationDatabasePrincipal {
         request: AuthenticationHelperRequest,
     },
+    AuthenticationLifecycle {
+        action: String,
+        server_uuid: String,
+        installation_uuid: String,
+        lease_uuid: String,
+        api_base: String,
+    },
+    OpenVaultTls {
+        rotate: bool,
+    },
     LogsRefresh,
     CyberSecurity {
         action: CyberSecurityAction,
@@ -483,6 +493,8 @@ pub enum ResultValue {
     WebsiteSite(serde_json::Value),
     DatabasePrincipal(serde_json::Value),
     AuthenticationDatabasePrincipal(serde_json::Value),
+    AuthenticationLifecycle,
+    OpenVaultTls(serde_json::Value),
     LogsRefresh(bool),
     CyberSecurity(CommandStep),
     SecurityPostureFacts(SecurityPostureFacts),
@@ -673,6 +685,7 @@ fn bounded_response(response: &Response) -> Response {
             | ResultValue::WebsiteSite(_) => {}
             ResultValue::DatabasePrincipal(_) | ResultValue::AuthenticationDatabasePrincipal(_) => {
             }
+            ResultValue::AuthenticationLifecycle | ResultValue::OpenVaultTls(_) => {}
             ResultValue::LogsRefresh(_) => {}
             ResultValue::CyberSecurity(step) => {
                 truncate_json_string(&mut step.label);
@@ -731,6 +744,11 @@ pub struct HelperConfig {
     pub filesystem_files_root: PathBuf,
     pub filesystem_freeswitch_root: PathBuf,
     pub filesystem_asterisk_root: PathBuf,
+    pub python3_path: PathBuf,
+    pub authentication_lifecycle_adapter_path: PathBuf,
+    pub bash_path: PathBuf,
+    pub openvault_tls_script_path: PathBuf,
+    pub openvault_env_path: PathBuf,
 }
 impl Default for HelperConfig {
     fn default() -> Self {
@@ -763,6 +781,13 @@ impl Default for HelperConfig {
             filesystem_files_root: "/var/lib/mnscloud/files".into(),
             filesystem_freeswitch_root: "/var/lib/freeswitch/recordings".into(),
             filesystem_asterisk_root: "/var/spool/asterisk/monitor".into(),
+            python3_path: "/usr/bin/python3".into(),
+            authentication_lifecycle_adapter_path:
+                "/opt/mnscloud/mnscloud-authentication/scripts/lifecycle-authentication.py".into(),
+            bash_path: "/bin/bash".into(),
+            openvault_tls_script_path:
+                "/opt/mnscloud/mnscloud-openvault/scripts/generate-openvault-tls.sh".into(),
+            openvault_env_path: "/etc/mnscloud/openvault.env".into(),
         }
     }
 }
@@ -984,6 +1009,8 @@ async fn execute(
         | Operation::TableMaintenance { .. }
         | Operation::DatabasePrincipal { .. }
         | Operation::AuthenticationDatabasePrincipal { .. }
+        | Operation::AuthenticationLifecycle { .. }
+        | Operation::OpenVaultTls { .. }
         | Operation::LogsRefresh => Some(service_lock.clone()),
         Operation::CyberSecurity { .. } => Some(package_lock.clone()),
         Operation::CyberSecurityPackageInstallFixed { .. }
@@ -1301,6 +1328,30 @@ async fn execute(
             Operation::AuthenticationDatabasePrincipal { request } => {
                 match authentication_database_principal(&config, &request, operation_deadline) {
                     Ok(value) => Response::ok(ResultValue::AuthenticationDatabasePrincipal(value)),
+                    Err((code, message)) => Response::error(code, message),
+                }
+            }
+            Operation::AuthenticationLifecycle {
+                action,
+                server_uuid,
+                installation_uuid,
+                lease_uuid,
+                api_base,
+            } => match authentication_lifecycle(
+                &config,
+                &action,
+                &server_uuid,
+                &installation_uuid,
+                &lease_uuid,
+                &api_base,
+                operation_deadline,
+            ) {
+                Ok(()) => Response::ok(ResultValue::AuthenticationLifecycle),
+                Err((code, message)) => Response::error(code, message),
+            },
+            Operation::OpenVaultTls { rotate } => {
+                match openvault_tls(&config, rotate, operation_deadline) {
+                    Ok(value) => Response::ok(ResultValue::OpenVaultTls(value)),
                     Err((code, message)) => Response::error(code, message),
                 }
             }
@@ -2947,7 +2998,11 @@ fn nginx_edge_render_revision_with_inputs(
 }
 
 fn operation_timeout(operation: &Operation, default: Duration) -> Duration {
-    if matches!(
+    if matches!(operation, Operation::AuthenticationLifecycle { .. }) {
+        Duration::from_secs(900).max(default)
+    } else if matches!(operation, Operation::OpenVaultTls { .. }) {
+        Duration::from_secs(180).max(default)
+    } else if matches!(
         operation,
         Operation::DnsProductUpdate { .. }
             | Operation::ProductUpdate { .. }
@@ -5431,6 +5486,132 @@ fn authentication_database_principal(
             serde_json::json!({"ok":false,"errorCode":if value.get("errorCode").and_then(Value::as_str)==Some("AUTHENTICATION_DATABASE_HOST_MISMATCH") { "AUTHENTICATION_DATABASE_HOST_MISMATCH" } else { "AUTHENTICATION_DATABASE_PROVISION_FAILED" }}),
         )
     }
+}
+
+fn authentication_lifecycle(
+    config: &HelperConfig,
+    action: &str,
+    server_uuid: &str,
+    installation_uuid: &str,
+    lease_uuid: &str,
+    api_base: &str,
+    deadline: Instant,
+) -> Result<(), (ErrorCode, String)> {
+    use agent_rust_handlers_runtime::database_principal::valid_uuid;
+    if !matches!(action, "rotate" | "uninstall")
+        || !valid_uuid(server_uuid)
+        || !valid_uuid(installation_uuid)
+        || !valid_uuid(lease_uuid)
+    {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "invalid authentication lifecycle request".into(),
+        ));
+    }
+    let python = open_verified_regular_file(&config.python3_path)?;
+    let adapter = open_verified_regular_file(&config.authentication_lifecycle_adapter_path)?;
+    #[derive(Serialize)]
+    struct LifecycleInput<'a> {
+        api: &'a str,
+        #[serde(rename = "serverUUID")]
+        server_uuid: &'a str,
+        #[serde(rename = "installationUUID")]
+        installation_uuid: &'a str,
+        #[serde(rename = "leaseUUID")]
+        lease_uuid: &'a str,
+        action: &'a str,
+    }
+    let input = serde_json::to_vec(&LifecycleInput {
+        api: api_base,
+        server_uuid,
+        installation_uuid,
+        lease_uuid,
+        action,
+    })
+    .map_err(|error| (ErrorCode::InvalidRequest, error.to_string()))?;
+    let output = run_bounded_until_in_dir_with_stdin(
+        config,
+        &config.python3_path,
+        &[config.authentication_lifecycle_adapter_path.as_os_str()],
+        deadline.min(Instant::now() + Duration::from_secs(900)),
+        Some("/"),
+        &input,
+    );
+    drop(adapter);
+    drop(python);
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err((
+            ErrorCode::OperationFailed,
+            format!(
+                "authentication lifecycle adapter exited with code {}",
+                output.status.code().unwrap_or(-1)
+            ),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn openvault_tls(
+    config: &HelperConfig,
+    rotate: bool,
+    deadline: Instant,
+) -> Result<Value, (ErrorCode, String)> {
+    let bash = open_verified_regular_file(&config.bash_path)?;
+    let script = open_verified_regular_file(&config.openvault_tls_script_path)?;
+    let env = config.openvault_env_path.to_string_lossy().into_owned();
+    let mut args = vec![
+        config.openvault_tls_script_path.as_os_str().to_owned(),
+        "--env".into(),
+        env.into(),
+    ];
+    if rotate {
+        args.push("--force".into());
+    }
+    let output = run_bounded_until_in_dir(
+        config,
+        &config.bash_path,
+        &args,
+        deadline.min(Instant::now() + Duration::from_secs(180).max(config.operation_timeout)),
+        false,
+        Some("/"),
+    )?;
+    drop(script);
+    drop(bash);
+    if !output.status.success() {
+        let message = if output.stderr.is_empty() {
+            if output.stdout.is_empty() {
+                "OpenVault TLS generation failed.".to_owned()
+            } else {
+                truncate_output(&output.stdout)
+            }
+        } else {
+            truncate_output(&output.stderr)
+        };
+        return Err((ErrorCode::OperationFailed, message));
+    }
+    // Deno parity: the last line starting with `{` is the result; no such line means `{}`.
+    let Some(line) = output
+        .stdout
+        .split(|byte| *byte == b'\n' || *byte == b'\r')
+        .rev()
+        .find(|line| String::from_utf8_lossy(line).trim_start().starts_with('{'))
+    else {
+        return Ok(Value::Object(serde_json::Map::new()));
+    };
+    let parsed = serde_json::from_slice::<Value>(line).map_err(|_| {
+        (
+            ErrorCode::OperationFailed,
+            "OpenVault TLS generation returned invalid JSON.".into(),
+        )
+    })?;
+    if !parsed.is_object() {
+        return Err((
+            ErrorCode::OperationFailed,
+            "OpenVault TLS generation returned invalid JSON.".into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn schema_reconcile(
@@ -11279,5 +11460,121 @@ mod framing_tests {
             ..Default::default()
         };
         assert!(prepare_website_acme_dir(&config).is_err());
+    }
+
+    #[test]
+    fn r56_authentication_lifecycle_stdin_is_exact_and_failure_is_reported() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-r56-auth-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let captured = temp.path().join("stdin");
+        let adapter = temp.path().join("adapter");
+        let python = temp.path().join("python");
+        fs::write(&python, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        fs::write(
+            &adapter,
+            format!("#!/bin/sh\ncat > {}\nexit 1\n", captured.display()),
+        )
+        .unwrap();
+        for path in [&python, &adapter] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = HelperConfig {
+            python3_path: python,
+            authentication_lifecycle_adapter_path: adapter,
+            ..Default::default()
+        };
+        let result = authentication_lifecycle(
+            &config,
+            "rotate",
+            "11111111-2222-3333-4444-555555555555",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "99999999-8888-7777-6666-555555555555",
+            "https://api.example.test",
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(captured).unwrap(),
+            r#"{"api":"https://api.example.test","serverUUID":"11111111-2222-3333-4444-555555555555","installationUUID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","leaseUUID":"99999999-8888-7777-6666-555555555555","action":"rotate"}"#
+        );
+    }
+
+    #[test]
+    fn r56_authentication_lifecycle_timeout_kills_process_group() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-r56-timeout-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let adapter = temp.path().join("adapter");
+        let python = temp.path().join("python");
+        fs::write(&python, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        fs::write(&adapter, "#!/bin/sh\nsleep 30\n").unwrap();
+        for path in [&python, &adapter] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = HelperConfig {
+            python3_path: python,
+            authentication_lifecycle_adapter_path: adapter,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        assert!(authentication_lifecycle(
+            &config,
+            "rotate",
+            "11111111-2222-3333-4444-555555555555",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "99999999-8888-7777-6666-555555555555",
+            "https://api.example.test",
+            started + Duration::from_millis(100),
+        )
+        .is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn r56_openvault_rotate_passes_force_and_merges_last_json_line() {
+        if !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("agent-rust-r56-tls-")
+            .tempdir_in("/run")
+            .unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let capture = temp.path().join("args");
+        let script = temp.path().join("generate");
+        let bash = temp.path().join("bash");
+        fs::write(
+            &bash,
+            "#!/bin/sh\nscript=\"$1\"\nshift\nexec \"$script\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho '{{\"old\":1,\"status\":\"old\"}}'\necho '{{\"new\":2}}'\n", capture.display())).unwrap();
+        for path in [&bash, &script] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = HelperConfig {
+            bash_path: bash,
+            openvault_tls_script_path: script.clone(),
+            openvault_env_path: "/etc/mnscloud/openvault.env".into(),
+            operation_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let value = openvault_tls(&config, true, Instant::now() + Duration::from_secs(3)).unwrap();
+        assert_eq!(value["new"], 2);
+        assert_eq!(value["status"], Value::Null);
+        assert!(fs::read_to_string(capture).unwrap().contains("--force"));
+        fs::write(&script, "#!/bin/sh\necho '{not-json}'\n").unwrap();
+        assert!(openvault_tls(&config, false, Instant::now() + Duration::from_secs(3)).is_err());
     }
 }

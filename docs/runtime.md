@@ -156,3 +156,29 @@ Failures use `CERTBOT_COMMAND_NOT_IMPLEMENTED`, `CERTBOT_COMMAND_FAILED`, `WEBSI
 and `WEBSITE_SITE_REMOVE_FAILED` (the latter two messages are bounded to 500 characters). This Rust
 implementation deliberately uses no shell for privileged command execution; that and the fixed deploy
 hook are the R5.5b deviations from the Deno implementation.
+
+# R5.6 authentication lifecycle, ISP access, OpenVault TLS
+
+`authentication.server.lifecycle` is registered only when the fixed authentication lifecycle adapter
+and `/usr/bin/python3` are verified. The agent validates the job, and the helper validates it again,
+then runs the adapter with the exact ordered JSON request and a bounded 15-minute process-group
+timeout. The adapter owns its successful report, so the Rust dispatcher marks the handler as reported
+and does not complete or fail the leased job; failures send the same installation report as Deno and
+are logged as warnings.
+
+Deliberate deviations from Deno: the job, server and lease identifiers must be UUIDs (Deno passes any
+value to the adapter); a known action with invalid identifiers is reported as failed, an unknown action
+is ignored like Deno. Python runs from the verified `/usr/bin/python3` instead of `python3` on `PATH`,
+like every other R5 adapter. The adapter receives the API origin without `/api/v1`, the same value Deno
+passes; the authentication adapters accept either form.
+
+`network.access.provision.v1` is a declaration only: it is advertised when the verified ISP Edge
+updater exists and `ISP_EDGE_ENABLED=1` is present in `/etc/mnscloud/isp-edge.env`, parsed with the
+shared KEY=VALUE parser. The ISP Edge runtime uses the API callbacks; the Rust Agent has no executor
+for this capability.
+
+`openvault.tls.generate` and `openvault.tls.rotate` are `cyber.security` commands gated by
+`mnscloud.openvault.update`. The helper executes the verified TLS script through verified bash with
+discrete arguments, bounded output, a timeout of at least 180 seconds, and merges the last JSON object
+line (or `{}` when there is none, like Deno) with `secretServerUUID`, `command`, and `status` using Deno's precedence. `docker.manage` is not
+implemented by the Deno Agent and is intentionally not implemented here.
