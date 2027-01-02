@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "anyOf": [
+    {
+      "required": [
+        "command"
+      ]
+    },
+    {
+      "required": [
+        "commandType"
+      ]
+    }
+  ],
+  "properties": {
+    "command": {
+      "enum": [
+        "website.edge.domains",
+        "nginx.edge.domain.activate",
+        "nginx.edge.domain.remove",
+        "nginx.edge.domain.inspect",
+        "nginx.edge.config.test",
+        "nginx.edge.reload"
+      ]
+    },
+    "commandType": {
+      "enum": [
+        "website.edge.domains",
+        "nginx.edge.domain.activate",
+        "nginx.edge.domain.remove",
+        "nginx.edge.domain.inspect",
+        "nginx.edge.config.test",
+        "nginx.edge.reload"
+      ]
+    },
+    "domain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 254,
+      "description": "Normalized by the agent (trim, lower case, one trailing dot removed) and then validated as a host name, as in the Deno Agent."
+    },
+    "domains": {
+      "type": "array",
+      "maxItems": 5000,
+      "items": {
+        "type": "string"
+      }
+    },
+    "rootDomains": {
+      "type": "array",
+      "maxItems": 5000,
+      "items": {
+        "type": "string"
+      }
+    },
+    "themeJobUUID": {
+      "type": "string"
+    },
+    "requestedAt": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true,
+  "description": "API payload of nginx.edge jobs (services/agentRuntimeService.ts, websiteEdgeService.ts); extra fields from the API are tolerated, as in the Deno Agent."
+}

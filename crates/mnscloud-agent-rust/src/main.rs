@@ -26,6 +26,7 @@ use agent_rust_handlers_runtime::{
     DATABASE_SCHEMA_RECONCILE_JOB_TYPE, DATABASE_TABLE_MAINTENANCE_CAPABILITY,
     DATABASE_TABLE_MAINTENANCE_JOB_TYPE, RUNTIME_RECONCILE_CAPABILITY, RUNTIME_RECONCILE_JOB_TYPE,
 };
+use agent_rust_handlers_runtime::{NginxEdgeRequest, NGINX_EDGE_CAPABILITY, NGINX_EDGE_JOB_TYPE};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::{
@@ -114,6 +115,107 @@ fn runtime_reconcile_available() -> bool {
 
 struct RuntimeReconcileHandler {
     helper: agent_rust_core::helper_client::HelperClient,
+}
+
+struct NginxEdgeHandler {
+    helper: agent_rust_core::helper_client::HelperClient,
+}
+
+impl agent_rust_handlers_base::CapabilityHandler for NginxEdgeHandler {
+    fn id(&self) -> &'static str {
+        NGINX_EDGE_JOB_TYPE
+    }
+    fn capability(&self) -> &'static str {
+        NGINX_EDGE_CAPABILITY
+    }
+    fn execute(
+        &self,
+        job: HandlerJob,
+        progress: Arc<dyn ProgressReporter>,
+    ) -> agent_rust_handlers_base::HandlerFuture {
+        let helper = self.helper.clone();
+        Box::pin(async move {
+            let command = job
+                .payload
+                .get("commandType")
+                .and_then(Value::as_str)
+                .or_else(|| job.payload.get("command").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let supported = [
+                "website.edge.domains",
+                "nginx.edge.domain.activate",
+                "nginx.edge.domain.remove",
+                "nginx.edge.domain.inspect",
+                "nginx.edge.config.test",
+                "nginx.edge.reload",
+            ];
+            if !supported.contains(&command.as_str()) {
+                return Err(HandlerError::Coded {
+                    code: "NGINX_EDGE_COMMAND_NOT_IMPLEMENTED".into(),
+                    message: format!(
+                        "{} is not implemented by this agent version.",
+                        if command.is_empty() {
+                            "unknown"
+                        } else {
+                            &command
+                        }
+                    ),
+                });
+            }
+            progress
+                .report("prepare", 10, Some("Nginx edge operation started."))
+                .await?;
+            let request = NginxEdgeRequest {
+                command: command.clone(),
+                domain: job
+                    .payload
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .map(agent_rust_handlers_runtime::nginx_edge::normalize_domain),
+                domains: job.payload.get("domains").cloned(),
+                root_domains: job.payload.get("rootDomains").cloned(),
+            };
+            let response = match helper
+                .call_with_timeout(
+                    agent_rust_helper::Operation::NginxEdge { request },
+                    Duration::from_secs(180),
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    let theme_error = command == "website.edge.domains";
+                    return Err(HandlerError::Coded {
+                        code: if theme_error {
+                            "THEME_DOMAIN_RENDER_FAILED"
+                        } else {
+                            "NGINX_EDGE_COMMAND_FAILED"
+                        }
+                        .into(),
+                        message: if theme_error {
+                            format!("Edge applied; ThemeDomain re-render failed and was restored: {error}")
+                        } else {
+                            error.to_string()
+                        },
+                    });
+                }
+            };
+            match response.result {
+                Some(agent_rust_helper::ResultValue::NginxEdge(value)) => {
+                    progress
+                        .report("complete", 100, Some("Nginx edge operation completed."))
+                        .await?;
+                    Ok(value)
+                }
+                _ => Err(HandlerError::Coded {
+                    code: "NGINX_EDGE_COMMAND_FAILED".into(),
+                    message: "helper returned an unexpected nginx edge result".into(),
+                }),
+            }
+        })
+    }
 }
 
 struct DatabaseSchemaHandler {
@@ -500,6 +602,8 @@ impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
             })?;
             let product = request.product.clone();
             let release_tag = request.release_tag.clone();
+            let rerender_theme_domains = product == "mnscloud-nginx"
+                && request.stage == agent_rust_handlers_runtime::RuntimeReconcileStage::Apply;
             progress
                 .report("prepare", 10, Some("Runtime reconcile started."))
                 .await?;
@@ -550,7 +654,20 @@ impl agent_rust_handlers_base::CapabilityHandler for RuntimeReconcileHandler {
                             message: message.chars().take(2_000).collect(),
                         });
                     }
-                    Ok(enrich_runtime_reconcile_result(value, product, release_tag))
+                    let mut value = enrich_runtime_reconcile_result(value, product, release_tag);
+                    if rerender_theme_domains
+                        && value.get("outcome").and_then(Value::as_str) == Some("applied")
+                    {
+                        let theme = helper.call_with_timeout(
+                            agent_rust_helper::Operation::NginxEdgeRerender,
+                            Duration::from_secs(180),
+                        ).await.map_err(|error| HandlerError::Coded { code: "THEME_DOMAIN_RENDER_FAILED".into(), message: format!("Edge applied; ThemeDomain re-render failed and was restored: {error}") })?;
+                        let domains = match theme.result { Some(agent_rust_helper::ResultValue::NginxEdge(theme)) => theme.get("themeDomains").cloned().unwrap_or_else(|| Value::Array(Vec::new())), _ => return Err(HandlerError::Coded { code: "THEME_DOMAIN_RENDER_FAILED".into(), message: "Edge applied; ThemeDomain re-render failed and was restored: helper returned an unexpected result".into() }) };
+                        if let Value::Object(object) = &mut value {
+                            object.insert("themeDomains".into(), domains);
+                        }
+                    }
+                    Ok(value)
                 }
                 _ => Err(HandlerError::Coded {
                     code: "RUNTIME_RECONCILE_FAILED".into(),
@@ -1231,6 +1348,24 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
             ),
         }));
     }
+    if cfg!(target_os = "linux") && !config.shadow_mode && nginx_edge_available() {
+        let helper = agent_rust_core::helper_client::HelperClient::new(
+            agent_rust_helper::DEFAULT_SOCKET,
+            Duration::from_secs(180),
+        );
+        registry.register(Arc::new(NginxEdgeHandler {
+            helper: helper.clone(),
+        }));
+        if let Err(error) = helper
+            .call_with_timeout(
+                agent_rust_helper::Operation::NginxEdgeRenderRevision,
+                Duration::from_secs(180),
+            )
+            .await
+        {
+            eprintln!("ThemeDomain render revision update failed; vhosts kept. {error}");
+        }
+    }
     if cfg!(target_os = "linux") && !config.shadow_mode {
         if verified_capability_file(
             std::path::Path::new("/opt/mnscloud/mnscloud-db/scripts/reconcile-database-schema.py"),
@@ -1570,6 +1705,19 @@ async fn run_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>>
         }
         tokio::select! { _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}, _ = shutdown_signal() => return Ok(()) }
     }
+}
+
+fn nginx_edge_available() -> bool {
+    verified_capability_file(std::path::Path::new("/usr/sbin/nginx"), true)
+        && verified_real_nginx_dir(std::path::Path::new("/etc/nginx/mnscloud"))
+}
+
+fn verified_real_nginx_dir(path: &std::path::Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| {
+            metadata.file_type().is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        })
+        .unwrap_or(false)
 }
 
 fn filesystem_transfer_runtime_available() -> bool {

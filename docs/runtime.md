@@ -9,10 +9,6 @@ fields; `apply` requires the 64-character digest returned by the approved plan. 
 advertised only when Python 3, at least one registered checkout (`.git` directory or worktree
 file), and its fixed environment file are present.
 
-Temporary R5.3 limitation: `mnscloud-nginx` accepts `inspect` and `plan`, but `apply` is refused
-with a renderer-unavailable error. ThemeDomain nginx re-rendering after an applied nginx reconcile
-arrives with the nginx edge renderer in R5.5; this refusal is removed then.
-
 The unprivileged handler sends only the typed request to the root helper. The helper validates the
 canonical Git origin, fetches the exact tag without force-updating it, creates or verifies a clean
 detached release worktree, and opens the release-owned
@@ -90,3 +86,45 @@ retired because result delivery failed.
 The Rust helper deliberately runs these database adapters with `/` as their working directory.
 Adapter paths are absolute and this prevents an arbitrary Agent working directory from affecting
 relative-file behavior.
+# R5.5a nginx edge
+
+The `nginx-edge.manage` capability handles `nginx.edge` jobs for ThemeDomain vhosts. The agent
+accepts only the Deno command set (`website.edge.domains`, domain activate/remove/inspect, config
+test, and reload), validates FQDNs and location paths before sending a typed helper request, and
+the root helper revalidates the request, renders from fixed validated values, writes atomically,
+tests nginx and reloads it with the allowlisted commands below. Runtime reconcile apply for `mnscloud-nginx` is accepted;
+ThemeDomain re-rendering is part of the same helper boundary and reports `themeDomains` in the
+completion result.
+The Rust Agent has no `[capabilities]` flags: it infers `nginx-edge.manage` from host state (nginx
+is a trusted executable and `/etc/nginx/mnscloud` is a real root-owned, non-group/world-writable
+directory). The agent registers the handler with that rule and the helper re-checks it at every
+entry point; when it is off, job operations are refused and the internal re-render and render
+revision do nothing, as in the Deno Agent. The `mnscloud_api` rate-limit zone (`limit_req`) is
+rendered when `mnscloud.nginx.update` holds, inferred by the same rule the agent uses to announce
+that capability: the regular product update script at
+`/opt/mnscloud/mnscloud-nginx/scripts/update-nginx.sh` exists (the mnscloud-nginx runtime declares
+the zone). Values come from the `[nginx.edge]` section of `/etc/mnscloud/agent-rust/agent.conf`
+(Deno key names and defaults) and the `/etc/mnscloud/nginx.env` webapps overrides, re-read at every
+operation.
+
+Nginx edge test and reload commands are intentionally narrower than the Deno Agent, which runs the
+configured strings with `sh -lc`. Rust never uses a shell and accepts only: test `nginx -t` or
+`/usr/sbin/nginx -t`; reload `systemctl reload nginx` (absolute `/usr/bin/systemctl` or
+`/bin/systemctl` accepted), `nginx -s reload` or `/usr/sbin/nginx -s reload`. Any other configured
+string is refused. Executables must be root-owned, not group/world-writable, with every ancestor
+verified. Configured directories must be absolute without `.`/`..`, and every ancestor must be a
+root-owned real directory. The job payload domain is normalized (trim, lower case, one trailing dot
+removed) before validation, as in Deno.
+
+The helper applies an edge change as one transaction: every rendered file (and, for
+`website.edge.domains`, the state file) is rendered before any write, all files are tested together,
+and a failed write or nginx test restores every snapshot. A reload failure follows Deno parity: the
+tested files remain installed and the reload error is returned. Certificate cleanup after a
+successful domain removal unlinks live/archive entries without following symlinks and removes the
+renewal `<domain>.conf` only when it is a regular file or a symlink (never a directory). The two internal
+helper operations, `NginxEdgeRerender` and `NginxEdgeRenderRevision`, are reachable only by the
+agent over the root-owned helper socket and have the same trust boundary as every other helper
+operation.
+
+Certificate detection is only an existence check: it follows the live PEM symlinks with normal
+metadata calls and requires both `fullchain.pem` and `privkey.pem` to resolve to regular files.
